@@ -1764,7 +1764,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
 #ifdef STRATA_WITH_LOOP
     const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
-    const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
+    // strata_dual_coda_loop_v1 attaches LoRAs only to block outputs (kAttn/kMlp) after side_mixer joins cs, so it keeps side_mixer_mode.
+    const int side_mixer_mode = (loop_on && !loop_adapter().dual_coda) ? 0 : g_side_mixer();
 #else
     const int side_mixer_mode = g_side_mixer();
 #endif
@@ -2152,7 +2153,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
 #if defined(STRATA_HAVE_DFLASH2)
+#ifdef STRATA_WITH_LOOP
+        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+            loop_tap_pass(stp, loop_adapter(), bypass_loaded_)) {
+#else
         if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+#endif
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);

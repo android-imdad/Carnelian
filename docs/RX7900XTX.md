@@ -86,6 +86,28 @@ Head-to-head against our Sybil-optimized MTP (`opt-sybil-best`, `IQ4_NL` MTP + 4
 
 Verification: `STRATA_DFLASH_WMMA=1` vs `0` (FP32 attention) matches bit-for-bit on tokens and `tok/win`; greedy `temperature=0` matches pure `T=1` decoding for 49 consecutive tokens on `code_py` and 19 on `math_proof` with 0 loops; `dflash2_ring_test` passes all 4 scenarios bitwise on both Q8 and Q4 packs.
 
+#### Sync to upstream v0.2.28 (`f60fcb314`, engine `0.1.75.0`) + Qwen4-35B-A3B Loop Transformer (`Qwen4-35B-A3B-Loop.safetensors`)
+
+Merged upstream `v0.2.28` (`221` commits: `STRATA_GR_DOWN_RPW`, `STRATA_GU_NT512`, `q4_lite` PLE residency accounting, `strata-q4-lite` HIP int8 WMMA prefill & single-stream graphs, and Qwen4 Loop Transformer UI/CLI plumbing) cleanly into the fork and enabled Qwen4-35B-A3B Loop Transformer (`strata_dual_coda_loop_v1`, 147 MB `Qwen4-35B-A3B-Loop.safetensors`) on AMD HIP GGUF:
+
+- **Enabled `("gguf", "hip"): True` in Control & App UI** (`terminal/strata_control/qwen4_family.py`, `app/host/server/qwen4.mjs`, `app/host/src/lib/qwen4.ts` + 145 passing Python unit tests): unlocks `strata launch --loop on` and the UI Loop toggle on AMD HIP GGUF builds.
+- **HIP graph-safe Loop LoRA threshold** (`engine/src/kernels/cuda/loop_adapter.cu`): raised `kCublasMinTok` from `8` to `17` on `__HIPCC__` so verify windows up to `n <= 16` (`--spec 8..15`) stay on zero-alloc custom kernels during `hipStreamBeginCapture` without triggering lazy hipBLAS/Tensile loading.
+- **`dual_coda` `STRATA_SIDE_MIXER=2` preservation** (`engine/src/core/verify.cpp`): `strata_dual_coda_loop_v1` attaches LoRAs only to block outputs (`kAttn` / `kMlp`) after `side_`/`side2_` branches join `cs`, so keeping `side_mixer_mode` active for `dual_coda` speeds up `T=2` decode by **+3.5%** plain (`97.2 -> 100.6 tok/s`) and **+6.9%** with DFlash2 (`216.4 -> 231.2 tok/s`) with **100% bit-exact** tokens.
+- **Loop-aware `block-input` tap guard** (`engine/src/core/verify.cpp`): guarded `tap_block_` capture with `loop_tap_pass(stp, loop_adapter(), bypass_loaded_)` matching `prefill.cpp` and output taps.
+
+Benchmarked on RX 7900 XTX (`build-q4-hip/strata 0.1.75.0`, stock 327 W TDP, `10240/10240` experts VRAM-resident; `--vram-reserve-mib 512` for Loop configs):
+
+| Config (Synced `v0.2.28`) | `strata_bench` Chat (peak) | `strata_bench` Agent (TTFT) | 6-Prompt Greedy (`<think>`) | `T=1` Bypass | 4K / 16K / 32K Prefill | Free VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Fork + MTP (`--spec 5`)** | **214.8** (287.9) | **220.6** (0.53 s) | 241.8 (255.3) | — | **6,016 / 6,379 / 6,299** | 1,660 MiB |
+| **Fork + DFlash2 Q8 (`--spec 6`)** | 210.3 (**416.5**) | 209.5 (0.55 s) | **270.7** (**310.9**) | — | 5,934 / **6,388 / 6,354** | 1,672 MiB |
+| **Loop (`T=2`) Plain** | 90.4 (94.5) | 90.9 (0.91 s) | 91.1 (99.1) | 148.5 | 3,482 / 3,660 / 3,617 | 1,586 MiB |
+| **Loop (`T=2`) + MTP (`--spec 5`)** | **139.8** (191.1) | 140.2 (0.91 s) | 156.3 (161.5) | 249.0 | 3,495 / 3,632 / 3,593 | 832 MiB |
+| **Loop (`T=2`) + DFlash2 Q8 (`--spec 6`)** | 139.0 (**267.5**) | **142.3** (0.92 s) | 163.8 (**214.4**) | **296.1** | 3,432 / 3,644 / 3,614 | 822 MiB |
+| **Loop (`T=2`) + DFlash2 Q4 (`--spec 6`)** | — | — | **165.8** (201.0) | 287.7 | 3,386 / 3,673 / — | **1,146 MiB** |
+
+Verification on `v0.2.28`: `loop_passes=1` bypass matches stock single-pass decode bit-for-bit (`128/128` exact tokens); `dual_coda` `STRATA_SIDE_MIXER=2` vs `0` matches bit-for-bit (`200/200` exact tokens); 64K needle retrieval passes **PASS/PASS** on both `v0.2.28` DFlash2 Q8 (`6,460 tok/s` prefill, `333.3 tok/s` decode, `26/31` accepted) and `v0.2.28` Loop (`T=2`) + DFlash2 Q8 (`3,673 tok/s` prefill, `225.7 tok/s` decode, `26/32` accepted); 0 loops across all 48 greedy generations.
+
 ### Earlier v0.2.4.1 comparison (24 October 2026)
 
 `tools/strata_bench.py --long`, same day (24 October), 3 alternating rounds, medians (each round itself the median of

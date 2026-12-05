@@ -1,11 +1,11 @@
 <h1 align="center">Strata for the RX 7900 XTX</h1>
 
-<p align="center"><b>A faster <a href="https://github.com/Niko1221/Strata">Strata</a> for the AMD Radeon RX 7900 XTX: output
-bit-identical to the original by default, Qwen4-35B-A3B + DFlash2 support, and smaller, faster EXL3 experts as an option</b><br>
+<p align="center"><b>A faster <a href="https://github.com/Niko1221/Strata">Strata</a> for the AMD Radeon RX 7900 XTX (synced to v0.2.28): output
+bit-identical to the original by default, Qwen4-35B-A3B + DFlash2 + Loop Transformer support, and smaller, faster EXL3 experts as an option</b><br>
 RX 7900 XTX (gfx1100) · Linux · ROCm · free and open source</p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.27-benchmarks.svg" alt="Strata RX 7900 XTX v0.2.27 + Qwen4-35B-A3B and DFlash2 Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Strata RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Loop Transformer Benchmark Dashboard" width="100%" />
 </p>
 
 [Strata](https://github.com/Niko1221/Strata) runs **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**,
@@ -29,19 +29,20 @@ Upstream Strata **v0.2.27** (`f73230db`, out-of-the-box `gfx1100` defaults) agai
 Upstream v0.2.27 now turns on its discrete RDNA3 WMMA/FP16 prompt & fast-decode switches by default (`STRATA_GFX11_WMMA_DEFAULTS`, `STRATA_HC_Q8`, `STRATA_PREFILL_CPU_SHARE`), more than doubling 16K/32K IQ3_S prompt reading speed over v0.2.4.1. Layering this fork's RX 7900 XTX decode, drafting, KV-streaming, and PCIe switches on top of v0.2.27 adds another **+24.2%** short-chat decode, **-27.5%** short-chat TTFT, **+17.9%** 4K prefill, **-15.3%** agent TTFT, and **+12.0%** agent decode on IQ3_S (every round of the fork beat every round of upstream in 6 of 7 rows). EXL3 2.68 gives the fastest decode (**114.5** / **113.7** tokens/s) with 10.8 GB less RAM (adding `STRATA_PREFILL_RING=512` raises EXL3 4K/16K/32K prompt reading to ~2,200 / 2,880 / 3,025 tokens/s by enabling direct ring grouping). For strict bit-exact mode matching rocBLAS/non-WMMA arithmetic, set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0` with `STRATA_PF_GU_EXACT=1` and `STRATA_PF_PIECE=8192`.
 Report: [docs/bench-results/2026-12-05-...-0.2.27](docs/bench-results/2026-12-05-community-rx-7900-xtx-gfx1100-0.2.27/).
 
-**Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS, 100% VRAM resident)** — upstream v0.2.27 `q4_lite` HIP vs this fork (`-DSTRATA_GEOMETRY=q4_lite`, 3 alternating rounds, medians; PPL `3.1395 -> 3.1399` `+0.012%` across 1,536 tokens, 12/12 top-1 match, 64K needle PASS/PASS; details in [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026)):
+**Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS, 100% VRAM resident, synced to upstream v0.2.28 / engine `0.1.75.0`)** — upstream v0.2.27 `q4_lite` HIP vs this fork (`-DSTRATA_GEOMETRY=q4_lite`, stock 327 W TDP; PPL `3.1395 -> 3.1399` `+0.012%` across 1,536 tokens, 12/12 top-1 match, 64K needle PASS/PASS; details in [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026)):
 
-| | Upstream v0.2.27 (`--spec 2`) | Optimized Engine (`--spec 2`) | Sybil + IQ4_NL MTP (`--spec 5`, 40K vocab) | Sybil + **DFlash2 Q8** (`RadixArk`, `block-input`) |
-| --- | ---: | ---: | ---: | ---: |
-| Writes answers (short chat, sampled) | 127.4 tok/s | **201.2 tok/s** (+57.9%) | **212.1 tok/s** (peak 291.3) | 208.9 tok/s (peak **414.6–435.0**) |
-| Fixed 6-prompt greedy panel (median) | — | 199.7 tok/s | 241.2 tok/s | **270.4 tok/s** (**+12.1%** vs MTP, 6/6 faster) |
-| First token (short chat) | 0.24 s | **0.15 s** (-37.5%) | **0.12 s** (-50.0%) | **0.12 s** (-50.0%) |
-| Reads a 4K / 16K / 32K prompt | 2,766 / 4,000 / 4,294 tok/s | 5,905 / 6,285 / 6,186 tok/s | 6,024 / 6,367 / 6,297 tok/s | **5,980 / 6,401 / 6,358 tok/s** (64K: **6,455**) |
-| Agent turn, first token | 1.59 s | **0.56 s** (-64.8%) | **0.54 s** (-66.0%) | **0.54–0.55 s** (-66%) |
-| Agent session, writes answers | 118.9 tok/s | **203.7 tok/s** (+71.3%) | **216.7 tok/s** (+82.3%) | **215.4–217.7 tok/s** (+83.1% at `conf=0.35`) |
-| Free VRAM (100% experts resident) | — | — | 1,660 MiB | **1,704 MiB** (Q8) / **2,006 MiB** (Q4) |
+| | Upstream (`--spec 2`) | Fork + IQ4_NL MTP (`v0.2.28`, `--spec 5`) | Fork + **DFlash2 Q8** (`v0.2.28`, `block-input`) | Fork + **Loop (T=2)** Plain | Fork + **Loop (T=2) + MTP** | Fork + **Loop (T=2) + DFlash2 Q8** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Writes answers (short chat, sampled) | 127.4 tok/s | **214.8 tok/s** (peak 292.3) | 210.3 tok/s (peak **416.5–435.0**) | 90.4 tok/s (peak 94.5) | **139.8 tok/s** (peak 191.1) | **139.0 tok/s** (peak **267.5**) |
+| Fixed 6-prompt greedy panel (median) | — | 241.8 tok/s (`<think>` 255.3) | **270.7 tok/s** (`<think>` **310.9**) | 91.1 tok/s (`<think>` 99.1) | **156.3 tok/s** (`<think>` 161.5) | **163.8 tok/s** (`<think>` **214.4**) |
+| Per-request `loop_passes=1` bypass | — | — | — | 148.5 tok/s | **249.0 tok/s** | **296.1 tok/s** |
+| First token (short chat) | 0.24 s | **0.12 s** (-50%) | **0.12 s** (-50%) | 0.23 s | 0.20 s | **0.17 s** |
+| Reads 4K / 16K / 32K prompt | 2.77K / 4.00K / 4.29K | **6.02K / 6.38K / 6.30K** | **5.93K / 6.39K / 6.35K** (64K **6.46K**) | 3.48K / 3.66K / 3.62K | 3.50K / 3.63K / 3.59K | 3.43K / 3.64K / 3.61K (64K **3.67K**) |
+| Agent session, decode (TTFT) | 118.9 tok/s (1.59 s) | **220.6 tok/s** (**0.53 s**) | 209.5–217.7 tok/s (0.54–0.55 s) | 90.9 tok/s (0.91 s) | 140.2 tok/s (0.91 s) | **142.3 tok/s** (0.92 s) |
+| Free VRAM (100% experts resident) | — | 1,660 MiB | **1,672 MiB** (Q4: **2,006 MiB**) | 1,586 MiB | 832 MiB | 822 MiB (Q4: **1,146 MiB**) |
 
-With `RadixArk/Qwen4-35B-A3B-Dflash2` (`--draft dflash2 --draft-tap block-input --draft-fallback none`), Qwen4-35B-A3B runs at **270.4 tok/s** median on our 6-prompt greedy panel (`+12.1%` over our Sybil-optimized MTP across every prompt, `1.20 ms` draft), **352.7 tok/s** decode at 64K context (`26/29` drafts accepted, needle retrieval PASS/PASS), and **400–435 tok/s** bursts on structured code/chat generation. On sampled open-ended creative chat (`strata_bench.py` `q2`/`q3`), MTP stays ~1.5% ahead (`212.1` vs `208.9 tok/s`); on multi-turn agent turns and 16K/32K prefill, DFlash2 ties or beats MTP while leaving more VRAM free.
+- **DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`):** runs at **270.7 tok/s** median on our 6-prompt greedy panel (`+12.0%` over Sybil MTP, `310.9 tok/s` on `<think>` reasoning), **333–353 tok/s** decode at 64K context (needle PASS/PASS), and **416–435 tok/s** bursts on structured code/chat generation.
+- **Loop Transformer (`Qwen4-35B-A3B-Loop.safetensors`, `T=2`, 56 effective layers):** upstream v0.2.28 disables Loop on AMD HIP GGUF (`("gguf", "hip"): False`) and turns drafting off when Loop is enabled. This fork enables `("gguf", "hip"): True` in Control/UI (`strata launch --loop on`), keeps `STRATA_SIDE_MIXER=2` active for `dual_coda` LoRAs (`+6.9%` bit-exact), keeps HIP graph capture zero-alloc up to `n<=16`, and pairs `T=2` Loop with **MTP** (`156.3 tok/s`, **+71.6%** over plain Loop) or **DFlash2** (**163.8 tok/s** direct, **214.4 tok/s** `<think>` median, **267.5 tok/s** peak, **225.7 tok/s** at 64K needle PASS/PASS — **2.2×** faster than plain Loop). Use `--vram-reserve-mib 512` to keep all 10,240/10,240 experts resident (`1,146 MiB` free with DFlash2 Q4, `822 MiB` with Q8); per-request `loop_passes=1` (or `"loop_direct_t1": true`) switches instantaneously to bit-exact stock single-pass decode (**296.1 tok/s** with DFlash2) with zero reload.
 
 <details>
 <summary><b>Earlier v0.2.4.1 comparison (24-25 October 2026, strict non-WMMA baseline)</b></summary>
@@ -114,10 +115,24 @@ The installer may set up upstream's engine; the next step replaces it.
 **2. Build this fork's engine** for gfx1100:
 
 ```bash
+# Qwen3.8-Flash-Next (default geometry)
 cmake -S engine -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
       "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL"
 cmake --build build-hip --target strata
+
+# Qwen4-35B-A3B (q4_lite geometry — compiles STRATA_WITH_LOOP and DFlash2 support automatically)
+cmake -S engine -B build-q4-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+      "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL"
+cmake --build build-q4-hip --target strata
 ```
+
+To enable the **Loop Transformer** (`Qwen4-35B-A3B-Loop.safetensors`, 147 MB from `strata-engine/Qwen4-35B-A3B-Strata`) on Qwen4-35B-A3B, use `strata launch --loop on` (enabled for AMD HIP GGUF in this fork) or add to `args`:
+
+```json
+"--loop-adapter", "/path/to/Qwen4-35B-A3B-Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--vram-reserve-mib", "512"
+```
+
+Add `"loop_direct_t1": true` in your run config to bypass to bit-exact single-pass decode (`loop_passes=1`) automatically when thinking is off, and keep `--mtp ...` or `--draft dflash2 ...` to run 2-step looped inference at **156–214+ tok/s** (up to **267.5 tok/s** peak).
 
 For the placement parity build, add `-DSTRATA_SWIGLU_SEXP` to `CMAKE_HIP_FLAGS` and use another build directory (for
 example `build-sexp`). It shifts the output once against the other builds (perplexity 4.425 -> 4.469), so

@@ -375,10 +375,10 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.deepEqual({ ...QWEN4_LOOP_READY }, table, 'server/qwen4.mjs mirrors the Python table');
   const qwen4Screen = await bundle('./src/lib/qwen4');
   assert.deepEqual({ ...qwen4Screen.QWEN4_LOOP_READY }, table, 'src/lib/qwen4.ts mirrors it');
-  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k).sort(), ['gguf/cuda', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'the GGUF build on CUDA and on Metal and the .strata builds on CUDA, HIP and Metal are ready in this release; every other combination is "coming"');
+  assert.deepEqual(Object.entries(table).filter(([, v]) => v).map(([k]) => k).sort(), ['gguf/cuda', 'gguf/hip', 'gguf/metal', 'strata/cuda', 'strata/hip', 'strata/metal'], 'all CUDA, HIP and Metal combinations (GGUF and .strata) are ready in this fork');
   assert.equal(QWEN4_LOOP_COMING_LABEL, /LOOP_COMING_LABEL = "([^"]+)"/.exec(family)[1]);
   // the rule, both mirrors: no backend means cuda, an unknown build or backend is false, UD-Q4_K_XL is the gguf source
-  const only = { ...table, 'gguf/cuda': true, 'gguf/metal': false, 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false };       // the table as it was before the .strata Loop: only gguf / cuda
+  const only = { ...table, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': false, 'strata/cuda': false, 'strata/hip': false, 'strata/metal': false };       // the table as it was before the .strata Loop: only gguf / cuda
   for (const ready of [(b, be) => qwen4LoopReady(b, be, only), (b, be) => qwen4Screen.qwen4LoopReady(b, be, only)]) {
     assert.equal(ready('UD-Q4_K_XL'), true);
     assert.equal(ready('UD-Q4_K_XL', 'cuda'), true);
@@ -392,7 +392,7 @@ test('Loop (2 steps) is "coming" per model source and backend: one table, the Py
   assert.equal(qwen4LoopReady('Compact', 'cuda'), true, 'and the .strata builds on cuda (the standalone host takes the Loop)');
   assert.equal(qwen4LoopReady('Compact', 'hip'), true, 'the standalone host on AMD (runtime evidence: the R9700 only; RDNA2 / RDNA3 / gfx1151 compile-checked)');
   assert.equal(qwen4LoopReady('Compact', 'metal'), true, 'a .strata tier on a Mac runs `strata` with the Loop');
-  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'hip'), false);
+  assert.equal(qwen4LoopReady('UD-Q4_K_XL', 'hip'), true);
   // the build and backend of a saved run config
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), 'UD-Q4_K_XL');
   assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ultra' }), 'Ultra');

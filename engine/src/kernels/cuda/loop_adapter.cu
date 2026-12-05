@@ -24,7 +24,12 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
+#if defined(__HIPCC__)
+// Keep verify decode windows (up to n <= 16, e.g. --spec 8..15) on the zero-alloc custom kernels so hipStreamBeginCapture never triggers lazy hipBLAS/Tensile loading.
+constexpr int kCublasMinTok = 17;
+#else
 constexpr int kCublasMinTok = 8;
+#endif
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
