@@ -12,6 +12,30 @@ Measured on: RX 7900 XTX 24 GB (gfx1100), Ryzen 7 9800X3D, 62 GiB RAM, Linux 7.2
 
 ## Results
 
+### Sync to upstream v0.2.27 (5 December 2026)
+
+`terminal/tools/strata_bench.py --long`, 3 alternating rounds, medians (each round the median of 3 runs per test). Upstream `v0.2.27` (`f73230db`, out-of-the-box `gfx1100` defaults including WMMA/FP16 prompt & fast-decode switches) against this fork synced to `v0.2.27` (parity build, `IQ3_S` and `EXL3 2.68` packs):
+
+| Test | Upstream v0.2.27 (IQ3_S) | Synced Fork (IQ3_S) | vs Upstream | Synced Fork (EXL3 2.68) | EXL3 vs Upstream |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short chat, writes answers | 89.6 tokens/s | **111.3 tokens/s** | **+24.2%** | **114.5 tokens/s** | **+27.8%** |
+| Short chat, first token | 0.40 s | **0.29 s** | **-27.5%** | 0.46 s | +15.0% |
+| 4K prompt, reads | 1,844.5 tokens/s | **2,174.8 tokens/s** | **+17.9%** | 1,815.2 tokens/s | -1.6% |
+| 16K prompt, reads | 3,421.5 tokens/s | **3,572.7 tokens/s** | **+4.4%** | 2,649.4 tokens/s | -22.6% |
+| 32K prompt, reads | 3,754.3 tokens/s | 3,703.0 tokens/s | -1.4% | 2,871.7 tokens/s | -23.5% |
+| Agent session, first token per turn | 1.70 s | **1.44 s** | **-15.3%** | 2.07 s | +21.8% |
+| Agent session, writes answers | 100.2 tokens/s | **112.2 tokens/s** | **+12.0%** | **113.7 tokens/s** | **+13.5%** |
+
+Every round of the synced fork (`IQ3_S`) beat every round of upstream in 6 of 7 rows. Report: [docs/bench-results/2026-12-05-...-0.2.27](bench-results/2026-12-05-community-rx-7900-xtx-gfx1100-0.2.27/).
+
+Two merge bugs were caught and fixed during verification:
+- `STRATA_PF_COPY2=1` alternated H2D expert copies across `m.copy` and `m.copy2`, while `v0.2.27`'s batched `flush` and `fz_staged` paths only waited on the last slot's event (assuming a single in-order stream), causing non-deterministic reads on the unsynchronized stream; fixed in `engine/src/prefill/prefill.cpp` to wait on the latest slot of each stream parity (and disabling dual-stream copy when `sparse_copied` is active).
+- `v0.2.27`'s new fused `native_gu_swiglu_kernel` in `engine/src/kernels/cuda/iq_kernels.cu` hardcoded `__expf(-gg)` instead of `STRATA_SWIGLU_EXP(-gg)`, fixed so `-DSTRATA_SWIGLU_SEXP` covers all GPU expert SwiGLU paths.
+
+Verified after fixes: 8/8 identical outputs with full fork flags at `cache=2000`, bit-exact `STRATA_CPU_PARITY=1` placement invariance across `cache=8000 / 2000 / 500` slots on `IQ3_S`, and bit-exact match of `EXL3 2.68` across `cache=8000 / 2000` and against the pre-sync `7c5de68d` binary.
+
+### Earlier v0.2.4.1 comparison (24 October 2026)
+
 `tools/strata_bench.py --long`, same day (24 October), 3 alternating rounds, medians (each round itself the median of
 3 runs per test). Upstream v0.2.4.1 (`8183c6b6`, engine 0.1.49.1; its defaults, every output-changing switch off)
 against this fork merged with v0.2.4.1 (parts 1-6 with the parity build, `STRATA_MTP_HIP_PRIO=1`, engine `8928808b`):
@@ -29,7 +53,7 @@ against this fork merged with v0.2.4.1 (parts 1-6 with the parity build, `STRATA
 Every round of the fork beat every round of upstream in every row but the last, where the rounds overlap (fork
 91.5-102.9, upstream 89.4-93.3 tokens/s). Both engines measured 5-7% below the 14 October runs on this PC (the machine,
 not the code: upstream lost the same share), so across dates compare the percentages. Report:
-[bench/results/2026-10-24-...-0.2.4](../bench/results/2026-10-24-community-rx-7900-xtx-gfx1100-0.2.4/).
+[docs/bench-results/2026-10-24-...-0.2.4](bench-results/2026-10-24-community-rx-7900-xtx-gfx1100-0.2.4/).
 Merging v0.2.4.1 (1,836 upstream commits) changed none of this fork's output: kl.py over 2,557 positions after 16K,
 16K and 64K prompts gives the same top token everywhere, mean KL 0.0000, perplexity 4.447 = 4.447 against the
 0.1.44.1-based engine `d4b184ee`. A fresh 32K prompt with exact 32K chunks gives the 8K-chunk run's residual stream
@@ -50,9 +74,9 @@ The previous comparison, against upstream 0.1.44.1 (14 October, engine `d4b184ee
 | Agent session, writes answers | 96.4 tokens/s | 102.5 tokens/s | **+6%** |
 
 Reports:
-[bench/results/2026-10-14-...-0.1.44-cum](../bench/results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44-cum/); the
+[docs/bench-results/2026-10-14-...-0.1.44-cum](bench-results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44-cum/); the
 same comparison before part 6 (short chat +10%, agent sessions +2%):
-[2026-10-14-...-0.1.44](../bench/results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44/).
+[2026-10-14-...-0.1.44](bench-results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44/).
 Merging 0.1.44.1 changed none of this fork's output (kl.py: 2,557 positions identical, perplexity 4.447 = 4.447, with
 8K and with exact 32K chunks), and decode did not get slower: with the same drafts on both engines (5 paired rounds,
 3,580 windows, every reply identical) the merged engine takes 30.49 ms a window against 30.75 before it. Regular
@@ -71,8 +95,8 @@ The earlier comparison, against upstream main `a0116b27` (13 October, strict con
 | Agent session, first token per turn | 3.90 s | 2.92 s | **-25%** |
 | Agent session, writes answers | 96.6 tokens/s | 107.0 tokens/s | **+11%** |
 
-Reports: [upstream and PR #2231](../bench/results/2026-10-13-community-rx-7900-xtx-gfx1100-exact-speedups/),
-[PR #2231 and this branch](../bench/results/2026-10-13-community-rx-7900-xtx-gfx1100-gu-exact/). In the prompt and
+Reports: [upstream and PR #2231](bench-results/2026-10-13-community-rx-7900-xtx-gfx1100-exact-speedups/),
+[PR #2231 and this branch](bench-results/2026-10-13-community-rx-7900-xtx-gfx1100-gu-exact/). In the prompt and
 first-token rows every round of this branch beat every round of the engine it was compared with; decode moves a few
 percent between runs (the drafts follow measured timings), so read its rows as approximate.
 

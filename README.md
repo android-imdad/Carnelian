@@ -10,6 +10,24 @@ a 125-billion-parameter model, on one gaming PC. This fork tunes it for the RX 7
 for quality. The exceptions are opt-in: a parity build, described under [Install](#install), and the
 [EXL3 experts](#exl3-experts-smaller-faster-similar-quality), a smaller quantization of the model's experts.
 
+Upstream Strata **v0.2.27** (`f73230db`, out-of-the-box `gfx1100` defaults) against this fork synced to v0.2.27, same PC, same day (5 December 2026), 3 alternating rounds, medians (RX 7900 XTX 24 GB, Ryzen 7 9800X3D, 62.4 GiB RAM, Linux, ROCm 10.2, Qwen3.8-Flash-Next):
+
+| | Upstream v0.2.27 (IQ3_S) | Synced Fork (IQ3_S) | vs Upstream | Synced Fork (EXL3 2.68) | EXL3 vs Upstream |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Writes answers (short chat) | 89.6 tokens/s | **111.3 tokens/s** | **+24.2%** | **114.5 tokens/s** | **+27.8%** |
+| First token (short chat) | 0.40 s | **0.29 s** | **-27.5%** | 0.46 s | +15.0% |
+| Reads a 4K prompt | 1,844.5 tokens/s | **2,174.8 tokens/s** | **+17.9%** | 1,815.2 tokens/s | -1.6% |
+| Reads a 16K prompt | 3,421.5 tokens/s | **3,572.7 tokens/s** | **+4.4%** | 2,649.4 tokens/s | -22.6% |
+| Reads a 32K prompt | 3,754.3 tokens/s | 3,703.0 tokens/s | -1.4% | 2,871.7 tokens/s | -23.5% |
+| Agent turn, first token | 1.70 s | **1.44 s** | **-15.3%** | 2.07 s | +21.8% |
+| Agent session, writes answers | 100.2 tokens/s | **112.2 tokens/s** | **+12.0%** | **113.7 tokens/s** | **+13.5%** |
+
+Upstream v0.2.27 now turns on its discrete RDNA3 WMMA/FP16 prompt & fast-decode switches by default (`STRATA_GFX11_WMMA_DEFAULTS`, `STRATA_HC_Q8`, `STRATA_PREFILL_CPU_SHARE`), more than doubling 16K/32K IQ3_S prompt reading speed over v0.2.4.1. Layering this fork's RX 7900 XTX decode, drafting, KV-streaming, and PCIe switches on top of v0.2.27 adds another **+24.2%** short-chat decode, **-27.5%** short-chat TTFT, **+17.9%** 4K prefill, **-15.3%** agent TTFT, and **+12.0%** agent decode on IQ3_S (every round of the fork beat every round of upstream in 6 of 7 rows). EXL3 2.68 gives the fastest decode (**114.5** / **113.7** tokens/s) with 10.8 GB less RAM (adding `STRATA_PREFILL_RING=512` raises EXL3 4K/16K/32K prompt reading to ~2,200 / 2,880 / 3,025 tokens/s by enabling direct ring grouping). For strict bit-exact mode matching rocBLAS/non-WMMA arithmetic, set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0` with `STRATA_PF_GU_EXACT=1` and `STRATA_PF_PIECE=8192`.
+Report: [docs/bench-results/2026-12-05-...-0.2.27](docs/bench-results/2026-12-05-community-rx-7900-xtx-gfx1100-0.2.27/).
+
+<details>
+<summary><b>Earlier v0.2.4.1 comparison (24-25 October 2026, strict non-WMMA baseline)</b></summary>
+
 Upstream Strata v0.2.4.1 against this fork (merged with v0.2.4.1), same PC, same day, alternating rounds, medians of 3
 (RX 7900 XTX 24 GB, Ryzen 7 9800X3D, 62 GiB RAM, Linux, ROCm 10.2, IQ3_S):
 
@@ -23,41 +41,15 @@ Upstream Strata v0.2.4.1 against this fork (merged with v0.2.4.1), same PC, same
 | Agent turn, first token | 3.98 s | 2.99 s | **-25%** |
 | Agent session, writes answers | 90.3 tokens/s | 95.3 tokens/s | +5.5% |
 
-The fork runs the settings below, including the opt-in parity build, exact 32K prompt chunks and the draft rule
-`STRATA_SPEC_CUM=0.5` (engine `8928808b`). Upstream runs its defaults with every output-changing switch off. Every
-round of the fork beat every round of upstream in every row except agent-session writing speed, where the rounds
-overlap (fork 91.5-102.9, upstream 89.4-93.3 tokens/s); writing speed moves a few percent between runs. Both engines
-measured 5-7% below the 14 October runs on this PC, so compare the percentages, not the absolute numbers, across dates.
-Report: [bench/results/2026-10-24-...-0.2.4](bench/results/2026-10-24-community-rx-7900-xtx-gfx1100-0.2.4/)
-(the earlier comparison against 0.1.44.1:
-[2026-10-14-...-0.1.44-cum](bench/results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44-cum/)).
+Report: [docs/bench-results/2026-10-24-...-0.2.4](docs/bench-results/2026-10-24-community-rx-7900-xtx-gfx1100-0.2.4/)
+(earlier 0.1.44.1 comparison:
+[2026-10-14-...-0.1.44-cum](docs/bench-results/2026-10-14-community-rx-7900-xtx-gfx1100-0.1.44-cum/),
+three extra exact switches `89ef4423`:
+[2026-10-24-...-speed](docs/bench-results/2026-10-24-community-rx-7900-xtx-gfx1100-speed/),
+and EXL3 2.68 vs v0.2.4.1:
+[2026-10-25-...-exl3](docs/bench-results/2026-10-25-community-rx-7900-xtx-gfx1100-exl3/)).
 
-Newer, with the same output: three more bit-exact switches (engine `89ef4423`, [Settings](#settings)) against the
-engine above, same day, 3 alternating rounds, medians: reads 4K prompts **+3.2%** (1,419 -> 1,464 tokens/s), 16K +1.8%,
-32K +1.7%, agent turn first token **-3.1%** (2.87 -> 2.78 s), writes answers +2.3% short chat / +1.8% agent sessions
-(those rounds overlap; with the drafts held fixed, decode is **+4.8%**). Report:
-[bench/results/2026-10-24-...-speed](bench/results/2026-10-24-community-rx-7900-xtx-gfx1100-speed/).
-
-**Newest, opt-in: EXL3 experts.** The same model with its routed experts in turboderp's
-[EXL3](https://github.com/turboderp-org/exllamav3) 2.68-bit format instead of IQ3_S: the experts are **22% smaller**
-(39.5 GB instead of 50.3 GB), the quality is within 0.2% on chat and 5% better on long code and documents
-(perplexity below). Upstream Strata v0.2.4.1 (IQ3_S, its defaults) against this fork with the EXL3 experts, same PC, same day,
-3 alternating rounds, medians; every round of the fork beat every round of upstream in every row:
-
-| | Upstream v0.2.4.1 (IQ3_S) | This fork, EXL3 2.68 experts | |
-| --- | ---: | ---: | ---: |
-| Writes answers (short chat) | 87.3 tokens/s | 115.1 tokens/s | **+32%** |
-| First token (short chat) | 1.16 s | 0.40 s | **-66%** |
-| Reads a 4K prompt | 1,066 tokens/s | 1,882 tokens/s | **+76%** |
-| Reads a 16K prompt | 1,378 tokens/s | 2,247 tokens/s | **+63%** |
-| Reads a 32K prompt | 1,398 tokens/s | 2,278 tokens/s | **+63%** |
-| Agent turn, first token | 3.83 s | 1.69 s | **-56%** |
-| Agent session, writes answers | 97.2 tokens/s | 110.9 tokens/s | **+14%** |
-
-Against this fork's own IQ3_S experts (the same engine `7c5de68d` and settings), EXL3 writes answers 9-12% faster and
-reads prompts 13-30% faster. Report:
-[bench/results/2026-10-25-...-exl3](bench/results/2026-10-25-community-rx-7900-xtx-gfx1100-exl3/). Sizes,
-perplexity and how to set it up: [EXL3 experts](#exl3-experts-smaller-faster-similar-quality).
+</details>
 
 Decode is also deterministic: the same question gives the same answer whatever the drafter does (and, with an opt-in
 build, whatever the expert placement).
@@ -104,7 +96,7 @@ The installer may set up upstream's engine; the next step replaces it.
 **2. Build this fork's engine** for gfx1100:
 
 ```bash
-cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+cmake -S engine -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
       "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL"
 cmake --build build-hip --target strata
 ```
@@ -119,14 +111,16 @@ write upstream's engine back into the config, so check `"exe"` after running the
 
 ## Settings
 
-Add to `env` (all bit-exact):
+Add to `env`:
 
 ```json
-"STRATA_PF_GU_EXACT": "1",
 "STRATA_WAIT_FUSE": "1", "STRATA_MMVQ_IL_PLAIN": "1", "STRATA_COMBINE_HITS": "1", "STRATA_ROUTE_PUB": "1",
 "STRATA_WAIT_COMBINE": "1", "STRATA_PF_LEAN_ISSUE": "1", "STRATA_PF_COPY2": "1", "STRATA_IO_THREADS": "64",
-"STRATA_IQ_MT_MIN": "1"
+"STRATA_IQ_MT_MIN": "1", "STRATA_SPEC_CUM": "0.5", "STRATA_PCIE_USAGE": "1", "STRATA_PCIE_KEEP": "96",
+"STRATA_GFX11_CHUNK": "1"
 ```
+
+Do **not** set `STRATA_SH_STREAM=1` or `STRATA_DF_BRANCH=1` on v0.2.27 (they can hang the 1-token window warm-up on Linux/ROCm). With the EXL3 2.68 pack, also add `"STRATA_PREFILL_RING": "512"` so its fused prompt kernels use direct ring grouping (`px_direct`). For strict bit-exact non-WMMA mode (matching rocBLAS), add `"STRATA_GFX11_WMMA_DEFAULTS": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0", "STRATA_PF_GU_EXACT": "1", "STRATA_PF_PIECE": "8192", "STRATA_PF_DOWN_STREAMS": "4"`.
 
 and to `args`, for deterministic decode with faster drafting:
 
