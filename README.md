@@ -1,11 +1,11 @@
-<h1 align="center">Strata for the RX 7900 XTX</h1>
+<h1 align="center">Mica</h1>
 
-<p align="center"><b>A faster <a href="https://github.com/Niko1221/Strata">Strata</a> for the AMD Radeon RX 7900 XTX (synced to v0.2.28): output
-bit-identical to the original by default, Qwen4-35B-A3B + DFlash2 + Loop Transformer support, and smaller, faster EXL3 experts as an option</b><br>
+<p align="center"><b>High-speed AMD RX 7900 XTX fork of <a href="https://github.com/Niko1221/Strata">Strata</a> (synced to v0.2.28): output
+bit-identical to upstream by default, Qwen4-35B-A3B + DFlash2 + optional Loop Transformer, and smaller, faster EXL3 experts</b><br>
 RX 7900 XTX (gfx1100) · Linux · ROCm · free and open source</p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Strata RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Loop Transformer Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Mica RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Optional Loop Transformer Benchmark Dashboard" width="100%" />
 </p>
 
 [Strata](https://github.com/Niko1221/Strata) runs **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**,
@@ -106,8 +106,8 @@ identical output (+8% agent decode). `STRATA_SPEC_CUM=0.5` keeps drafts while th
 `strata-<model>.json` config:
 
 ```bash
-git clone https://github.com/android-imdad/Strata-7900xtx.git Strata
-cd Strata
+git clone https://github.com/android-imdad/Mica.git
+cd Mica
 ./setup.sh
 ```
 
@@ -302,7 +302,7 @@ Start it with `./setup.sh` as usual. The app opens at `http://127.0.0.1:8080`, a
 To measure your own card, run `./bench.sh` (5-10 minutes: chat, 4K / 16K prompts and an agent-style session). The
 numbers above come from this benchmark.
 
-Problems with this fork's changes: open an [issue here](https://github.com/android-imdad/Strata-7900xtx/issues). For
+Problems with Mica's changes: open an [issue here](https://github.com/android-imdad/Mica/issues). For
 everything else, see [upstream's issues](https://github.com/Niko1221/Strata/issues).
 
 ## Why a fork and not merged upstream
