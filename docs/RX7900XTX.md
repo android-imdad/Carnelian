@@ -36,26 +36,34 @@ Verified after fixes: 8/8 identical outputs with full fork flags at `cache=2000`
 
 ### Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS) on RX 7900 XTX (5 December 2026)
 
-All 10,240 experts fit in VRAM (`16.25 GiB`, zero-doorbell HIP graph) alongside the in-file `blk.40` MTP draft layer (`Q5_K/Q5_K`). `terminal/tools/strata_bench.py --long`, 3 alternating rounds (Round 2 reversed), medians:
+All 10,240 experts fit in VRAM (`16.25 GiB`, zero-doorbell HIP graph) alongside the in-file `blk.40` MTP draft layer. `terminal/tools/strata_bench.py --long`, 3 alternating rounds (Round 2 reversed), medians (stock 327 W TDP):
 
-| Test | Upstream v0.2.27 `q4_lite` (`--spec 2`) | Optimized Engine (`--spec 2`, same CLI) | Engine vs Base | Optimized Full (`--spec 3`, `--mtp-q4 all`, `draft_vocab.bin`, 128K VRAM KV) | Full vs Base |
+| Test | Upstream v0.2.27 `q4_lite` (`--spec 2`) | Optimized Engine (`--spec 2`, same CLI) | Engine vs Base | Optimized Full (`--spec 5`, `IQ4_NL` MTP, 40K `draft_vocab_en.bin`, `--mtp-q4 all`, `STRATA_SPEC_CUM=0.5`, 128K VRAM KV) | Full vs Base |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Short chat, writes answers | 125.3 tokens/s | **177.7 tokens/s** (peak 207.5) | **+41.8%** | **184.0 tokens/s** (peak 245.4) | **+46.8%** |
-| Short chat, first token | 0.24 s | **0.16 s** | **-33.3%** | **0.15 s** | **-37.5%** |
-| 4K prompt, reads | 2,763.3 tokens/s (1.47 s) | **5,948.5 tokens/s** (0.69 s) | **+115.3%** | **6,082.6 tokens/s** (0.67 s) | **+120.1%** |
-| 16K prompt, reads | 4,006.8 tokens/s (4.03 s) | **6,247.3 tokens/s** (2.59 s) | **+55.9%** | **6,420.9 tokens/s** (2.52 s) | **+60.3%** |
-| 32K prompt, reads | 4,304.9 tokens/s (7.47 s) | **6,207.6 tokens/s** (5.18 s) | **+44.2%** | **6,334.8 tokens/s** (5.08 s) | **+47.2%** |
-| Agent session, first token per turn | 1.58 s | **0.56 s** | **-64.6%** | **0.54 s** | **-65.8%** |
-| Agent session, writes answers | 118.0 tokens/s | **175.0 tokens/s** | **+48.3%** | **197.1 tokens/s** (peak 221.7) | **+67.0%** |
+| Short chat, writes answers | 127.4 tokens/s | **201.2 tokens/s** (peak 226.8) | **+57.9%** | **205.3 tokens/s** (peak **292.3**) | **+61.1%** |
+| Short chat, first token | 0.24 s | **0.15 s** | **-37.5%** | **0.12 s** | **-50.0%** |
+| 4K prompt, reads | 2,765.5 tokens/s (1.47 s) | **5,904.8 tokens/s** (0.69 s) | **+113.5%** | **6,070.7 tokens/s** (0.67 s) | **+119.5%** |
+| 16K prompt, reads | 3,999.8 tokens/s (4.03 s) | **6,285.2 tokens/s** (2.57 s) | **+57.1%** | **6,384.4 tokens/s** (2.53 s) | **+59.6%** |
+| 32K prompt, reads | 4,293.6 tokens/s (7.49 s) | **6,185.9 tokens/s** (5.20 s) | **+44.1%** | **6,305.6 tokens/s** (5.10 s) | **+46.9%** |
+| Agent session, first token per turn | 1.59 s | **0.56 s** | **-64.8%** | **0.53 s** | **-66.7%** |
+| Agent session, writes answers | 118.9 tokens/s | **203.7 tokens/s** | **+71.3%** | **212.4 tokens/s** (peak 241.1) | **+78.6%** |
+
+On a fixed 6-prompt 256-token decode panel (`--prompt-cache 0`, noise-controlled Control→Candidate→Control ablation, measured hardware VRAM read ceiling 781.5 GB/s), sustained decode reaches **240.1 tokens/s** median (peak **254.9 tokens/s**, `8.74 ms/window = 7.71 ms verify + 1.02 ms draft`, `2.11 tok/win`, ~54–64% of theoretical hardware roofline). Opt-in `STRATA_GDN_CHUNKED=1` raises 16K prefill another +8.2% to **6,937 tokens/s** (kept opt-in to keep short-prompt full-vocab KL below 0.016).
 
 What changed for `q4_lite` on HIP (`gfx1100`):
-- **Ported `STRATA_Q4_OPT` to HIP** (`engine/cmake/strata_geometry.cmake`, `engine/src/kernels/cuda/verify_kernels.cu`): enabled `STRATA_Q4_OPT=1` on HIP `q4_lite` builds and ported `route_and_plan_256x8` and `resident_plan_warp_kernel` to RDNA3 wave32 using a branchless 8/10-bit `__ballot` match helper replacing CUDA's `__match_any_sync` (guarded by `hipDeviceAttributeWarpSize == 32`). Cuts router (`1.18 -> 0.60 ms/win`) and plan+bell (`0.25 -> 0.09 ms/win`) and unlocks `n==1` `STRATA_LFUSE` + 2048-wide `bf16_f32_mmvf_multi_aux_cta_kernel`.
+- **Ported `STRATA_Q4_OPT` to HIP** (`engine/cmake/strata_geometry.cmake`, `engine/src/kernels/cuda/verify_kernels.cu`): enabled `STRATA_Q4_OPT=1` on HIP `q4_lite` builds and ported `route_and_plan_256x8` and `resident_plan_warp_kernel` to RDNA3 wave32 using a branchless 8/10-bit `__ballot` match helper replacing CUDA's `__match_any_sync` (guarded by `hipDeviceAttributeWarpSize == 32`). Cuts router (`1.18 -> 0.60 ms/win`) and plan+bell (`0.25 -> 0.09 ms/win`) and unlocks `n==1` `STRATA_LFUSE`.
+- **Wave32 warp-per-row `uint4` BF16 router GEMV** (`engine/src/kernels/cuda/native_bf16.cu`): added `bf16_f32_mmvf_w32_kernel` for `n_in == 2048`, `NT = 1..8` (0 LDS, 0 `__syncthreads()`, coalesced 128-bit `uint4` weights + `float4` activations, `s26ts::tsum` DPP reduction, `STRATA_BF16_W32=0` disables), eliminating barrier overhead and fixing `--spec 5` shared-gate unfusion (`+0.92%` C-X-C).
 - **Fixed `STRATA_ATTN_LANECELL=1` VGPR spilling on `q4_lite`** (`engine/include/strata/core/gfx11_extra.hpp`): with `STRATA_KV_FP8=1` compiled into non-Flash-Next geometries, `attn_chunk_kernel<1, true>` spilled 584 VGPRs (2,060 B scratch/thread) on `gfx1100`, stalling QSA attention (`1.82 -> 0.41 ms`) and scores+topk (`1.09 -> 0.12 ms`). Disabled `STRATA_ATTN_LANECELL` and `STRATA_MMVF_ROWS` defaults on `STRATA_Q4_OPT` builds and enabled `STRATA_EXP_MODE=8`, `STRATA_MMVQ_IL_PLAIN=1`, `STRATA_VERIFY_QDEDUP=1`, `STRATA_GR_Q8_PFS=0`, `STRATA_GR_Q8_DOWN_MODE=1`, and `STRATA_PF_HCDOWN=1`.
+- **16-chunk HC `down` + 128-block `G=2` HC `up`** (`engine/src/kernels/cuda/fused_gr.cu`, `engine/include/strata/core/gfx11_extra.hpp`): set `q8_chunk_cols(2048) = 512` (16 chunks / 144 blocks on 96 CUs, −20% HC down), switched `q4_lite` HC `up` to `STRATA_QFUSE_HC_LOCAL=0` (`gr_up_q8_wide_kernel`, 128 blocks across all 96 CUs instead of 64-block `q32` leaving 32 CUs idle, `+2.06%` bit-exact), and added 2-row load grouping (`STRATA_GRUP_WIDE_G=2` + `Q8_UPS` sizing, `+0.18%` bit-exact).
+- **Linux ROCm HSA multi-stream overlap + MES queue priming + shared-expert Q8_1 reuse** (`engine/include/strata/core/gfx11_extra.hpp`, `engine/src/program/generate.cpp`, `engine/src/core/verify.cpp`): on Linux (`!windows`), enabled `STRATA_SH_STREAM=1` (`+3.37%`) and `STRATA_SIDE_MIXER=2` (`+4.74%`, combined `+8.3%` bit-exact), extended `prime_hw_queues` `"nn"` to discrete RDNA3 Linux (eliminating ~1-in-4 bimodal MES compute-pipe slow starts, locking 6/6 fresh starts to `7.62 ± 0.01 ms`), and reused `nat_xq_` from `q8_ffn` on `sh_cs_` when `!had_gu` (`STRATA_SH_QDEDUP`, eliminating 40 redundant quantizes/window, `+0.21%` bit-exact).
 - **Wired `T_Q4_K` down into FP16 WMMA prefill** (`engine/src/prefill/moe_fused_iq.cu`): `native_h11p_kernel` already decoded `T_Q4_K` with `KQD256`, so wiring `T_Q4_K` (`D_ROWS_K % 256 == 0`) into `d_covered_on`, `h11p_takes_pair`, and `STRATA_NH_D` moved all 40 Qwen4 layers off the FP16 dequant+GEMM fallback (`823 -> 134 ms` at 4K, 6.1x faster). Combined with `STRATA_PF_HCDOWN=1` (`247 -> 31 ms` HC read, 8x faster), 4K prefill more than doubled.
-- **16-chunk HC Q8 decode** (`engine/src/kernels/cuda/fused_gr.cu`): set `q8_chunk_cols(2048) = 512` on `q4_lite` HIP (16 chunks / 144 blocks instead of 8 chunks / 72 blocks on 96 CUs, half LDS and VGPR pressure), cutting `hc0+hc1 down` by 20% (`0.90 -> 0.72 ms/win`).
 - **Vectorized `float4` gated MoE combine** (`engine/src/kernels/cuda/native_moe.cu`): added `combine_kU_vec4_hits_gated` with exact `ZADD` + `GATED` FP contraction semantics.
 
-Verified: bit-exact match against baseline with `STRATA_Q4_OPT=0`, 100% deterministic greedy decode, exact math (`127 * 43 + 891 = 6352`), and 18.5K needle-in-a-haystack recall at 50% depth.
+Quality & correctness verification (against untouched upstream `v0.2.27` `base-mtp2`):
+- **Teacher-forced perplexity** (1,536 real continuation tokens across 256+512 docs, 4K+512 code, 16K+512 code): `3.1395 -> 3.1399` (**+0.012%**, 95% CI `[-0.788%, +0.819%]`), top-1 match **96.94%**, mean top-64 KL **0.00824**.
+- **Full-vocab (248,320) first-token KLD** (12 fresh prompts): short **0.0135**, 4K **0.0058**, 16K **0.00017**, **12/12 (100%)** top-1 exact match.
+- **64K needle-in-a-haystack retrieval** (two passkeys at 50% and 95% depth): **PASS / PASS** (64,000 tokens prefilled in 10.01 s at 6,395 tok/s; decoded at 235.0 tok/s).
+- **Determinism:** bit-exact match across single-stream vs `SH_STREAM=1 + SIDE_MIXER=2` (all trials identical MD5 token hash) and bit-exact baseline match with `STRATA_Q4_OPT=0`.
 
 ### Earlier v0.2.4.1 comparison (24 October 2026)
 

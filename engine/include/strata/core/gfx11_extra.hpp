@@ -76,6 +76,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
 #if defined(STRATA_Q4_OPT)
         {"STRATA_GR_Q8_PFS", "0"},
         {"STRATA_GR_Q8_DOWN_MODE", "1"},
+        // On q4_lite (N=2048), Q32_BLOCKS=64 leaves 32 of 96 CUs idle; 128-block gr_up_q8_wide_kernel (G=2) saturates all 96 CUs (+2.2%).
+        {"STRATA_QFUSE_HC_LOCAL", "0"},
+        {"STRATA_GRUP_WIDE_G", "2"},
         {"STRATA_EXP_MODE", "8"},
         {"STRATA_MMVQ_IL_PLAIN", "1"},
         {"STRATA_VERIFY_QDEDUP", "1"},
@@ -83,6 +86,14 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GR_Q8_PFS", "1"},
 #endif
     };
+#if defined(STRATA_Q4_OPT)
+    if (!windows) {
+        // On Linux ROCm (HSA user-mode queues, no WDDM overhead), overlapping the mixer side branches and shared expert
+        // saturates all 96 CUs across both halves of each layer (+8.3% bit-exact; paired with prime_hw_queues "nn").
+        t.push_back({"STRATA_SH_STREAM", "1"});
+        t.push_back({"STRATA_SIDE_MIXER", "2"});
+    }
+#endif
     if (windows) {
         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.

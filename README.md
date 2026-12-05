@@ -25,14 +25,15 @@ Upstream Strata **v0.2.27** (`f73230db`, out-of-the-box `gfx1100` defaults) agai
 Upstream v0.2.27 now turns on its discrete RDNA3 WMMA/FP16 prompt & fast-decode switches by default (`STRATA_GFX11_WMMA_DEFAULTS`, `STRATA_HC_Q8`, `STRATA_PREFILL_CPU_SHARE`), more than doubling 16K/32K IQ3_S prompt reading speed over v0.2.4.1. Layering this fork's RX 7900 XTX decode, drafting, KV-streaming, and PCIe switches on top of v0.2.27 adds another **+24.2%** short-chat decode, **-27.5%** short-chat TTFT, **+17.9%** 4K prefill, **-15.3%** agent TTFT, and **+12.0%** agent decode on IQ3_S (every round of the fork beat every round of upstream in 6 of 7 rows). EXL3 2.68 gives the fastest decode (**114.5** / **113.7** tokens/s) with 10.8 GB less RAM (adding `STRATA_PREFILL_RING=512` raises EXL3 4K/16K/32K prompt reading to ~2,200 / 2,880 / 3,025 tokens/s by enabling direct ring grouping). For strict bit-exact mode matching rocBLAS/non-WMMA arithmetic, set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0` with `STRATA_PF_GU_EXACT=1` and `STRATA_PF_PIECE=8192`.
 Report: [docs/bench-results/2026-12-05-...-0.2.27](docs/bench-results/2026-12-05-community-rx-7900-xtx-gfx1100-0.2.27/).
 
-**Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS, 100% VRAM resident)** — upstream v0.2.27 `q4_lite` HIP vs this fork (`-DSTRATA_GEOMETRY=q4_lite`, 3 alternating rounds, medians; details in [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026)):
+**Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS, 100% VRAM resident)** — upstream v0.2.27 `q4_lite` HIP vs this fork (`-DSTRATA_GEOMETRY=q4_lite`, 3 alternating rounds, medians; PPL `3.1395 -> 3.1399` `+0.012%` across 1,536 tokens, 12/12 top-1 match, 64K needle PASS/PASS; details in [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026)):
 
-| | Upstream v0.2.27 (`--spec 2`) | Optimized Engine (`--spec 2`) | Optimized Full (`--spec 3`, `--mtp-q4 all`, `draft_vocab.bin`, 128K VRAM KV) |
+| | Upstream v0.2.27 (`--spec 2`) | Optimized Engine (`--spec 2`) | Optimized Full (`--spec 5`, `IQ4_NL` MTP, 40K `draft_vocab_en.bin`, `--mtp-q4 all`, 128K VRAM KV) |
 | --- | ---: | ---: | ---: |
-| Writes answers (short chat) | 125.3 tokens/s | **177.7 tokens/s** (+41.8%) | **184.0 tokens/s** (+46.8%, peak 245.4) |
-| Reads a 4K / 16K / 32K prompt | 2,763 / 4,007 / 4,305 tok/s | **5,949 / 6,247 / 6,208 tok/s** | **6,083 / 6,421 / 6,335 tok/s** (+120% / +60% / +47%) |
-| Agent turn, first token | 1.58 s | **0.56 s** (-64.6%) | **0.54 s** (-65.8%) |
-| Agent session, writes answers | 118.0 tokens/s | **175.0 tokens/s** (+48.3%) | **197.1 tokens/s** (+67.0%, peak 221.7) |
+| Writes answers (short chat) | 127.4 tokens/s | **201.2 tokens/s** (+57.9%) | **205.3 tokens/s** (+61.1%, peak **292.3**) |
+| First token (short chat) | 0.24 s | **0.15 s** (-37.5%) | **0.12 s** (-50.0%) |
+| Reads a 4K / 16K / 32K prompt | 2,766 / 4,000 / 4,294 tok/s | **5,905 / 6,285 / 6,186 tok/s** | **6,071 / 6,384 / 6,306 tok/s** (+120% / +60% / +47%) |
+| Agent turn, first token | 1.59 s | **0.56 s** (-64.8%) | **0.53 s** (-66.7%) |
+| Agent session, writes answers | 118.9 tokens/s | **203.7 tokens/s** (+71.3%) | **212.4 tokens/s** (+78.6%, peak 241.1) |
 
 <details>
 <summary><b>Earlier v0.2.4.1 comparison (24-25 October 2026, strict non-WMMA baseline)</b></summary>

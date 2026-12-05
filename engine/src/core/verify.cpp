@@ -3272,6 +3272,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            // When sh_fork is on and HC half=1 (q8_ffn) already quantized xm into nat_xq_ before ev_fork_,
+            // and the layer is not Hadamard-folded (so cs only reads nat_xq_), sh_cs_ can read nat_xq_ directly
+            // without a redundant native_quantize_q8_1 launch (bit-exact, gated by STRATA_SH_QDEDUP).
+            static const bool sh_qdedup_env = [] {
+                const char* v = std::getenv("STRATA_SH_QDEDUP");
+#ifdef STRATA_Q4_OPT
+                return v ? (std::atoi(v) != 0) : true;
+#else
+                return v != nullptr && std::atoi(v) != 0;
+#endif
+            }();
+            const bool sh_q8_ready = sh_fork && sh_qdedup_env && q8_ffn &&
+                                     strata::kernels::cpu::expert_layout().native &&
+                                     !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
@@ -3279,7 +3293,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    (qdedup || sh_q8_ready) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
 #ifdef STRATA_Q4_OPT   // (lfuse_on is true for n == 1 on this shape; the gate / up pair bit stays n > 1)
 #define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0)
 #else

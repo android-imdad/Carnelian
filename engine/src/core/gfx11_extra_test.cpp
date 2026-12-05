@@ -36,6 +36,7 @@ static bool has_kv(const std::vector<std::pair<std::string, std::string>>& t, co
 }
 
 static void clear_all_gfx11_vars() {
+    for (const auto& kv : strata::core::gfx11_discrete_exact_env("gfx1100", false, false)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_exact_env("gfx1100", false, true)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_wmma_env("gfx1100", false)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_parallel_env("gfx1100", 4, false)) unset_var(kv.first.c_str());
@@ -53,16 +54,28 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
+#if defined(STRATA_Q4_OPT)
+        CHECK(ex_lin.size() == 30);
+        CHECK(ex_win.size() == 30);
+        CHECK(wm.size() == 13);
+        CHECK(has_kv(ex_lin, "STRATA_QFUSE_HC_LOCAL", "0"));
+        CHECK(has_kv(ex_lin, "STRATA_GRUP_WIDE_G", "2"));
+        CHECK(has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_SIDE_MIXER", "2"));
+        CHECK(!has_kv(ex_win, "STRATA_SH_STREAM", "1"));
+        CHECK(!has_kv(ex_win, "STRATA_SIDE_MIXER", "2"));
+#else
         CHECK(ex_lin.size() == 24);
         CHECK(ex_win.size() == 26);
         CHECK(wm.size() == 12);
+        CHECK(!has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
+#endif
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_HEAD_MIX_MULTI", "1"));
         CHECK(has_kv(ex_lin, "STRATA_SMALL_UNR", "3"));
-        CHECK(!has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
         CHECK(!has_kv(ex_lin, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
