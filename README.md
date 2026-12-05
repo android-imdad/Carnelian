@@ -100,6 +100,21 @@ identical output (+8% agent decode). `STRATA_SPEC_CUM=0.5` keeps drafts while th
 | **System** | Linux with ROCm. Measured with ROCm 10.2 (TheRock nightly 10.2.0a20260930). |
 | **Disk** | About 80 GB free, on an SSD. The EXL3 experts need 40 GB more, and 47 GB for the download while packing. |
 
+## Quick setup with an AI agent
+
+Using Claude Code, Codex, Antigravity, Cursor, or OpenCode on a Linux RX 7900 XTX machine? Paste this prompt and your agent will clone Mica, build the `gfx1100` engine, download and pack Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash2 Q8, write the config, and verify the running server:
+
+```text
+Clone https://github.com/android-imdad/Mica.git and follow docs/AGENT_SETUP.md to build Mica for my RX 7900 XTX, download and prepare Qwen4-35B-A3B (UD-IQ4_XS) with DFlash2 Q8, and start + verify the server on port 8080.
+```
+
+Optional add-ons you can append to the prompt:
+- *"Also download the optional Loop Transformer (`Qwen4-35B-A3B-Loop.safetensors`) and create a second config with it enabled (`loop_direct_t1: true`)."*
+- *"Use MTP (`blk.40` IQ4_NL) instead of DFlash2."*
+- *"Serve on my LAN (`0.0.0.0:8080`) with an API key in `~/.config/strata/api_key`."*
+
+Full step-by-step agent runbook (all Hugging Face URLs, packing commands, JSON config templates, and RX 7900 XTX guardrails): **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**.
+
 ## Install
 
 **1. Model and config.** Clone this repository and run upstream's installer, which downloads the model and writes a
