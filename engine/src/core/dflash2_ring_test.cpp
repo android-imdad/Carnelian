@@ -44,12 +44,13 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
 bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
-    std::vector<float> h((size_t) 256 * kTap);
+    const int tap = d.n_taps() * d.hidden();
+    std::vector<float> h((size_t) 256 * (size_t) tap);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
         const int64_t n = std::min<int64_t>(256, to - p0);
         for (int64_t r = 0; r < n; ++r)
-            for (int i = 0; i < kTap; ++i) h[(size_t) r * kTap + (size_t) i] = tap_value(lineage, p0 + r, i);
-        if (cudaMemcpy(dev, h.data(), (size_t) n * kTap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
+            for (int i = 0; i < tap; ++i) h[(size_t) r * (size_t) tap + (size_t) i] = tap_value(lineage, p0 + r, i);
+        if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
         for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
@@ -64,12 +65,12 @@ std::vector<int32_t> ids_of(uint32_t lineage, int64_t n) {
     return v;
 }
 
-// bytes of slot s of layer l: K and V, 8 heads x 128 floats
-bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int slot) {
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
-    for (int l = 0; l < 5; ++l)
+// bytes of slot s of layer l: K and V, kv_heads x 128 floats
+bool slot_equal(const std::vector<float>& a, const std::vector<float>& b, int layers, int kv_heads, int slot) {
+    const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) kv_heads * 128;
+    for (int l = 0; l < layers; ++l)
         for (int kv = 0; kv < 2; ++kv)
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < kv_heads; ++h) {
                 const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * 128;
                 if (std::memcmp(&a[off], &b[off], 128 * 4) != 0) return false;
             }
@@ -87,7 +88,7 @@ int count_bad(Dflash2Drafter& d, const std::vector<float>& ref, int64_t lo, int6
     for (int64_t p = lo; p < hi; ++p) {
         const int slot = (int) (p % Dflash2Drafter::kRing);
         if ((tags[(size_t) slot] & 0xFFFFFFFFll) != p || tags[(size_t) slot] < 0) { ++*wrong_tag; ++bad; continue; }
-        if (!slot_equal(now, ref, slot)) ++bad;
+        if (!slot_equal(now, ref, d.layers(), d.kv_heads(), slot)) ++bad;
     }
     return bad;
 }

@@ -313,12 +313,7 @@ GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures
 the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
 The Metal engine refuses the flag (its window writes output taps only).
 
-**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
-pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
-conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
-activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
-kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
-reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+**Qwen4 geometry port (CUDA / HIP):** `Dflash2Drafter::load`, the attention kernels (`df2_attention`: `attn_part_wmma_gfx11_kernel`, `attn_part_tc_kernel`, `attn_part_kernel`, `attn_merge_kernel`), `dyn_stride` (`4 * N_ / group_`), and the ring log (`N_` codes, `N_ / 32` scales) are now generalized beyond Flash-Next's fixed `N=2560 / NH=32 / NKV=8` shape to support Qwen4's `N=2048 / NH=16 / NKV=2` (GQA 8, tiled as `nh / 4` 4-head query groups so every attention kernel keeps its exact 32-query tile). `Prefill` (`run_impl` and `run_layer_major`) also now honors `--draft-tap block-input` via `core/tap_plan.hpp` so prompt KV rows and verify KV rows capture the same `mixed` tensor at `layer + 1`. Verified on `RadixArk/Qwen4-35B-A3B-Dflash2` (RX 7900 XTX, `UD-IQ4_XS`): `dflash2_ring_test` passes bitwise on both Q8_0 and Q4_0 packs, 64K needle retrieval passes at `352.7 tok/s` (`26/29` drafts accepted), Python code completion hits `5.35 tok/win` (`400.6 tok/s`), and our 6-prompt greedy panel gains `+12.1%` over MTP (`270.4` vs `241.2 tok/s`).
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the

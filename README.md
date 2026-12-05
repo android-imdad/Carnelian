@@ -1,8 +1,12 @@
 <h1 align="center">Strata for the RX 7900 XTX</h1>
 
 <p align="center"><b>A faster <a href="https://github.com/Niko1221/Strata">Strata</a> for the AMD Radeon RX 7900 XTX: output
-bit-identical to the original by default, and smaller, faster EXL3 experts as an option</b><br>
+bit-identical to the original by default, Qwen4-35B-A3B + DFlash2 support, and smaller, faster EXL3 experts as an option</b><br>
 RX 7900 XTX (gfx1100) · Linux · ROCm · free and open source</p>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-v0.2.27-benchmarks.svg" alt="Strata RX 7900 XTX v0.2.27 + Qwen4-35B-A3B and DFlash2 Benchmark Dashboard" width="100%" />
+</p>
 
 [Strata](https://github.com/Niko1221/Strata) runs **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**,
 a 125-billion-parameter model, on one gaming PC. This fork tunes it for the RX 7900 XTX. Every speedup keeps the output
@@ -27,13 +31,17 @@ Report: [docs/bench-results/2026-12-05-...-0.2.27](docs/bench-results/2026-12-05
 
 **Qwen4-35B-A3B (`q4_lite`, UD-IQ4_XS, 100% VRAM resident)** — upstream v0.2.27 `q4_lite` HIP vs this fork (`-DSTRATA_GEOMETRY=q4_lite`, 3 alternating rounds, medians; PPL `3.1395 -> 3.1399` `+0.012%` across 1,536 tokens, 12/12 top-1 match, 64K needle PASS/PASS; details in [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026)):
 
-| | Upstream v0.2.27 (`--spec 2`) | Optimized Engine (`--spec 2`) | Optimized Full (`--spec 5`, `IQ4_NL` MTP, 40K `draft_vocab_en.bin`, `--mtp-q4 all`, 128K VRAM KV) |
-| --- | ---: | ---: | ---: |
-| Writes answers (short chat) | 127.4 tokens/s | **201.2 tokens/s** (+57.9%) | **205.3 tokens/s** (+61.1%, peak **292.3**) |
-| First token (short chat) | 0.24 s | **0.15 s** (-37.5%) | **0.12 s** (-50.0%) |
-| Reads a 4K / 16K / 32K prompt | 2,766 / 4,000 / 4,294 tok/s | **5,905 / 6,285 / 6,186 tok/s** | **6,071 / 6,384 / 6,306 tok/s** (+120% / +60% / +47%) |
-| Agent turn, first token | 1.59 s | **0.56 s** (-64.8%) | **0.53 s** (-66.7%) |
-| Agent session, writes answers | 118.9 tokens/s | **203.7 tokens/s** (+71.3%) | **212.4 tokens/s** (+78.6%, peak 241.1) |
+| | Upstream v0.2.27 (`--spec 2`) | Optimized Engine (`--spec 2`) | Sybil + IQ4_NL MTP (`--spec 5`, 40K vocab) | Sybil + **DFlash2 Q8** (`RadixArk`, `block-input`) |
+| --- | ---: | ---: | ---: | ---: |
+| Writes answers (short chat, sampled) | 127.4 tok/s | **201.2 tok/s** (+57.9%) | **212.1 tok/s** (peak 291.3) | 208.9 tok/s (peak **414.6–435.0**) |
+| Fixed 6-prompt greedy panel (median) | — | 199.7 tok/s | 241.2 tok/s | **270.4 tok/s** (**+12.1%** vs MTP, 6/6 faster) |
+| First token (short chat) | 0.24 s | **0.15 s** (-37.5%) | **0.12 s** (-50.0%) | **0.12 s** (-50.0%) |
+| Reads a 4K / 16K / 32K prompt | 2,766 / 4,000 / 4,294 tok/s | 5,905 / 6,285 / 6,186 tok/s | 6,024 / 6,367 / 6,297 tok/s | **5,980 / 6,401 / 6,358 tok/s** (64K: **6,455**) |
+| Agent turn, first token | 1.59 s | **0.56 s** (-64.8%) | **0.54 s** (-66.0%) | **0.54–0.55 s** (-66%) |
+| Agent session, writes answers | 118.9 tok/s | **203.7 tok/s** (+71.3%) | **216.7 tok/s** (+82.3%) | **215.4–217.7 tok/s** (+83.1% at `conf=0.35`) |
+| Free VRAM (100% experts resident) | — | — | 1,660 MiB | **1,704 MiB** (Q8) / **2,006 MiB** (Q4) |
+
+With `RadixArk/Qwen4-35B-A3B-Dflash2` (`--draft dflash2 --draft-tap block-input --draft-fallback none`), Qwen4-35B-A3B runs at **270.4 tok/s** median on our 6-prompt greedy panel (`+12.1%` over our Sybil-optimized MTP across every prompt, `1.20 ms` draft), **352.7 tok/s** decode at 64K context (`26/29` drafts accepted, needle retrieval PASS/PASS), and **400–435 tok/s** bursts on structured code/chat generation. On sampled open-ended creative chat (`strata_bench.py` `q2`/`q3`), MTP stays ~1.5% ahead (`212.1` vs `208.9 tok/s`); on multi-turn agent turns and 16K/32K prefill, DFlash2 ties or beats MTP while leaving more VRAM free.
 
 <details>
 <summary><b>Earlier v0.2.4.1 comparison (24-25 October 2026, strict non-WMMA baseline)</b></summary>

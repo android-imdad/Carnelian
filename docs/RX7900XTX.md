@@ -65,6 +65,27 @@ Quality & correctness verification (against untouched upstream `v0.2.27` `base-m
 - **64K needle-in-a-haystack retrieval** (two passkeys at 50% and 95% depth): **PASS / PASS** (64,000 tokens prefilled in 10.01 s at 6,395 tok/s; decoded at 235.0 tok/s).
 - **Determinism:** bit-exact match across single-stream vs `SH_STREAM=1 + SIDE_MIXER=2` (all trials identical MD5 token hash) and bit-exact baseline match with `STRATA_Q4_OPT=0`.
 
+#### Qwen4-35B-A3B DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`) on RX 7900 XTX
+
+Ported Strata's DFlash2 engine and kernels on top of the Sybil `q4_lite` optimizations to run **`RadixArk/Qwen4-35B-A3B-Dflash2`** (5 layers, `hidden=2048`, `16` Q heads / `2` KV heads = GQA 8, `inter=6144`, `taps=[19,23,27,31,35]`, `block_size=8`, packed via `terminal/tools/dflash2_pack.py` into Q8_0 539 MB or Q4_0 223 MB DF2P v1 packs):
+
+- **Generalized DFlash2 attention & geometry** (`engine/include/strata/kernels/dflash2.hpp`, `engine/src/kernels/cuda/dflash2.cu`, `engine/include/strata/core/dflash2.hpp`, `engine/src/core/dflash2.cpp`): lifted the Flash-Next-only shape gate (`N=2560, NH=32, NKV=8`) to support Qwen4 (`N=2048, NH=16, NKV=2`) and any `(nh, nkv)` with `nh % 4 == 0` and `(nh / nkv) % 4 == 0`. `attn_part_wmma_gfx11_kernel`, `attn_part_tc_kernel`, `attn_part_kernel`, and `attn_merge_kernel` tile `nh / 4` 4-head query blocks (preserving exact 32-query tiles and Flash-Next bit-identity). Parameterized `dyn_stride = 4 * (N_ / group_)` (`512` vs `640`), `part_` sizing, and `N_`-byte ring-log rows (`dflash2_ring_test` passes all rewind/parked/CoW/eviction assertions bitwise on both Q8 and Q4 packs).
+- **Fixed missing prefill `--draft-tap block-input` capture** (`engine/include/strata/prefill/prefill.hpp`, `engine/src/prefill/prefill.cpp`, `engine/src/program/generate.cpp`): `verify.cpp` already tapped `mixed` at `layer + 1` via `core/tap_plan.hpp`, while `Prefill` only captured `output` taps (`m.R` stream mean). Wired `block-input` into both chunked (`run_impl`) and layer-major (`run_layer_major`) prefill; tap-offset ablation confirmed exact alignment at `[20,24,28,32,36]` (**5.35 tok/win, 400.6 tok/s** on Python completion vs `3.27` at `-1`, `2.96` at `+1`, and `3.64` on `output`).
+- **`gfx11` Q8_0 DFlash2 GEMM Wave32 auto-tuning** (`engine/src/kernels/cuda/dflash2.cu`): added `gfx11` selection of variant 20 (`W=4, R=1, U=8`, bitwise identical) in `df2_gemm`, speeding up Q8 `gate+up` by 30% (`75.8 -> 53.3 us`, 784 GB/s), `down` by 14%, `kv` by 21%, and `fc` by 8%, dropping graph draft time from `1.24 -> 1.20 ms/round`.
+
+Head-to-head against our Sybil-optimized MTP (`opt-sybil-best`, `IQ4_NL` MTP + 40K `draft_vocab_en.bin`, same `build-q4-hip/strata` binary, 40K `draft_vocab_en.bin` draft head, `dflash2-qwen4-q8.pack`, `--draft-tap block-input --draft-fallback none`):
+
+| Benchmark | Sybil MTP (`opt-sybil-best`) | DFlash2 Q8 (`--spec 6 --draft-conf 0.2`) | DFlash2 Q8 (`--spec 8 --draft-conf 0.25`) | DFlash2 Q8 (`--spec 8 --draft-conf 0.35`) |
+| --- | ---: | ---: | ---: | ---: |
+| 6-prompt greedy panel (C-X-C median) | 241.2 tok/s (`2.11 tok/w`) | **270.4 tok/s (+12.1%, 6/6 faster)** (`2.86 tok/w`) | **265.6 tok/s (+10.2%)** (`2.76 tok/w`) | — |
+| Short chat decode (3-round sampled med / peak) | **212.1** / 291.3 tok/s | 201.8 / **414.4 tok/s** | 208.9 / **392.6 tok/s** | 206.6 / **379.9 tok/s** (`conf=0.55`: **435.0**) |
+| Agent decode (3-round sampled med / TTFT) | 216.7 tok/s (0.54 s) | 205.1 tok/s (0.55 s) | 215.4 tok/s (0.55 s) | **217.7 tok/s (0.54 s)** |
+| 4K / 16K / 32K prompt prefill | 6,024 / 6,367 / 6,297 tok/s | 5,980 / **6,401 / 6,352 tok/s** | 5,979 / **6,397 / 6,358 tok/s** | 5,963 / **6,421 / 6,372 tok/s** |
+| 64K needle retrieval (50% & 95% depth) | PASS / PASS (6,395 pf / 235.0 dec) | **PASS / PASS (6,455 pf / 352.7 dec, 26/29 acc)** | — | — |
+| Free VRAM (100% experts GPU-resident) | 1,660 MiB | **1,704 MiB** (Q4 pack: **2,006 MiB**) | **1,704 MiB** | **1,704 MiB** |
+
+Verification: `STRATA_DFLASH_WMMA=1` vs `0` (FP32 attention) matches bit-for-bit on tokens and `tok/win`; greedy `temperature=0` matches pure `T=1` decoding for 49 consecutive tokens on `code_py` and 19 on `math_proof` with 0 loops; `dflash2_ring_test` passes all 4 scenarios bitwise on both Q8 and Q4 packs.
+
 ### Earlier v0.2.4.1 comparison (24 October 2026)
 
 `tools/strata_bench.py --long`, same day (24 October), 3 alternating rounds, medians (each round itself the median of
