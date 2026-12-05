@@ -108,6 +108,28 @@ Benchmarked on RX 7900 XTX (`build-q4-hip/strata 0.1.75.0`, stock 327 W TDP, `10
 
 Verification on `v0.2.28`: `loop_passes=1` bypass matches stock single-pass decode bit-for-bit (`128/128` exact tokens); `dual_coda` `STRATA_SIDE_MIXER=2` vs `0` matches bit-for-bit (`200/200` exact tokens); 64K needle retrieval passes **PASS/PASS** on both `v0.2.28` DFlash2 Q8 (`6,460 tok/s` prefill, `333.3 tok/s` decode, `26/31` accepted) and `v0.2.28` Loop (`T=2`) + DFlash2 Q8 (`3,673 tok/s` prefill, `225.7 tok/s` decode, `26/32` accepted); 0 loops across all 48 greedy generations.
 
+##### Loop Transformer Quality & Thinking-Efficiency Evaluation
+
+Evaluated Stock (`loop_passes=1`) vs Loop (`loop_passes=2`, `Qwen4-35B-A3B-Loop.safetensors`) inside a single `build-q4-hip/strata` process (`10240/10240` experts resident, DFlash2 Q8, `--prompt-cache 0`, official Qwen4 effort template with `<think>=248068`, `</think>=248069`):
+
+1. **Teacher-forced perplexity (`1,964` tokens):**
+   - Plain docs + C++/CUDA code (1,536 tokens, no `<think>`): `2.7230 -> 2.7260` (`+0.11%`, neutral).
+   - `<think>...</think>` reasoning trace (428 tokens): **`1.5201 -> 1.5083` (`-0.78%`)** — improved both inside `<think>` (`-0.78%`) and after `</think>` (`-0.77%`).
+2. **30-problem hard suite (10 competition math, 10 logic/deduction/VM-trace/Bayesian/game-theory, 10 executed Python algorithmic coding tests; greedy `temperature=0`, `max_tokens=4096` low / `6144` high):**
+
+| Arm | Total | Math | Logic | Code | Truncated | Median Think | Avg Think | Total Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stock_low` | 21/30 (70.0%) | 7/10 | **9/10** | 5/10 | 4 | 1,026 tok | 1,378 tok | **148.3 s** |
+| `loop_low` | **22/30 (73.3%)** | **9/10** | 8/10 | 5/10 | 4 | **896 tok** (`-12.7%`) | **1,352 tok** | 218.9 s |
+| `stock_high` | **23/30 (76.7%)** | **9/10** | **9/10** | 5/10 | 4 | 1,848 tok | **2,272 tok** | 243.1 s |
+| `loop_high` | 21/30 (70.0%) | 6/10 | **9/10** | **6/10** | 5 | **1,398 tok** (`-24.4%`) | 2,391 tok | 379.8 s |
+
+3. **3-seed sampled `pass@1` (`temperature=0.6, top_p=0.95`, 36 paired trials on the 12 discriminating problems, `effort=low`):**
+   - `stock_low`: `22/36` (`61.1%`, Math `13/15`, Logic `0/6`, Code `9/15`), avg think `1,510` tok (Math `1,873` tok), wall `203.5 s`.
+   - `loop_low`: **`24/36` (`66.7%`, `+5.6 pp`)** (Math **`14/15`**, Logic **`1/6`**, Code `9/15`), avg think **`1,382` tok (`-8.4%`)** (Math **`1,453` tok, `-22.4%`**, fewer on 5/5 math problems), wall `287.2 s`. Majority-of-3 was `Stock 8/12` vs `Loop 7/12`.
+
+Conclusion: Loop stays **off by default** (`DEFAULT_LOOP = False`, opt-in via `--loop on` / `--loop-adapter`). Stock (`T=1`) + DFlash2 at `effort=high` gives the strongest quality-per-second overall; opt into Loop (`T=2`) when you want higher `effort=low` reasoning accuracy with shorter chains of thought (ideally paired with `"loop_direct_t1": true` so non-thinking turns bypass to `296 tok/s`).
+
 ### Earlier v0.2.4.1 comparison (24 October 2026)
 
 `tools/strata_bench.py --long`, same day (24 October), 3 alternating rounds, medians (each round itself the median of
