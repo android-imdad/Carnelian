@@ -2198,7 +2198,13 @@ constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
 // the chunk width: the largest multiple of 128 up to 1024 that divides n_embd (Flash-Next's 2560: 640, as before; q4_lite's 2048: 1024; 3072: 1024;
 // 4096: 1024: at most 16 chunks of the scratch's room), so a stream is a whole number of chunks and no column of D is left out (a fixed 640 left D % 640 columns unread at 2048/3072/4096)
-constexpr int q8_chunk_cols(int n) { int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best; }
+constexpr int q8_chunk_cols(int n) {
+#if defined(STRATA_Q4_OPT) && defined(__HIPCC__)
+    // q4_lite (n = 2048): 512 gives 16 chunks (4/stream, matching Flash-Next), 144 blocks on 96-CU RDNA3, half LDS & VGPRs.
+    if (n == 2048) return 512;
+#endif
+    int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best;
+}
 constexpr int Q8_KC = q8_chunk_cols(N), Q8_NKC = D / Q8_KC;      // 16 chunks, 4 per stream in Flash-Next
 static_assert(N % Q8_KC == 0 && D % Q8_KC == 0, "fused_gr Q8_0 read: n_embd must be a multiple of 128 (chunks of the largest such width <= 1024)");
 static_assert(LR % (WARPS * 4) == 0, "fused_gr Q8_0 read: hc_lr must be a multiple of 32");

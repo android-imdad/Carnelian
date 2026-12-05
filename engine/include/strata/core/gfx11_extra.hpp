@@ -55,8 +55,12 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         // Decode (bitwise-exact)
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
+#if !defined(STRATA_Q4_OPT)
+        // On q4_lite, MMVF_ROWS=0 takes bf16_f32_mmvf_multi_aux_cta_kernel (2048-wide unrolled),
+        // and LANE_CELL=true with STRATA_KV_FP8=1 spills 584 VGPRs / 2060 B scratch per thread (+2.7 ms/window).
         {"STRATA_MMVF_ROWS", "1"},
         {"STRATA_ATTN_LANECELL", "1"},
+#endif
         {"STRATA_ATTN_MERGE_V2", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
@@ -69,7 +73,15 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_HEAD_MIX_MULTI", "1"},
         {"STRATA_SMALL_UNR", "3"},
         {"STRATA_GR_Q32_G", "2"},
+#if defined(STRATA_Q4_OPT)
+        {"STRATA_GR_Q8_PFS", "0"},
+        {"STRATA_GR_Q8_DOWN_MODE", "1"},
+        {"STRATA_EXP_MODE", "8"},
+        {"STRATA_MMVQ_IL_PLAIN", "1"},
+        {"STRATA_VERIFY_QDEDUP", "1"},
+#else
         {"STRATA_GR_Q8_PFS", "1"},
+#endif
     };
     if (windows) {
         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
@@ -98,6 +110,10 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_SELECT_WMMA", "1"},
         {"STRATA_PF_GEMM", "1"},
         {"STRATA_HC_UPMIX", "1"},
+#if defined(STRATA_Q4_OPT)
+        // q4_lite (D=8192, LR=256, HC=4): fused WMMA HC down+inject avoids untuned hipBLASLt fallback (8x faster HC read).
+        {"STRATA_PF_HCDOWN", "1"},
+#endif
         {"STRATA_PF_FUSED", "1"},
         {"STRATA_PF_F16", "2"},
         {"STRATA_PF_DM16", "1"},
