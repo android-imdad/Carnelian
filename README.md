@@ -1,11 +1,11 @@
-<h1 align="center">Mica</h1>
+<h1 align="center">Carnelian</h1>
 
 <p align="center"><b>High-speed AMD RX 7900 XTX fork of <a href="https://github.com/Niko1221/Strata">Strata</a> (synced to v0.2.28): output
 bit-identical to upstream by default, Qwen4-35B-A3B + DFlash2 + optional Loop Transformer, and smaller, faster EXL3 experts</b><br>
 RX 7900 XTX (gfx1100) · Linux · ROCm · free and open source</p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Mica RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Optional Loop Transformer Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Carnelian RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Optional Loop Transformer Benchmark Dashboard" width="100%" />
 </p>
 
 [Strata](https://github.com/Niko1221/Strata) runs **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**,
@@ -102,10 +102,10 @@ identical output (+8% agent decode). `STRATA_SPEC_CUM=0.5` keeps drafts while th
 
 ## Quick setup with an AI agent
 
-Using Claude Code, Codex, Antigravity, Cursor, or OpenCode on a Linux RX 7900 XTX machine? Paste this prompt and your agent will clone Mica, build the `gfx1100` engine, download and pack Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash2 Q8, write the config, and verify the running server:
+Using Claude Code, Codex, Antigravity, Cursor, or OpenCode on a Linux RX 7900 XTX machine? Paste this prompt and your agent will clone Carnelian, build the `gfx1100` engine, download and pack Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash2 Q8, write the config, and verify the running server:
 
 ```text
-Clone https://github.com/android-imdad/Mica.git and follow docs/AGENT_SETUP.md to build Mica for my RX 7900 XTX, download and prepare Qwen4-35B-A3B (UD-IQ4_XS) with DFlash2 Q8, and start + verify the server on port 8080.
+Clone https://github.com/android-imdad/Carnelian.git and follow docs/AGENT_SETUP.md to build Carnelian for my RX 7900 XTX, download and prepare Qwen4-35B-A3B (UD-IQ4_XS) with DFlash2 Q8, and start + verify the server on port 8080.
 ```
 
 Optional add-ons you can append to the prompt:
@@ -121,8 +121,8 @@ Full step-by-step agent runbook (all Hugging Face URLs, packing commands, JSON c
 `strata-<model>.json` config:
 
 ```bash
-git clone https://github.com/android-imdad/Mica.git
-cd Mica
+git clone https://github.com/android-imdad/Carnelian.git
+cd Carnelian
 ./setup.sh
 ```
 
@@ -317,7 +317,7 @@ Start it with `./setup.sh` as usual. The app opens at `http://127.0.0.1:8080`, a
 To measure your own card, run `./bench.sh` (5-10 minutes: chat, 4K / 16K prompts and an agent-style session). The
 numbers above come from this benchmark.
 
-Problems with Mica's changes: open an [issue here](https://github.com/android-imdad/Mica/issues). For
+Problems with Carnelian's changes: open an [issue here](https://github.com/android-imdad/Carnelian/issues). For
 everything else, see [upstream's issues](https://github.com/Niko1221/Strata/issues).
 
 ## Why a fork and not merged upstream

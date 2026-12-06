@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 690" width="1120" height="690" role="img" aria-label="Mica RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Optional Loop Transformer Benchmark Results">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 690" width="1120" height="690" role="img" aria-label="Carnelian RX 7900 XTX v0.2.28 + Qwen4-35B-A3B, DFlash2 and Optional Loop Transformer Benchmark Results">
   <defs>
     <linearGradient id="headerGrad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#161b22"/>
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <rect x="16" y="16" width="1088" height="74" rx="10" fill="url(#headerGrad)" stroke="#30363d" stroke-width="1"/>
-  <text x="36" y="48" class="f" font-size="20.5" font-weight="700" fill="#e6edf3">Mica — RX 7900 XTX Edition (v0.2.28 + DFlash2 &amp; Loop)</text>
+  <text x="36" y="48" class="f" font-size="20.5" font-weight="700" fill="#e6edf3">Carnelian — RX 7900 XTX Edition (v0.2.28 + DFlash2 &amp; Loop)</text>
   <text x="36" y="72" class="f" font-size="12.5" fill="#8b949e">AMD Radeon RX 7900 XTX 24 GB (gfx1100) · Ryzen 7 9800X3D · Linux · ROCm 10.2 · Stock 327 W TDP · Engine 0.1.75.0</text>
 
   <!-- Release Pill -->
