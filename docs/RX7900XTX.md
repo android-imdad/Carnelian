@@ -1,4 +1,4 @@
-# Mica — RX 7900 XTX (gfx1100) edition
+# Carnelian — RX 7900 XTX (gfx1100) edition
 
 This branch (`rx7900xtx`) is upstream Strata plus speedups measured on one AMD Radeon RX 7900 XTX. Every change keeps
 the model's output **bit-identical**: reading the same texts, the engine with them gives the same log-probabilities

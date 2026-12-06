@@ -1,6 +1,6 @@
-# AI Agent Setup Guide — Mica (RX 7900 XTX)
+# AI Agent Setup Guide — Carnelian (RX 7900 XTX)
 
-Use this runbook when a user asks an AI coding agent (Claude Code, Codex, Antigravity, Cursor, OpenCode, etc.) to install, build, download models for, and launch **Mica** on a Linux machine with an **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)**.
+Use this runbook when a user asks an AI coding agent (Claude Code, Codex, Antigravity, Cursor, OpenCode, etc.) to install, build, download models for, and launch **Carnelian** on a Linux machine with an **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)**.
 
 > **Recommended default stack:** **Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash2 Q8** (`100%` of the `10,240` experts VRAM-resident, `270–435 tok/s` decode, `6.4K tok/s` prefill, 128K context, `1.7 GiB` free VRAM). Keep Loop Transformer (`--loop on`) **off by default** unless the user asks for it.
 
@@ -21,28 +21,28 @@ df -h
 command -v git cmake ninja hipcc python3 curl
 ```
 
-- **Disk space:** Qwen4-35B-A3B (`UD-IQ4_XS`) needs **~55 GB free** during setup (~30.5 GB source GGUF shards + ~20 GB split trunk40 GGUF + ~1.5 GB packs & drafters). If `/` or `$HOME` is tight, ask the user for a data directory on another drive and export `DATA_DIR=/path/to/mica-data` (keep `MICA_DIR` on a fast SSD).
+- **Disk space:** Qwen4-35B-A3B (`UD-IQ4_XS`) needs **~55 GB free** during setup (~30.5 GB source GGUF shards + ~20 GB split trunk40 GGUF + ~1.5 GB packs & drafters). If `/` or `$HOME` is tight, ask the user for a data directory on another drive and export `DATA_DIR=/path/to/carnelian-data` (keep `CARNELIAN_DIR` on a fast SSD).
 - **ROCm toolchain:** Requires ROCm with `gfx1100` support (tested on ROCm 10.2 / TheRock nightly; system ROCm 6.x/7.x also works). If `hipcc` is inside a Python venv (TheRock pip install), export `PATH` to include its `bin` and `lib/llvm/bin`, and populate `"lib_dirs"` in the run config JSON (Step 5).
 - **Network safety:** Bind `127.0.0.1` by default. Only bind `0.0.0.0` (LAN) when the user explicitly asks, and **always** require an API key (`STRATA_API_KEY` from `~/.config/strata/api_key`) on LAN.
 
 ---
 
-## 1. Clone Mica & Set Up Python Environment
+## 1. Clone Carnelian & Set Up Python Environment
 
 ```bash
-git clone https://github.com/android-imdad/Mica.git
-cd Mica
-MICA_DIR="$(pwd)"
+git clone https://github.com/android-imdad/Carnelian.git
+cd Carnelian
+CARNELIAN_DIR="$(pwd)"
 
 # Create a lightweight Python venv for packing tools and the HTTP server (only numpy is required)
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip numpy
 ```
 
-Choose where model files will live (default `$HOME/mica-models`, or another drive with >= 55 GB free):
+Choose where model files will live (default `$HOME/carnelian-models`, or another drive with >= 55 GB free):
 
 ```bash
-export DATA_DIR="${DATA_DIR:-$HOME/mica-models}"
+export DATA_DIR="${DATA_DIR:-$HOME/carnelian-models}"
 mkdir -p "$DATA_DIR/UD-IQ4_XS" "$DATA_DIR/dflash2-hf"
 ```
 
@@ -115,10 +115,10 @@ echo "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2  $DATA_DI
 
 ## 4. Prepare & Pack Runtime Files
 
-Run all packing steps from `$MICA_DIR` using `.venv/bin/python`:
+Run all packing steps from `$CARNELIAN_DIR` using `.venv/bin/python`:
 
 ```bash
-PY="$MICA_DIR/.venv/bin/python"
+PY="$CARNELIAN_DIR/.venv/bin/python"
 SHARD1="$DATA_DIR/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 SHARD2="$DATA_DIR/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 
@@ -158,13 +158,13 @@ SHARD2="$DATA_DIR/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 
 ## 5. Write the Run Config JSON
 
-Generate `$DATA_DIR/mica-qwen4-df2.json` substituting the real absolute paths for `$MICA_DIR`, `$DATA_DIR`, and any custom ROCm `lib_dirs` (leave `"lib_dirs": []` if using system ROCm in `/opt/rocm/lib`):
+Generate `$DATA_DIR/carnelian-qwen4-df2.json` substituting the real absolute paths for `$CARNELIAN_DIR`, `$DATA_DIR`, and any custom ROCm `lib_dirs` (leave `"lib_dirs": []` if using system ROCm in `/opt/rocm/lib`):
 
 > **CRITICAL for `server.py`:** Always include top-level `"drafting": "dflash2"`, `"dflash2": {...}`, and `"user_args": [...]`. Without those top-level keys, `strata_control.drafting.apply()` strips `--draft dflash2` from `"args"` at server startup.
 
 ```json
 {
- "exe": "/ABS/PATH/TO/Mica/build-q4-hip/strata",
+ "exe": "/ABS/PATH/TO/Carnelian/build-q4-hip/strata",
  "args": [
   "--pack", "/ABS/PATH/TO/DATA_DIR/pack-ud-iq4xs",
   "--native", "/ABS/PATH/TO/DATA_DIR/qwen4-35b-a3b-ud-iq4xs-trunk40.gguf",
@@ -187,19 +187,19 @@ Generate `$DATA_DIR/mica-qwen4-df2.json` substituting the real absolute paths fo
   "--draft-cap", "6",
   "--spec-min-p", "0",
   "--draft-conf", "0.2",
-  "--mtp-draft-vocab", "/ABS/PATH/TO/Mica/terminal/data/draft_vocab_en.bin"
+  "--mtp-draft-vocab", "/ABS/PATH/TO/Carnelian/terminal/data/draft_vocab_en.bin"
  ],
- "cwd": "/ABS/PATH/TO/Mica",
+ "cwd": "/ABS/PATH/TO/Carnelian",
  "tokenizer": "/ABS/PATH/TO/DATA_DIR/pack-ud-iq4xs/tokenizer",
  "model_name": "qwen4-35b-a3b-ud-iq4_xs",
- "log": "/ABS/PATH/TO/DATA_DIR/mica-engine.log",
+ "log": "/ABS/PATH/TO/DATA_DIR/carnelian-engine.log",
  "lib_dirs": [],
  "port": 8080,
  "backend": "hip",
  "env": {
   "HIP_VISIBLE_DEVICES": "0",
   "ROCR_VISIBLE_DEVICES": "0",
-  "STRATA_HIPBLASLT_TUNING": "/ABS/PATH/TO/Mica/terminal/tools/hip/gfx1100-hipblaslt-100500.txt"
+  "STRATA_HIPBLASLT_TUNING": "/ABS/PATH/TO/Carnelian/terminal/tools/hip/gfx1100-hipblaslt-100500.txt"
  },
  "gpu": 0,
  "gpus_asked": true,
@@ -214,14 +214,14 @@ Generate `$DATA_DIR/mica-qwen4-df2.json` substituting the real absolute paths fo
  "user_args": [
   "--spec", "6",
   "--draft-conf", "0.2",
-  "--mtp-draft-vocab", "/ABS/PATH/TO/Mica/terminal/data/draft_vocab_en.bin"
+  "--mtp-draft-vocab", "/ABS/PATH/TO/Carnelian/terminal/data/draft_vocab_en.bin"
  ]
 }
 ```
 
 ### Optional Config Variations
 - **Opt-in Loop Transformer (`--loop on`, off by default):** Add `"--loop-adapter", "/ABS/PATH/TO/DATA_DIR/Qwen4-35B-A3B-Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal"` to `"args"`, lower `"--vram-reserve-mib"` from `"768"` to `"512"` (keeps all `10,240/10,240` experts VRAM-resident alongside Loop + DFlash2), and add top-level `"loop_direct_t1": true` so `effort=off` requests bypass to `T=1` at `296 tok/s`.
-- **MTP instead of DFlash2:** Omit `"drafting"`, `"dflash2"`, `"user_args"`, and `--draft*` flags; add `"--spec", "5", "--spec-min-p", "0.5", "--mtp", "/ABS/PATH/TO/DATA_DIR/mtp-rt-iq4nl", "--mtp-draft-vocab", "/ABS/PATH/TO/Mica/terminal/data/draft_vocab_en.bin", "--mtp-q4", "all"` to `"args"` and `"STRATA_SPEC_CUM": "0.5"` to `"env"`.
+- **MTP instead of DFlash2:** Omit `"drafting"`, `"dflash2"`, `"user_args"`, and `--draft*` flags; add `"--spec", "5", "--spec-min-p", "0.5", "--mtp", "/ABS/PATH/TO/DATA_DIR/mtp-rt-iq4nl", "--mtp-draft-vocab", "/ABS/PATH/TO/Carnelian/terminal/data/draft_vocab_en.bin", "--mtp-q4", "all"` to `"args"` and `"STRATA_SPEC_CUM": "0.5"` to `"env"`.
 
 ---
 
@@ -230,10 +230,10 @@ Generate `$DATA_DIR/mica-qwen4-df2.json` substituting the real absolute paths fo
 ### Localhost (default)
 
 ```bash
-cd "$MICA_DIR/terminal"
-"$MICA_DIR/.venv/bin/python" serve/server.py \
+cd "$CARNELIAN_DIR/terminal"
+"$CARNELIAN_DIR/.venv/bin/python" serve/server.py \
   --engine strata \
-  --config "$DATA_DIR/mica-qwen4-df2.json" \
+  --config "$DATA_DIR/carnelian-qwen4-df2.json" \
   --host 127.0.0.1 --port 8080
 ```
 
@@ -243,14 +243,14 @@ cd "$MICA_DIR/terminal"
 KEYFILE="$HOME/.config/strata/api_key"
 if [ ! -s "$KEYFILE" ]; then
   mkdir -p "$(dirname "$KEYFILE")"
-  (umask 077 && "$MICA_DIR/.venv/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$KEYFILE")
+  (umask 077 && "$CARNELIAN_DIR/.venv/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$KEYFILE")
 fi
 export STRATA_API_KEY="$(tr -d '\r\n' < "$KEYFILE")"
 
-cd "$MICA_DIR/terminal"
-"$MICA_DIR/.venv/bin/python" serve/server.py \
+cd "$CARNELIAN_DIR/terminal"
+"$CARNELIAN_DIR/.venv/bin/python" serve/server.py \
   --engine strata \
-  --config "$DATA_DIR/mica-qwen4-df2.json" \
+  --config "$DATA_DIR/carnelian-qwen4-df2.json" \
   --host 0.0.0.0 --port 8080
 ```
 
@@ -270,7 +270,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b-ud-iq4_xs","messages":[{"role":"user","content":"What is 17 * 23? Reply in one sentence."}],"max_tokens":128,"reasoning_effort":"low"}'
 
 # 3. Verify 100% resident experts & DFlash2 active in the engine log
-grep -E "expert cache 10240|strata dflash2:|drafts accepted" "$DATA_DIR/mica-engine.log"
+grep -E "expert cache 10240|strata dflash2:|drafts accepted" "$DATA_DIR/carnelian-engine.log"
 ```
 
 Expected log confirmation:
