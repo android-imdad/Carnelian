@@ -3234,6 +3234,10 @@ bool native_q6_k_packed_enabled() {
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
     if (!weights || n_in <= 0 || n_in % 256 || n_in / 256 < WARPS * WARP / 32 || n_out < 2048) return false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const bool rdna_wide = [] { const char* v = std::getenv("STRATA_Q6_RDNA_WIDE"); return v && v[0] == '1'; }();
+    if (rdna_wide && n_out >= 100000) return false;   // Keep small T=1 draft heads packed; use Wave32 DPP rdna_q6k_mmvq on full output heads (-398 MiB VRAM).
+#endif
     if (q6_packed_registry().count(weights)) return true;
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
     const std::size_t bytes = nb * sizeof(Q6KBlock);
@@ -3682,7 +3686,9 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::halo_q4_fast() && rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    static const bool rdna_wide = [] { const char* v = std::getenv("STRATA_Q6_RDNA_WIDE"); return v && v[0] == '1'; }();
+    if ((strata::core::halo_q4_fast() || (rdna_wide && (ncols >= 2 || n_out >= 100000))) &&
+        rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
 #endif
     if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
     validate_shape(n_in, ncols, 256);

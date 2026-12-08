@@ -87,6 +87,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_ATTN_PRE75", "1"},
         {"STRATA_DF_PLE", "1"},
         {"STRATA_PF_LEAN_ISSUE", "1"},
+        {"STRATA_ONE_TOKEN_COMMIT", "1"},
 #else
         {"STRATA_GR_Q8_PFS", "1"},
         // On flash_next (N=2560, gfx1100), 160-block gr_up_q8_wide_kernel saturates all 96 CUs (+1.28% bit-exact C-X-C).
@@ -139,6 +140,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_PF_P1A_L2", "1"},
         {"STRATA_DFLASH_WMMA", "1"},
         {"STRATA_HIP_FAST_DEC", "1"},
+        // Route full >=100K Q6_K output heads to Wave32 DPP rdna_q6k_mmvq (0.81->0.55 ms = 97% VRAM BW, -398 MiB VRAM)
+        // while keeping small T=1 MTP draft heads packed under STRATA_Q6_PACKED=1.
+        {"STRATA_Q6_RDNA_WIDE", "1"},
     };
     return t;
 }
