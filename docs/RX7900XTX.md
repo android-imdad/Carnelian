@@ -12,6 +12,28 @@ Measured on: RX 7900 XTX 24 GB (gfx1100), Ryzen 7 9800X3D, 62 GiB RAM, Linux 7.2
 
 ## Results
 
+### Sync to upstream v0.2.29 — GSQ-RCO `IQ3_S` (8 December 2026)
+
+Merged upstream Strata `v0.2.29` (`3f72fa282`, engine `0.1.77`, commit `a006788fe`) and optimized both **Qwen4-35B-A3B `GSQ-RCO IQ3_S`** (`+ Q8_0` n-gram, `100%` VRAM-resident `10,240/10,240` experts in `12.22 GiB`, full `262K int8` KV) and **Qwen3.8-Flash-Next 125B `GSQ-RCO IQ3_S`** (`9,194/24,576` experts resident, `93.1%` hit, `32K/262K` KV streaming) on idle host (`N=6` fixed greedy panel, 256 tok, `--prompt-cache 0`, stock `327 W` TDP, `781.5 GB/s` RO VRAM BW):
+
+| Model (`GSQ-RCO IQ3_S`) | Mode | Direct Decode | `<think>` Decode | Cold Prefill (4K / 16K) | VRAM Free | Needle Retrieval |
+| --- | --- | ---: | ---: | ---: | ---: | :---: |
+| **Qwen4-35B-A3B** + `Q8_0` n-gram | Baseline (`--spec 3`) | 248.2 tok/s | 263.8 tok/s | 2,670 / 4,757 tok/s | 4.5 GiB | — |
+| **Qwen4-35B-A3B** + `Q8_0` n-gram | **MTP** (`mtp-rt-native`, `--spec 5`) | 284.5 *(pk 335.4)* | **301.7** *(pk 322.0, bit-exact)* | **5,512** / 6,203 tok/s | 5.0 GiB | — |
+| **Qwen4-35B-A3B** + `Q8_0` n-gram | **DFlash2 Q8** (`--spec 6`, conf `0.40`, lc `3`) | **295.1** *(pk 338.8)* | 292.9 *(pk 336.2)* | 5,373 / **6,252** tok/s* | **5.2 GiB** | **64K (357.1 t/s) & 250K (311.1 t/s) PASS** |
+| **Flash-Next 125B** | Baseline (`--spec 6`) | 122.4 tok/s | — | 2,176 / 3,515 tok/s | 0.67 GiB | — |
+| **Flash-Next 125B** | **MTP** (`--spec 5`) | 134.3 tok/s | 125.1 tok/s | **2,208 / 3,580** tok/s* | 0.79 GiB | — |
+| **Flash-Next 125B** | **DFlash2 Q4** (`q4-q4sel`, `--spec 6`, conf `0.50`, lc `3`) | **144.3** *(pk 153.4)* | **130.3** tok/s | 2,037 / 3,224 tok/s | 0.63 GiB | **64K (3,554 pf / 117 dec) PASS** |
+
+*\*Opt-in `STRATA_GDN_CHUNKED=1` lifts Qwen4-35B prefill to **5,841 / 6,682 tok/s** (98.1% of the 6,810 tok/s practical ceiling) and Flash-Next MTP to **2,252 / 3,698 tok/s**.*
+
+What was added on top of `v0.2.29`:
+- **`STRATA_NH_IQD=1` (`4d757d7dd`, `engine/src/prefill/moe_fused_iq.cu`):** extends `native_h11p_kernel` 256-superblock fused `down` WMMA path to `IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS` (`39/40` Qwen4-35B layers fused; 4K MoE prefill **`1,048 → 164 ms` = 6.4×**).
+- **`STRATA_Q6_RDNA_WIDE=1` (`3d3275076`, `engine/src/kernels/cuda/native_mmvq.cu`):** fixes `STRATA_Q6_PACKED=1` shadowing on `n_out >= 100000` `Q6_K` output heads by skipping packing (**−398 MiB VRAM**, `+253` Flash-Next cache slots `8,941 → 9,194`) and routing to Wave32 DPP `rdna_q6k_mmvq` (`0.81 → 0.55 ms` = **`758 GB/s`**, **97.0%** of RO VRAM BW), while keeping small 40K MTP `T=1` draft heads packed.
+- **Verified `gfx1100` defaults (`engine/include/strata/core/gfx11_extra.hpp`):** `q4_lite` enables `STRATA_ATTN_PRE75=1`, `STRATA_DF_PLE=1`, `STRATA_PF_LEAN_ISSUE=1`, `STRATA_NH_IQD=1`, `STRATA_ONE_TOKEN_COMMIT=1`; `flash_next` sets `STRATA_ATTN_LANECELL=0`, `STRATA_QFUSE_HC_LOCAL=0`, `STRATA_PF_HCDOWN=1`.
+- **Decode BW audit (`Qwen4-35B`):** `ver(T) = 6.122 + 0.581·T ms` (`~3.66 ms` inter-kernel barrier floor across tiny `hc`/`router` launches; `lm_head` hits 97.0% BW, MoE hits 90.2% BW; live card pegged at stock `327 W` TDP and `2000 MHz` `fclk`).
+- **Quality gates vs untouched `v0.2.29` baseline:** Qwen4-35B `12/12` top-1, mean KLD `0.0047 / 0.0053 / 0.0012` (short / 4K / 16K), PPL `5.111 → 5.059` (`−1.02%`); Flash-Next `12/12` top-1, mean KLD `0.0024 / 0.0053 / 0.0007`, PPL `5.352 → 5.304` (`−0.90%`).
+
 ### Sync to upstream v0.2.27 (5 December 2026)
 
 `terminal/tools/strata_bench.py --long`, 3 alternating rounds, medians (each round the median of 3 runs per test). Upstream `v0.2.27` (`f73230db`, out-of-the-box `gfx1100` defaults including WMMA/FP16 prompt & fast-decode switches) against this fork synced to `v0.2.27` (parity build, `IQ3_S` and `EXL3 2.68` packs):
