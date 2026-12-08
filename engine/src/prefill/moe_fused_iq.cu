@@ -2993,7 +2993,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     nw_barrier();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0;
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
@@ -3949,6 +3949,13 @@ bool q6k_hip_requested() {
     return strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact();
 }
 #endif
+inline bool nh_iqd_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NH_IQD");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
@@ -3958,6 +3965,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
     if (t == T_Q4_K && D_ROWS_K % 256 == 0) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): Q4_K down when n_ff % 256 == 0 (q4_lite)
+    if ((iq_down_format(t) || t == T_IQ4_XS) && D_ROWS_K % 256 == 0) return nh_iqd_enabled() && d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2, STRATA_NH_IQD=1): IQ2/IQ3/IQ4_XS down when n_ff % 256 == 0 (GSQ-RCO q4_lite)
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
@@ -4441,7 +4449,8 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                      ((d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
+                      ((d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K ||
+                        ((iq_down_format(d_type) || d_type == T_IQ4_XS) && nh_iqd_enabled())) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -4553,6 +4562,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if (g.d_type == T_Q4_K) STRATA_NH_D(T_Q4_K);
                 else if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
                 else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
+                else if (g.d_type == T_IQ2_XXS) STRATA_NH_D(T_IQ2_XXS);
+                else if (g.d_type == T_IQ2_XS) STRATA_NH_D(T_IQ2_XS);
+                else if (g.d_type == T_IQ2_S) STRATA_NH_D(T_IQ2_S);
+                else if (g.d_type == T_IQ3_XXS) STRATA_NH_D(T_IQ3_XXS);
+                else if (g.d_type == T_IQ3_S) STRATA_NH_D(T_IQ3_S);
+                else if (g.d_type == T_IQ4_XS) STRATA_NH_D(T_IQ4_XS);
                 else STRATA_NH_D(T_IQ4_NL);
             }
             else STRATA_NH_D(T_IQ4_NL);
