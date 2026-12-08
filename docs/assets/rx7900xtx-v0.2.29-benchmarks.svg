@@ -1,0 +1,254 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 700" width="1120" height="700" role="img" aria-label="Carnelian v0.2.29 RX 7900 XTX Benchmark Dashboard">
+<defs>
+  <style>
+    .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-variant-ligatures: none; }
+  </style>
+  <clipPath id="roundClip"><rect width="1120" height="700" rx="16"/></clipPath>
+  <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="100%" stop-color="#111622"/>
+  </linearGradient>
+  <linearGradient id="carnGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#f43f5e"/>
+    <stop offset="50%" stop-color="#ea580c"/>
+    <stop offset="100%" stop-color="#f59e0b"/>
+  </linearGradient>
+  <linearGradient id="carnLine" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#e11d48"/>
+    <stop offset="55%" stop-color="#f97316"/>
+    <stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <linearGradient id="df2Grad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#059669"/>
+    <stop offset="100%" stop-color="#34d399"/>
+  </linearGradient>
+  <linearGradient id="mtpGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#0284c7"/>
+    <stop offset="100%" stop-color="#38bdf8"/>
+  </linearGradient>
+  <linearGradient id="optGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#7c3aed"/>
+    <stop offset="100%" stop-color="#c084fc"/>
+  </linearGradient>
+  <linearGradient id="ambGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#d97706"/>
+    <stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <linearGradient id="redGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#be123c"/>
+    <stop offset="100%" stop-color="#fb7185"/>
+  </linearGradient>
+  <linearGradient id="peakGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#10b981"/>
+    <stop offset="55%" stop-color="#6366f1"/>
+    <stop offset="100%" stop-color="#ec4899"/>
+  </linearGradient>
+  <radialGradient id="glowL" cx="14%" cy="15%" r="55%">
+    <stop offset="0%" stop-color="#e11d48" stop-opacity="0.16"/>
+    <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="glowR" cx="88%" cy="20%" r="48%">
+    <stop offset="0%" stop-color="#f97316" stop-opacity="0.12"/>
+    <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<g clip-path="url(#roundClip)">
+  <rect width="1120" height="700" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1120" height="3.5" fill="url(#carnLine)"/>
+</g>
+<rect x="0.6" y="0.6" width="1118.8" height="698.8" rx="15.5" fill="none" stroke="#2a3241" stroke-width="1.2"/>
+<text x="28" y="37" class="f" font-size="18.5" font-weight="800" fill="#f0f6fc">RX 7900 XTX · v0.2.29 Benchmark Dashboard</text>
+<text x="28" y="55" class="f" font-size="11.6" fill="#8b949e">GSQ-RCO IQ3_S · N=6 fixed greedy panel (256 tok), cold prefill (--prompt-cache 0), interleaved C-X-C medians &amp; 0-loop peaks</text>
+<rect x="594" y="29" width="11" height="11" rx="3" fill="#64748b"/>
+<text x="610" y="38.5" class="f" font-size="10.8" fill="#c9d1d9">Baseline</text>
+<rect x="672" y="29" width="11" height="11" rx="3" fill="#38bdf8"/>
+<text x="688" y="38.5" class="f" font-size="10.8" fill="#c9d1d9">MTP</text>
+<rect x="730" y="29" width="11" height="11" rx="3" fill="#34d399"/>
+<text x="746" y="38.5" class="f" font-size="10.8" fill="#c9d1d9">DFlash2</text>
+<rect x="808" y="29" width="11" height="11" rx="3" fill="url(#peakGrad)"/>
+<text x="824" y="38.5" class="f" font-size="10.8" fill="#c9d1d9">Peak (N=6 max)</text>
+<rect x="934" y="29" width="11" height="11" rx="3" fill="#a78bfa"/>
+<text x="950" y="38.5" class="f" font-size="10.8" fill="#c9d1d9">Opt-in GDN_CHUNKED</text>
+<rect x="28" y="74" width="524" height="298" rx="12" fill="#141922" stroke="#2a3241" stroke-width="1"/>
+<text x="46" y="100" class="f" font-size="13.8" font-weight="700" fill="#f0f6fc">Qwen4-35B-A3B (IQ3_S) · Decode (tok/s)</text>
+<text x="46" y="117" class="f" font-size="10.7" fill="#8b949e">100% resident (10,240/10,240) + Q8_0 n-gram + 262K int8 KV · medians &amp; 0-loop peaks</text>
+<line x1="46" y1="127" x2="534" y2="127" stroke="#1f2633" stroke-width="1"/>
+<rect x="380" y="86" width="154" height="20" rx="10.0" fill="#2d1224" stroke="#db2777" stroke-width="1"/><text x="457.0" y="99.2" text-anchor="middle" class="m" font-size="9.0" font-weight="600" fill="#f9a8d4">PEAK 338.8 · 64K 357.1</text>
+<text x="46" y="145" class="m" font-size="9.6" font-weight="700" fill="#8b949e">DIRECT (think off)</text>
+<text x="46" y="163.0" class="f" font-size="11" fill="#c9d1d9">Baseline MTP</text>
+<rect x="154" y="151" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="151" width="170.8" height="16" rx="4" fill="#64748b"/>
+<text x="331.8" y="163.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">248.2</text>
+<text x="46" y="183.0" class="f" font-size="11" fill="#c9d1d9">Carnelian MTP</text>
+<rect x="154" y="171" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="171" width="195.7" height="16" rx="4" fill="url(#mtpGrad)"/>
+<text x="356.7" y="183.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">284.5</text>
+<text x="396.7" y="182.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+14.6%</text>
+<text x="46" y="203.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Q8</text>
+<rect x="154" y="191" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="191" width="203.0" height="16" rx="4" fill="url(#df2Grad)"/>
+<text x="364.0" y="203.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">295.1</text>
+<text x="404.0" y="202.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+18.9%</text>
+<text x="46" y="223.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Peak</text>
+<rect x="154" y="211" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="211" width="233.1" height="16" rx="4" fill="url(#peakGrad)"/>
+<text x="394.1" y="223.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">338.8</text>
+<text x="434.1" y="222.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
+<text x="46" y="246" class="m" font-size="9.6" font-weight="700" fill="#8b949e">REASONING (&lt;think&gt; on)</text>
+<text x="46" y="264.0" class="f" font-size="11" fill="#c9d1d9">Baseline MTP</text>
+<rect x="154" y="252" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="252" width="181.5" height="16" rx="4" fill="#64748b"/>
+<text x="342.5" y="264.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">263.8</text>
+<text x="46" y="284.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Q8</text>
+<rect x="154" y="272" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="272" width="201.5" height="16" rx="4" fill="url(#df2Grad)"/>
+<text x="362.5" y="284.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">292.9</text>
+<text x="402.5" y="283.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+11.0%</text>
+<text x="46" y="304.0" class="f" font-size="11" fill="#c9d1d9">Carnelian MTP</text>
+<rect x="154" y="292" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="292" width="207.6" height="16" rx="4" fill="url(#mtpGrad)"/>
+<text x="368.6" y="304.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">301.7</text>
+<text x="408.6" y="303.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+14.4%</text>
+<text x="46" y="324.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Peak</text>
+<rect x="154" y="312" width="258" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="312" width="231.3" height="16" rx="4" fill="url(#peakGrad)"/>
+<text x="392.3" y="324.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">336.2</text>
+<text x="432.3" y="323.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
+<rect x="46" y="340" width="158" height="20" rx="10.0" fill="#0b2232" stroke="#0284c7" stroke-width="1"/><text x="125.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#7dd3fc">MTP pk: 335.4 / 322.0</text>
+<rect x="214" y="340" width="152" height="20" rx="10.0" fill="#2d1224" stroke="#db2777" stroke-width="1"/><text x="290.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#f9a8d4">64K needle: 357.1 t/s</text>
+<rect x="376" y="340" width="158" height="20" rx="10.0" fill="#271d09" stroke="#d97706" stroke-width="1"/><text x="455.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#fcd34d">250K needle: 311.1 t/s</text>
+<rect x="568" y="74" width="524" height="298" rx="12" fill="#141922" stroke="#2a3241" stroke-width="1"/>
+<text x="586" y="100" class="f" font-size="13.8" font-weight="700" fill="#f0f6fc">Qwen4-35B-A3B · Cold Prefill (tok/s)</text>
+<text x="586" y="117" class="f" font-size="10.7" fill="#8b949e">STRATA_NH_IQD fuses 39/40 IQ2/IQ3 layers (4K MoE 1,048 → 164 ms = 6.4×)</text>
+<line x1="586" y1="127" x2="1074" y2="127" stroke="#1f2633" stroke-width="1"/>
+<text x="586" y="148" class="m" font-size="9.8" font-weight="700" fill="#8b949e">4K PROMPT (ceiling: 7,892)</text>
+<text x="586" y="170.0" class="f" font-size="11" fill="#c9d1d9">Baseline FP16</text>
+<rect x="694" y="156" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="156" width="95.7" height="20" rx="4" fill="#64748b"/>
+<text x="796.7" y="170.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">2,670</text>
+<text x="586" y="196.0" class="f" font-size="11" fill="#c9d1d9">NH_IQD (def)</text>
+<rect x="694" y="182" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="182" width="195.9" height="20" rx="4" fill="url(#mtpGrad)"/>
+<text x="896.9" y="196.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">5,468</text>
+<text x="936.9" y="195.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">2.05×</text>
+<text x="586" y="222.0" class="f" font-size="11" fill="#c9d1d9">+ GDN_CHUNK</text>
+<rect x="694" y="208" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="208" width="209.3" height="20" rx="4" fill="url(#optGrad)"/>
+<text x="910.3" y="222.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">5,841</text>
+<text x="950.3" y="221.8" class="m" font-size="9.8" font-weight="600" fill="#a78bfa">2.19×</text>
+<text x="586" y="250" class="m" font-size="9.8" font-weight="700" fill="#8b949e">16K PROMPT (practical ceiling: 6,810)</text>
+<text x="586" y="272.0" class="f" font-size="11" fill="#c9d1d9">Baseline FP16</text>
+<rect x="694" y="258" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="258" width="170.5" height="20" rx="4" fill="#64748b"/>
+<text x="871.5" y="272.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">4,757</text>
+<text x="586" y="298.0" class="f" font-size="11" fill="#c9d1d9">NH_IQD (def)</text>
+<rect x="694" y="284" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="284" width="224.0" height="20" rx="4" fill="url(#df2Grad)"/>
+<text x="925.0" y="298.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">6,252</text>
+<text x="965.0" y="297.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">91.8%</text>
+<text x="586" y="324.0" class="f" font-size="11" fill="#c9d1d9">+ GDN_CHUNK</text>
+<rect x="694" y="310" width="258" height="20" rx="4" fill="#1c222e"/>
+<rect x="694" y="310" width="239.4" height="20" rx="4" fill="url(#optGrad)"/>
+<text x="940.4" y="324.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">6,682</text>
+<text x="980.4" y="323.8" class="m" font-size="9.8" font-weight="600" fill="#a78bfa">98.1%</text>
+<line x1="938.0" y1="250" x2="938.0" y2="256" stroke="#fbbf24" stroke-width="1.6"/>
+<text x="938.0" y="247" text-anchor="middle" class="m" font-size="8.4" fill="#fbbf24">ceil</text>
+<rect x="586" y="340" width="152" height="20" rx="10.0" fill="#0a251e" stroke="#059669" stroke-width="1"/><text x="662.0" y="353.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#6ee7b7">64K: 6,359 tok/s</text>
+<rect x="748" y="340" width="158" height="20" rx="10.0" fill="#0a251e" stroke="#059669" stroke-width="1"/><text x="827.0" y="353.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#6ee7b7">250K: 5,613 tok/s</text>
+<rect x="916" y="340" width="158" height="20" rx="10.0" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/><text x="995.0" y="353.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#c4b5fd">12/12 top-1 · PPL -1%</text>
+<rect x="28" y="388" width="524" height="274" rx="12" fill="#141922" stroke="#2a3241" stroke-width="1"/>
+<text x="46" y="414" class="f" font-size="13.8" font-weight="700" fill="#f0f6fc">Qwen3.8-Flash-Next 125B · Decode &amp; Prefill</text>
+<text x="46" y="431" class="f" font-size="10.7" fill="#8b949e">Partial residency (9,194 / 24,576 experts in VRAM, 93.1% hit) · KV streaming 32K/262K</text>
+<line x1="46" y1="441" x2="534" y2="441" stroke="#1f2633" stroke-width="1"/>
+<text x="46" y="460" class="m" font-size="9.8" font-weight="700" fill="#8b949e">DECODE DIRECT (all-VRAM ceil: 162)</text>
+<text x="46" y="479.5" class="f" font-size="11" fill="#c9d1d9">Baseline MTP</text>
+<rect x="154" y="467" width="270" height="17" rx="4" fill="#1c222e"/>
+<rect x="154" y="467" width="188.8" height="17" rx="4" fill="#64748b"/>
+<text x="349.8" y="479.5" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">122.4</text>
+<text x="46" y="500.5" class="f" font-size="11" fill="#c9d1d9">Carnelian MTP</text>
+<rect x="154" y="488" width="270" height="17" rx="4" fill="#1c222e"/>
+<rect x="154" y="488" width="207.2" height="17" rx="4" fill="url(#mtpGrad)"/>
+<text x="368.2" y="500.5" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">134.3</text>
+<text x="408.2" y="500.3" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+9.8%</text>
+<text x="46" y="521.5" class="f" font-size="11" fill="#c9d1d9">DFlash2 Q4</text>
+<rect x="154" y="509" width="270" height="17" rx="4" fill="#1c222e"/>
+<rect x="154" y="509" width="222.6" height="17" rx="4" fill="url(#df2Grad)"/>
+<text x="383.6" y="521.5" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">144.3</text>
+<text x="423.6" y="521.3" class="m" font-size="9.8" font-weight="600" fill="#34d399">+17.8%</text>
+<text x="46" y="544" class="m" font-size="9.8" font-weight="700" fill="#8b949e">DECODE &lt;think&gt;  /  16K COLD PREFILL</text>
+<text x="46" y="563.0" class="f" font-size="11" fill="#c9d1d9">MTP &lt;think&gt;</text>
+<rect x="154" y="551" width="270" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="551" width="193.0" height="16" rx="4" fill="url(#mtpGrad)"/>
+<text x="354.0" y="563.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">125.1</text>
+<text x="46" y="583.0" class="f" font-size="11" fill="#c9d1d9">DF2 &lt;think&gt;</text>
+<rect x="154" y="571" width="270" height="16" rx="4" fill="#1c222e"/>
+<rect x="154" y="571" width="201.0" height="16" rx="4" fill="url(#df2Grad)"/>
+<text x="362.0" y="583.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">130.3</text>
+<text x="402.0" y="582.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+4.2%</text>
+<text x="46" y="605.0" class="f" font-size="11" fill="#c9d1d9">16K pf (MTP)</text>
+<rect x="154" y="594" width="270" height="14" rx="4" fill="#1c222e"/>
+<rect x="154" y="594" width="230.1" height="14" rx="4" fill="url(#mtpGrad)"/>
+<text x="391.1" y="605.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">3,580</text>
+<text x="431.1" y="604.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+1.9%</text>
+<text x="46" y="622.0" class="f" font-size="11" fill="#c9d1d9">16K pf (DF2)</text>
+<rect x="154" y="611" width="270" height="14" rx="4" fill="#1c222e"/>
+<rect x="154" y="611" width="207.3" height="14" rx="4" fill="url(#ambGrad)"/>
+<text x="368.3" y="622.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">3,224</text>
+<text x="408.3" y="621.8" class="m" font-size="9.8" font-weight="600" fill="#f59e0b">tap pass</text>
+<rect x="46" y="632" width="152" height="20" rx="10.0" fill="#0a251e" stroke="#059669" stroke-width="1"/><text x="122.0" y="645.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#6ee7b7">Slots: 8,600 → 9,194</text>
+<rect x="208" y="632" width="154" height="20" rx="10.0" fill="#0b2232" stroke="#0284c7" stroke-width="1"/><text x="285.0" y="645.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#7dd3fc">Win: 23.1 → 21.1 ms</text>
+<rect x="372" y="632" width="162" height="20" rx="10.0" fill="#271d09" stroke="#d97706" stroke-width="1"/><text x="453.0" y="645.3" text-anchor="middle" class="m" font-size="9.4" font-weight="600" fill="#fcd34d">64K needle: 2/2 PASS</text>
+<rect x="568" y="388" width="524" height="274" rx="12" fill="#141922" stroke="#2a3241" stroke-width="1"/>
+<text x="586" y="414" class="f" font-size="13.8" font-weight="700" fill="#f0f6fc">24 GiB GDDR6 VRAM Budget (Post-Load)</text>
+<text x="586" y="431" class="f" font-size="10.7" fill="#8b949e">IQ3_S saves 4.03 GiB vs UD-IQ4_XS · Q6_RDNA_WIDE frees another +398 MiB</text>
+<line x1="586" y1="441" x2="1074" y2="441" stroke="#1f2633" stroke-width="1"/>
+<text x="586" y="466" class="f" font-size="11.4" font-weight="700" fill="#f0f6fc">Qwen4-35B IQ3_S + DFlash2 Q8</text>
+<text x="1074" y="466" text-anchor="end" class="m" font-size="10" fill="#8b949e">100% experts + 262K int8 KV</text>
+<rect x="586" y="473" width="488" height="28" rx="6" fill="#1c222e"/>
+<rect x="586.0" y="473" width="247.3" height="28" rx="5" fill="#34d399"/>
+<text x="710.2" y="490.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#062016">12.2G Experts</text>
+<rect x="834.5" y="473" width="51.3" height="28" rx="0" fill="#38bdf8"/>
+<text x="860.7" y="490.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#082032">2.6G KV</text>
+<rect x="886.9" y="473" width="67.3" height="28" rx="0" fill="#a78bfa"/>
+<text x="921.2" y="490.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#1a0f33">3.4G</text>
+<rect x="955.5" y="473" width="10.8" height="28" rx="0" fill="#f59e0b"/>
+<rect x="967.5" y="473" width="105.3" height="28" rx="5" fill="#2d3748"/>
+<text x="1020.7" y="490.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#e2e8f0">5.2G FREE</text>
+<text x="586" y="520" class="f" font-size="11.4" font-weight="700" fill="#f0f6fc">Qwen4-35B IQ3_S + Dec 7 MTP</text>
+<text x="1074" y="520" text-anchor="end" class="m" font-size="10" fill="#8b949e">100% experts + 262K int8 KV</text>
+<rect x="586" y="527" width="488" height="28" rx="6" fill="#1c222e"/>
+<rect x="586.0" y="527" width="247.3" height="28" rx="5" fill="#34d399"/>
+<text x="710.2" y="544.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#062016">12.2G Experts</text>
+<rect x="834.5" y="527" width="51.3" height="28" rx="0" fill="#38bdf8"/>
+<text x="860.7" y="544.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#082032">2.6G KV</text>
+<rect x="886.9" y="527" width="70.4" height="28" rx="0" fill="#a78bfa"/>
+<text x="922.7" y="544.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#1a0f33">3.5G</text>
+<rect x="958.5" y="527" width="11.8" height="28" rx="0" fill="#f59e0b"/>
+<rect x="971.5" y="527" width="101.3" height="28" rx="5" fill="#2d3748"/>
+<text x="1022.8" y="544.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#e2e8f0">5.0G FREE</text>
+<text x="586" y="574" class="f" font-size="11.4" font-weight="700" fill="#f0f6fc">Flash-Next 125B IQ3_S + DFlash2 Q4</text>
+<text x="1074" y="574" text-anchor="end" class="m" font-size="10" fill="#8b949e">9,194 / 24,576 experts · 93.1% hit</text>
+<rect x="586" y="581" width="488" height="28" rx="6" fill="#1c222e"/>
+<rect x="586.0" y="581" width="353.4" height="28" rx="5" fill="#fb923c"/>
+<text x="763.3" y="598.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#241004">17.4G Experts (9,194 slots)</text>
+<rect x="940.6" y="581" width="14.3" height="28" rx="0" fill="#38bdf8"/>
+<rect x="956.1" y="581" width="94.0" height="28" rx="0" fill="#a78bfa"/>
+<text x="1003.6" y="598.6" text-anchor="middle" class="m" font-size="9.2" font-weight="700" fill="#1a0f33">4.7G</text>
+<rect x="1051.2" y="581" width="8.8" height="28" rx="0" fill="#f59e0b"/>
+<rect x="1061.2" y="581" width="11.6" height="28" rx="5" fill="#2d3748"/>
+<rect x="586" y="630" width="9" height="9" rx="2" fill="#34d399"/>
+<text x="599" y="638" class="f" font-size="9.6" fill="#c9d1d9">Experts (100%)</text>
+<rect x="682" y="630" width="9" height="9" rx="2" fill="#fb923c"/>
+<text x="695" y="638" class="f" font-size="9.6" fill="#c9d1d9">Experts (tier)</text>
+<rect x="769" y="630" width="9" height="9" rx="2" fill="#38bdf8"/>
+<text x="782" y="638" class="f" font-size="9.6" fill="#c9d1d9">int8 KV</text>
+<rect x="827" y="630" width="9" height="9" rx="2" fill="#a78bfa"/>
+<text x="840" y="638" class="f" font-size="9.6" fill="#c9d1d9">Dense/Head/Buf</text>
+<rect x="928" y="630" width="9" height="9" rx="2" fill="#f59e0b"/>
+<text x="941" y="638" class="f" font-size="9.6" fill="#c9d1d9">Drafter</text>
+<rect x="987" y="630" width="9" height="9" rx="2" fill="#2d3748"/>
+<text x="1000" y="638" class="f" font-size="9.6" fill="#c9d1d9">Free VRAM</text>
+<text x="28" y="686" class="m" font-size="10" fill="#8b949e">Test rig: RX 7900 XTX (781.5 GB/s RO VRAM BW, 327 W TDP) · Ryzen 7 9800X3D (performance gov) · 62.4 GiB DDR5 · Linux ROCm 10.2 · 0.1.77</text>
+<text x="1092" y="686" text-anchor="end" class="m" font-size="10" fill="#8b949e">github.com/android-imdad/Carnelian</text>
+</svg>
