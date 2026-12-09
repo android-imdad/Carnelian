@@ -419,10 +419,29 @@ __global__ void __launch_bounds__(128) band_v2_kernel(const unsigned long long* 
             const uint32_t* w = reinterpret_cast<const uint32_t*>(
                 m.trellis + ((size_t) tk * (size_t) (m.n / 16) + (size_t) tn) * tile_bytes);
             const uint32_t mine = lane < words ? w[lane] : 0u;
+            // K2 > 8 (words > 32): the tile's words no longer fit one per lane.  Lanes 0..words-33
+            // carry the overflow words 32..words-1 in a second register; a window's hi/lo word is
+            // fetched from both registers unconditionally (shfl_sync needs every lane at the same
+            // instruction, so the branches must not diverge the shuffle) and the index picks.
+            // K2 <= 8 keeps the single-shuffle path verbatim via if constexpr.
+            uint32_t mine2 = 0u;
+            if constexpr (words > 32) mine2 = lane < words - 32 ? w[32 + lane] : 0u;
             int s[8];
             for (int i = 0; i < 8; ++i) {
-                const uint32_t hi = __shfl_sync(0xffffffffu, mine, sw[i]);
-                const uint32_t lo = __shfl_sync(0xffffffffu, mine, sw[i] + 1 == words ? 0 : sw[i] + 1);
+                const int wi = sw[i];
+                const int wj = wi + 1 == words ? 0 : wi + 1;
+                uint32_t hi, lo;
+                if constexpr (words > 32) {
+                    const uint32_t hi_a = __shfl_sync(0xffffffffu, mine, wi & 31);
+                    const uint32_t hi_b = __shfl_sync(0xffffffffu, mine2, wi & 31);
+                    const uint32_t lo_a = __shfl_sync(0xffffffffu, mine, wj & 31);
+                    const uint32_t lo_b = __shfl_sync(0xffffffffu, mine2, wj & 31);
+                    hi = wi < 32 ? hi_a : hi_b;
+                    lo = wj < 32 ? lo_a : lo_b;
+                } else {
+                    hi = __shfl_sync(0xffffffffu, mine, wi);
+                    lo = __shfl_sync(0xffffffffu, mine, wj);
+                }
                 const uint32_t state = (uint32_t) ((((uint64_t) hi << 32) | lo) >> sh8[i]) & 0xFFFFu;
                 const uint32_t x = state * ex::kMul1;
                 s[i] = (int) ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24));
@@ -687,6 +706,8 @@ void band(int K2, int64_t cap_groups, const unsigned long long* grp_ptr, const i
             case 5: launch_band_v3<5>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s, fu); return;
             case 6: launch_band_v3<6>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s, fu); return;
             case 7: launch_band_v3<7>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s, fu); return;
+            case 8: launch_band_v3<8>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s, fu); return;   // K=4: ProCreations 4.5bpw's lower layers
+            case 10: launch_band_v3<10>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s, fu); return;  // K=5: ProCreations 4.5bpw's upper layers
             default: break;   // the other widths: v2
         }
     }
@@ -696,6 +717,7 @@ void band(int K2, int64_t cap_groups, const unsigned long long* grp_ptr, const i
         case 6: launch_band<6>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s); break;
         case 7: launch_band<7>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s); break;
         case 8: launch_band<8>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s); break;
+        case 10: launch_band<10>(cap_groups, grp_ptr, grp_start, n_groups, sc, H, F, gk2, dk2, role0, s); break;  // K=5: ProCreations 4.5bpw's upper layers
         default: std::fprintf(stderr, "exl3_expert_grouped: v2 has no K2 %d\n", K2); std::exit(1);
     }
 }
@@ -1697,7 +1719,7 @@ void exl3_expert_grouped(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, 
     uint8_t* sc = static_cast<uint8_t*>(scratch);
     int32_t* ent_grp = reinterpret_cast<int32_t*>(sc + (size_t) cap_entries * L.bytes);
     const int cap = (int) cap_entries;
-    auto v3_k2 = [](int k2) { return k2 == 5 || k2 == 6 || k2 == 7; };
+    auto v3_k2 = [](int k2) { return k2 == 5 || k2 == 6 || k2 == 7 || k2 == 8 || k2 == 10; };   // the v3 fused band is K2-generic; 8/10 added for ProCreations 4.5bpw
     static unsigned* const cnt3 = [] { void* p = nullptr; return cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt3)) == cudaSuccess ? (unsigned*) p : nullptr; }();
     static unsigned* const cnt4 = [] { void* p = nullptr; return cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt4)) == cudaSuccess ? (unsigned*) p : nullptr; }();
     if (!v1_path() && !v2_path() && v4_path() && H == v4::H && F == v4::F && (gk2 == 5 || gk2 == 6) && (dk2 == 5 || dk2 == 6) &&
@@ -1898,7 +1920,9 @@ __global__ void __launch_bounds__(128) dequant_left3_kernel(const uint8_t* blob,
     const int j = bid % kb, tn = bid / kb;
     const int t = (int) threadIdx.x, cc = t >> 3, sub = t & 7;
     const int tile_words = 4 * m.K2;
-    __shared__ uint32_t tw[8][32];   // the 8 tiles' words (K2 <= 8: at most 32 a tile)
+    // K2 <= 8 fits 32 words a tile; wider tiles (K2T instantiated, e.g. 10) need 4*K2T columns.
+    // The runtime path (K2T == 0) stays at 32 and the dispatch refuses K2 > 8 there.
+    __shared__ uint32_t tw[8][K2T ? 4 * K2T : 32];
     __shared__ float su[128];
     // stage: tile row r of the block is tile (8 j + r, tn); its words are contiguous
     for (int i = t; i < 8 * tile_words; i += 128) {
@@ -2026,7 +2050,13 @@ void exl3_dequant_left_f16(int gu_type, int d_type, const void* blob, int64_t n_
         case 6: dequant_left3_kernel<6><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;
         case 7: dequant_left3_kernel<7><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;
         case 8: dequant_left3_kernel<8><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;
-        default: dequant_left3_kernel<0><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;
+        case 10: dequant_left3_kernel<10><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;  // K=5: ProCreations 4.5bpw's upper layers
+        default:
+            if (gk2 > 8 || dk2 > 8) {   // the runtime path's 32-word LDS rows cannot hold wider tiles: fail loud, never dequantize garbage
+                std::fprintf(stderr, "exl3_dequant_left_f16: no K2 %d/%d (add cases to the dispatch)\n", gk2, dk2);
+                std::exit(1);
+            }
+            dequant_left3_kernel<0><<<grid, 128, 0, s>>>(b8, (int) n_embd, (int) n_ff, gk2, dk2, g16, d16); break;
     }
     check_launch("exl3_dequant_left_f16");
 }
