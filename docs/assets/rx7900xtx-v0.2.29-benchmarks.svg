@@ -249,6 +249,6 @@
 <text x="941" y="638" class="f" font-size="9.6" fill="#c9d1d9">Drafter</text>
 <rect x="987" y="630" width="9" height="9" rx="2" fill="#2d3748"/>
 <text x="1000" y="638" class="f" font-size="9.6" fill="#c9d1d9">Free VRAM</text>
-<text x="28" y="686" class="m" font-size="10" fill="#8b949e">Test rig: RX 7900 XTX (781.5 GB/s RO VRAM BW, 327 W TDP) · Ryzen 7 9800X3D (performance gov) · 62.4 GiB DDR5 · Linux ROCm 10.2 · 0.1.77</text>
+<text x="28" y="686" class="m" font-size="10" fill="#8b949e">Test rig: RX 7900 XTX (940.3 GB/s RO VRAM BW, 327 W TDP) · Ryzen 7 9800X3D (performance gov) · 62.4 GiB DDR5 · Linux ROCm 10.2 · 0.1.77</text>
 <text x="1092" y="686" text-anchor="end" class="m" font-size="10" fill="#8b949e">github.com/android-imdad/Carnelian</text>
 </svg>

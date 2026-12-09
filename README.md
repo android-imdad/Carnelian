@@ -7,7 +7,6 @@
   <a href="#where-the-time-goes">Bottlenecks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#recommended-settings">Settings</a> ·
-  <a href="#roadmap--todo">Roadmap</a> ·
   <a href="docs/RX7900XTX.md">Deep Dive</a> ·
   <a href="docs/AGENT_SETUP.md">Agent Guide</a>
 </p>
@@ -22,7 +21,7 @@
   <img src="docs/assets/rx7900xtx-v0.2.29-benchmarks.svg" alt="Carnelian RX 7900 XTX v0.2.29 Benchmark Dashboard" width="100%" />
 </p>
 
-*Idle host · RX 7900 XTX (stock 327 W TDP, `781.5 GB/s` RO VRAM BW) · Ryzen 7 9800X3D · 62.4 GiB DDR5 · ROCm 10.2 · `N=6` fixed greedy panel (256 tok), cold prefill (`--prompt-cache 0`).*
+*Idle host · RX 7900 XTX (stock 327 W TDP, `940.3 GB/s` RO VRAM BW `nt` / `919 GB/s` cached) · Ryzen 7 9800X3D · 62.4 GiB DDR5 · ROCm 10.2 · `N=6` fixed greedy panel (256 tok), cold prefill (`--prompt-cache 0`).*
 
 | Model (`GSQ-RCO IQ3_S`) | Mode | Direct Decode | `<think>` Decode | Cold Prefill (4K / 16K) | VRAM Experts / Free | Long-Context Needle |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
@@ -50,7 +49,7 @@
 | What Carnelian enables by default on `gfx1100` | Scope | Effect |
 | --- | --- | --- |
 | `STRATA_NH_IQD=1` | `q4_lite` | Fuses `IQ2/IQ3/IQ4_XS` 256-superblock `down` in `native_h11p_kernel` (**39/40 layers**, 4K MoE **6.4×** faster) |
-| `STRATA_Q6_RDNA_WIDE=1` | Both | Routes ≥100K `Q6_K` heads to Wave32 DPP `rdna_q6k_mmvq` (`0.81 → 0.55 ms` = **97% BW**, **−398 MiB** VRAM); keeps small MTP heads packed |
+| `STRATA_Q6_RDNA_WIDE=1` | Both | Routes ≥100K `Q6_K` heads to Wave32 DPP `rdna_q6k_mmvq` (`0.81 → 0.55 ms` = `758 GB/s`, **80.6% BW**, **−398 MiB** VRAM); keeps small MTP heads packed |
 | `STRATA_SH_STREAM=1` + `STRATA_SIDE_MIXER=2` | `q4_lite` | Overlaps shared expert & mixer side branches across all 96 CUs (`+8.3%` bit-exact; kept off on partial-residency Flash-Next) |
 | `STRATA_ATTN_PRE75=1` + `STRATA_DF_PLE=1` + `STRATA_PF_LEAN_ISSUE=1` + `STRATA_ONE_TOKEN_COMMIT=1` | `q4_lite` | Bit-exact decode & `Q8_0` n-gram PLE overlap (`+1.5%` stacked) |
 | `STRATA_QFUSE_HC_LOCAL=0` + `STRATA_ATTN_LANECELL=0` + `STRATA_PF_HCDOWN=1` | `flash_next` | 160-block wide HC kernel across 96 CUs (`+2.3%` bit-exact decode, `+1.8%` 16K prefill) |
@@ -174,24 +173,6 @@ Use the parity build (`build-sexp`) with `STRATA_CPU_PARITY=1` and `STRATA_PREFI
 3. **Fast release cadence:** Tracks upstream Strata (`v0.2.29`) cleanly; everything is MIT licensed for upstream reuse.
 
 </details>
-
----
-
-## Roadmap / TODO
-
-### Flash-Next 125B (`IQ3_S`) — next TPS targets *(currently `144.3 tok/s`, `21.09 ms/win`)*
-- [ ] **Cache-conditional routing (`STRATA_ROUTE_PRIOR` / `STRATA_ROUTE_RESIDENT`):** PPL/KL-gated sweep (`λ = 0.02..0.15`) to raise VRAM hit rate `93.1% → 97–99%` *(est. +20–40 tok/s, controlled-lossy)*
-- [ ] **CPU worker & PCIe/adapt re-tune at `9,194` slots:** Sweep `--pool-workers 8..14` (on 8C/16T 9800X3D), `--pcie-frac 0.25..0.50`, `--adapt-swaps 32..128`, `STRATA_ONE_TOKEN_COMMIT=1`, `STRATA_DF2_PRIO=1`
-- [ ] **Custom `--expert-profile`:** Record coding/agent workload frequencies for higher steady-state hit rate
-- [ ] **Safe `adapt` overlap during DFlash2 draft:** Promote PCIe-ring swaps during the `1.73 ms` DFlash2 pass without mutating active verify residency *(reclaims ~0.8–1.3 ms/win)*
-- [ ] **Mixer-only `STRATA_SIDE_MIXER` (fix `#267`):** Join the forked side stream strictly *before* the router/doorbell spin wait on partial-residency HIP graphs *(est. +1.0–1.5 ms/win)*
-
-### Qwen4-35B-A3B (`q4_lite`) — next targets *(currently `295.1` direct / `301.7` `<think>` tok/s)*
-- [ ] **Port `vhead_bitplane.cu` to `gfx1100` Wave32:** Exact 2-stage 3/4-bit `Q6_K` LM head for greedy decode *(est. −0.11..−0.22 ms/win → ~299–302 tok/s direct)*
-- [ ] **402 W TDP / `fclk` 2301 MHz profile check:** Card is pegged at stock `327 W` and `2000 MHz` `fclk` during decode *(est. +3–8%)*
-- [ ] **Multi-slot concurrency soak (`--batch 2/4/8`):** Amortize the `6.12 ms` fixed `T→0` intercept (`>85%` aggregate VRAM BW)
-- [ ] **`--draft auto` dynamic routing:** Pair DFlash2 (direct) with Dec 7 MTP (`<think>`) in a single server instance
-- [ ] **Verify optional Loop adapter (`T=2`) on `GSQ-RCO IQ3_S`**
 
 ---
 
