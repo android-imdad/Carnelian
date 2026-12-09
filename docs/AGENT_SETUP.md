@@ -2,11 +2,11 @@
 
 Use this runbook when a user asks an AI coding agent (Claude Code, Codex, Antigravity, Cursor, OpenCode, etc.) to install, build, download models for, and launch **Carnelian** (`v0.2.29` / engine `0.1.77`) on a Linux machine with an **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)**.
 
-> **Recommended default stack:** **Qwen4-35B-A3B `GSQ-RCO IQ3_S` + `Q8_0` n-gram + DFlash2 Q8** (`100%` of the `10,240` experts VRAM-resident in `12.22 GiB`, full **262K `int8` KV cache** in VRAM, **`5.2 GiB` free VRAM** post-load, **`295.1 tok/s`** direct median / **`338.8 tok/s`** N=6 peak / **`357.1 tok/s`** 64K needle decode, **`5.37K / 6.25K tok/s`** 4K/16K cold prefill).
+> **Recommended default stack:** **Qwen4-35B-A3B `GSQ-RCO IQ3_S` + `Q8_0` n-gram + DFlash2 Q8** (`100%` of the `10,240` experts VRAM-resident in `12.22 GiB`, full **262K `int8` KV cache** in VRAM, **`5.3 GiB` free VRAM** post-load, **`301.7 tok/s`** direct median / **`347.0 tok/s`** N=6 peak / **`357.1 tok/s`** 64K needle decode, **`5.36K / 6.27K tok/s`** 4K/16K cold prefill).
 >
-> - For reasoning-heavy (`<think>`) workloads, **Dec 7 MTP (`blk.40`, `mtp-rt-native`)** hits **`301.7 tok/s`** `<think>` median (`322.0` peak, bit-exact) and **`5.51K / 6.20K tok/s`** 4K/16K prefill (`5.0 GiB` free VRAM).
+> - For reasoning-heavy (`<think>`) workloads, **Dec 7 MTP (`blk.40`, `mtp-rt-native`)** hits **`308.1 tok/s`** `<think>` median (`329.8` peak, bit-exact) and **`5.51K / 6.22K tok/s`** 4K/16K prefill (`5.1 GiB` free VRAM).
 > - Keep Loop Transformer (`--loop on`) **off by default** unless the user explicitly asks for it.
-> - All core `gfx1100` defaults (`STRATA_NH_IQD=1`, `STRATA_Q6_RDNA_WIDE=1`, `STRATA_SH_STREAM=1`, `STRATA_SIDE_MIXER=2`, `STRATA_ATTN_PRE75=1`, `STRATA_DF_PLE=1`, `STRATA_PF_LEAN_ISSUE=1`, `STRATA_ONE_TOKEN_COMMIT=1`) are **enabled automatically** on `q4_lite` Linux HIP builds — no giant env block needed.
+> - All core `gfx1100` defaults (`STRATA_NH_IQD=1`, `STRATA_Q6_RDNA_WIDE=1`, `STRATA_IQ_NT=2`, `STRATA_DF2_NT=1`, `STRATA_SH_STREAM=1`, `STRATA_SIDE_MIXER=2`, `STRATA_ATTN_PRE75=1`, `STRATA_DF_PLE=1`, `STRATA_PF_LEAN_ISSUE=1`, `STRATA_ONE_TOKEN_COMMIT=1`) are **enabled automatically** on `q4_lite` Linux HIP builds — no giant env block needed.
 
 ---
 
@@ -154,7 +154,7 @@ SHARD1="$DATA_DIR/GSQ-RCO-IQ3_S/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
   "$DATA_DIR/dflash2-qwen4-q8.pack"
 ```
 
-*(Optional — for **MTP**, best for `<think>` reasoning at `301.7 tok/s` bit-exact: extract the in-file `blk.40` MTP drafter directly from `SHARD1` in native precision, `~497 MiB`, zero extra download:)*
+*(Optional — for **MTP**, best for `<think>` reasoning at `308.1 tok/s` bit-exact: extract the in-file `blk.40` MTP drafter directly from `SHARD1` in native precision, `~497 MiB`, zero extra download:)*
 
 ```bash
 "$PY" terminal/tools/qwen4_mtp_rt.py \
@@ -231,7 +231,7 @@ Generate `$DATA_DIR/carnelian-qwen4-iq3s-df2.json` substituting the real absolut
 ```
 
 ### Optional Config Variations
-- **MTP instead of DFlash2 *(best `<think>` — `301.7 tok/s` median, bit-exact)*:** Set `"drafting": "mtp"`, omit `"dflash2"`, `"user_args"`, `--draft*`, and `--lookup-chain`; add `"--spec", "5", "--spec-min-p", "0.5", "--mtp", "/ABS/PATH/TO/DATA_DIR/mtp-rt-native", "--mtp-draft-vocab", "/ABS/PATH/TO/Carnelian/terminal/data/draft_vocab_en.bin"` to `"args"`. (Do **not** force `--mtp-q4 all` on `IQ3_S` — `mtp-rt-native` already leaves `5.0 GiB` VRAM free and scores higher acceptance/speed.)
+- **MTP instead of DFlash2 *(best `<think>` — `308.1 tok/s` median, bit-exact)*:** Set `"drafting": "mtp"`, omit `"dflash2"`, `"user_args"`, `--draft*`, and `--lookup-chain`; add `"--spec", "5", "--spec-min-p", "0.5", "--mtp", "/ABS/PATH/TO/DATA_DIR/mtp-rt-native", "--mtp-draft-vocab", "/ABS/PATH/TO/Carnelian/terminal/data/draft_vocab_en.bin"` to `"args"`. (Do **not** force `--mtp-q4 all` on `IQ3_S` — `mtp-rt-native` already leaves `5.0 GiB` VRAM free and scores higher acceptance/speed.)
 - **Opt-in faster prefill (`STRATA_GDN_CHUNKED=1`):** Add `"STRATA_GDN_CHUNKED": "1"` to `"env"` to lift cold prefill from `5.37K–5.51K / 6.20K–6.25K` to **`5.76K–5.84K / 6.67K–6.68K tok/s`** (**98.1%** of practical ceiling; bit-exact decode, kept opt-in to hold short/4K KLD low).
 - **Opt-in Loop Transformer (`--loop on`, off by default):** Add `"--loop-adapter", "/ABS/PATH/TO/DATA_DIR/Qwen4-35B-A3B-Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal"` to `"args"` and top-level `"loop_direct_t1": true` so direct requests bypass to `T=1`. *(Note: Loop was verified on `UD-IQ4_XS` with `--vram-reserve-mib 512`; verify acceptance/quality if enabling on `GSQ-RCO IQ3_S`.)*
 
@@ -290,7 +290,7 @@ Expected log confirmation (`GSQ-RCO IQ3_S` + DFlash2 Q8):
 - `strata generate: expert cache 10240 slots, 12.22 GiB of VRAM`
 - `strata dflash2: 40525-token draft head (64.9 MiB), drafter 604 MiB of VRAM (Q8_0 weights)`
 - `~5,364 MiB` (`~5.2 GiB`) VRAM free after full load (with full 262K `int8` KV allocated)
-- `drafts accepted` > 0 and decode throughput ~`255–339 tok/s` (`295.1` direct / `292.9` `<think>` median; `357.1 tok/s` at 64K needle recall).
+- `drafts accepted` > 0 and decode throughput ~`231–347 tok/s` (`301.7` direct / `299.7` `<think>` median; `357.1 tok/s` at 64K needle recall).
 
 ---
 

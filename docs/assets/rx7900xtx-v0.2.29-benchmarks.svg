@@ -74,48 +74,48 @@
 <text x="46" y="100" class="f" font-size="13.8" font-weight="700" fill="#f0f6fc">Qwen4-35B-A3B (IQ3_S) · Decode (tok/s)</text>
 <text x="46" y="117" class="f" font-size="10.7" fill="#8b949e">100% resident (10,240/10,240) + Q8_0 n-gram + 262K int8 KV · medians &amp; 0-loop peaks</text>
 <line x1="46" y1="127" x2="534" y2="127" stroke="#1f2633" stroke-width="1"/>
-<rect x="380" y="86" width="154" height="20" rx="10.0" fill="#2d1224" stroke="#db2777" stroke-width="1"/><text x="457.0" y="99.2" text-anchor="middle" class="m" font-size="9.0" font-weight="600" fill="#f9a8d4">PEAK 338.8 · 64K 357.1</text>
+<rect x="380" y="86" width="154" height="20" rx="10.0" fill="#2d1224" stroke="#db2777" stroke-width="1"/><text x="457.0" y="99.2" text-anchor="middle" class="m" font-size="9.0" font-weight="600" fill="#f9a8d4">PEAK 347.0 · 64K 357.1</text>
 <text x="46" y="145" class="m" font-size="9.6" font-weight="700" fill="#8b949e">DIRECT (think off)</text>
 <text x="46" y="163.0" class="f" font-size="11" fill="#c9d1d9">Baseline MTP</text>
 <rect x="154" y="151" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="151" width="170.8" height="16" rx="4" fill="#64748b"/>
-<text x="331.8" y="163.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">248.2</text>
+<rect x="154" y="151" width="166.3" height="16" rx="4" fill="#64748b"/>
+<text x="327.3" y="163.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">248.2</text>
 <text x="46" y="183.0" class="f" font-size="11" fill="#c9d1d9">Carnelian MTP</text>
 <rect x="154" y="171" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="171" width="195.7" height="16" rx="4" fill="url(#mtpGrad)"/>
-<text x="356.7" y="183.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">284.5</text>
-<text x="396.7" y="182.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+14.6%</text>
+<rect x="154" y="171" width="194.5" height="16" rx="4" fill="url(#mtpGrad)"/>
+<text x="355.5" y="183.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">290.2</text>
+<text x="395.5" y="182.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+16.9%</text>
 <text x="46" y="203.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Q8</text>
 <rect x="154" y="191" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="191" width="203.0" height="16" rx="4" fill="url(#df2Grad)"/>
-<text x="364.0" y="203.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">295.1</text>
-<text x="404.0" y="202.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+18.9%</text>
+<rect x="154" y="191" width="202.2" height="16" rx="4" fill="url(#df2Grad)"/>
+<text x="363.2" y="203.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">301.7</text>
+<text x="403.2" y="202.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+21.5%</text>
 <text x="46" y="223.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Peak</text>
 <rect x="154" y="211" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="211" width="233.1" height="16" rx="4" fill="url(#peakGrad)"/>
-<text x="394.1" y="223.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">338.8</text>
-<text x="434.1" y="222.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
+<rect x="154" y="211" width="232.5" height="16" rx="4" fill="url(#peakGrad)"/>
+<text x="393.5" y="223.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">347.0</text>
+<text x="433.5" y="222.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
 <text x="46" y="246" class="m" font-size="9.6" font-weight="700" fill="#8b949e">REASONING (&lt;think&gt; on)</text>
 <text x="46" y="264.0" class="f" font-size="11" fill="#c9d1d9">Baseline MTP</text>
 <rect x="154" y="252" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="252" width="181.5" height="16" rx="4" fill="#64748b"/>
-<text x="342.5" y="264.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">263.8</text>
+<rect x="154" y="252" width="176.8" height="16" rx="4" fill="#64748b"/>
+<text x="337.8" y="264.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">263.8</text>
 <text x="46" y="284.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Q8</text>
 <rect x="154" y="272" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="272" width="201.5" height="16" rx="4" fill="url(#df2Grad)"/>
-<text x="362.5" y="284.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">292.9</text>
-<text x="402.5" y="283.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+11.0%</text>
+<rect x="154" y="272" width="200.8" height="16" rx="4" fill="url(#df2Grad)"/>
+<text x="361.8" y="284.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">299.7</text>
+<text x="401.8" y="283.8" class="m" font-size="9.8" font-weight="600" fill="#34d399">+13.6%</text>
 <text x="46" y="304.0" class="f" font-size="11" fill="#c9d1d9">Carnelian MTP</text>
 <rect x="154" y="292" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="292" width="207.6" height="16" rx="4" fill="url(#mtpGrad)"/>
-<text x="368.6" y="304.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">301.7</text>
-<text x="408.6" y="303.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+14.4%</text>
+<rect x="154" y="292" width="206.5" height="16" rx="4" fill="url(#mtpGrad)"/>
+<text x="367.5" y="304.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">308.1</text>
+<text x="407.5" y="303.8" class="m" font-size="9.8" font-weight="600" fill="#38bdf8">+16.8%</text>
 <text x="46" y="324.0" class="f" font-size="11" fill="#c9d1d9">DFlash2 Peak</text>
 <rect x="154" y="312" width="258" height="16" rx="4" fill="#1c222e"/>
-<rect x="154" y="312" width="231.3" height="16" rx="4" fill="url(#peakGrad)"/>
-<text x="392.3" y="324.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">336.2</text>
-<text x="432.3" y="323.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
-<rect x="46" y="340" width="158" height="20" rx="10.0" fill="#0b2232" stroke="#0284c7" stroke-width="1"/><text x="125.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#7dd3fc">MTP pk: 335.4 / 322.0</text>
+<rect x="154" y="312" width="231.9" height="16" rx="4" fill="url(#peakGrad)"/>
+<text x="392.9" y="324.0" class="m" font-size="10.8" font-weight="700" fill="#f0f6fc">346.1</text>
+<text x="432.9" y="323.8" class="m" font-size="9.8" font-weight="600" fill="#f9a8d4">N=6 max</text>
+<rect x="46" y="340" width="158" height="20" rx="10.0" fill="#0b2232" stroke="#0284c7" stroke-width="1"/><text x="125.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#7dd3fc">MTP pk: 343.2 / 329.8</text>
 <rect x="214" y="340" width="152" height="20" rx="10.0" fill="#2d1224" stroke="#db2777" stroke-width="1"/><text x="290.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#f9a8d4">64K needle: 357.1 t/s</text>
 <rect x="376" y="340" width="158" height="20" rx="10.0" fill="#271d09" stroke="#d97706" stroke-width="1"/><text x="455.0" y="353.2" text-anchor="middle" class="m" font-size="9.1" font-weight="600" fill="#fcd34d">250K needle: 311.1 t/s</text>
 <rect x="568" y="74" width="524" height="298" rx="12" fill="#141922" stroke="#2a3241" stroke-width="1"/>

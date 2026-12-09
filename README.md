@@ -26,8 +26,8 @@
 | Model (`GSQ-RCO IQ3_S`) | Mode | Direct Decode | `<think>` Decode | Cold Prefill (4K / 16K) | VRAM Experts / Free | Long-Context Needle |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
 | **Qwen4-35B-A3B** + `Q8_0` n-gram | Baseline (`--spec 3`) | 248.2 tok/s | 263.8 tok/s | 2.67K / 4.76K tok/s | 10,240/10,240 · 4.5 GiB | — |
-| **Qwen4-35B-A3B** + `Q8_0` n-gram | **MTP** (`blk.40`, `--spec 5`) | 284.5 tok/s *(pk 335.4)* | **301.7 tok/s** *(pk 322.0)* | **5.51K** / 6.20K tok/s | 10,240/10,240 · 5.0 GiB | — |
-| **Qwen4-35B-A3B** + `Q8_0` n-gram | **DFlash2 Q8** (`--spec 6`) | **295.1 tok/s** *(pk 338.8)* | 292.9 tok/s *(pk 336.2)* | 5.37K / **6.25K** tok/s* | 10,240/10,240 · **5.2 GiB** | **64K & 250K PASS** |
+| **Qwen4-35B-A3B** + `Q8_0` n-gram | **MTP** (`blk.40`, `--spec 5`) | 290.2 tok/s *(pk 343.2)* | **308.1 tok/s** *(pk 329.8)* | **5.51K** / 6.22K tok/s | 10,240/10,240 · 5.1 GiB | — |
+| **Qwen4-35B-A3B** + `Q8_0` n-gram | **DFlash2 Q8** (`--spec 6`) | **301.7 tok/s** *(pk 347.0)* | 299.7 tok/s *(pk 346.1)* | 5.36K / **6.27K** tok/s* | 10,240/10,240 · **5.3 GiB** | **64K & 250K PASS** |
 | **Flash-Next 125B** | Baseline (`--spec 6`) | 122.4 tok/s | — | 2.18K / 3.52K tok/s | 8,600/24,576 · 0.67 GiB | — |
 | **Flash-Next 125B** | **MTP** (`--spec 5`) | 134.3 tok/s | 125.1 tok/s | **2.21K / 3.58K** tok/s* | 8,925/24,576 · 0.79 GiB | — |
 | **Flash-Next 125B** | **DFlash2 Q4** (`--spec 6`) | **144.3 tok/s** *(pk 153.4)* | **130.3 tok/s** | 2.04K / 3.22K tok/s | **9,194**/24,576 · 0.63 GiB | **64K PASS** |
@@ -50,6 +50,7 @@
 | --- | --- | --- |
 | `STRATA_NH_IQD=1` | `q4_lite` | Fuses `IQ2/IQ3/IQ4_XS` 256-superblock `down` in `native_h11p_kernel` (**39/40 layers**, 4K MoE **6.4×** faster) |
 | `STRATA_Q6_RDNA_WIDE=1` | Both | Routes ≥100K `Q6_K` heads to Wave32 DPP `rdna_q6k_mmvq` (`0.81 → 0.55 ms` = `758 GB/s`, **80.6% BW**, **−398 MiB** VRAM); keeps small MTP heads packed |
+| `STRATA_IQ_NT=2` + `STRATA_DF2_NT=1` | `q4_lite` | Wide unaligned non-temporal loads + SWAR sign negation (`iq2_swar_neg`, halves `IQ3_S`/`IQ3_XXS` LDS grids) for `IQ2/IQ3` MoE decode + non-temporal DFlash2 Q8 weight loads (**+2.0–2.3%**, 24/24 bit-exact) |
 | `STRATA_SH_STREAM=1` + `STRATA_SIDE_MIXER=2` | `q4_lite` | Overlaps shared expert & mixer side branches across all 96 CUs (`+8.3%` bit-exact; kept off on partial-residency Flash-Next) |
 | `STRATA_ATTN_PRE75=1` + `STRATA_DF_PLE=1` + `STRATA_PF_LEAN_ISSUE=1` + `STRATA_ONE_TOKEN_COMMIT=1` | `q4_lite` | Bit-exact decode & `Q8_0` n-gram PLE overlap (`+1.5%` stacked) |
 | `STRATA_QFUSE_HC_LOCAL=0` + `STRATA_ATTN_LANECELL=0` + `STRATA_PF_HCDOWN=1` | `flash_next` | 160-block wide HC kernel across 96 CUs (`+2.3%` bit-exact decode, `+1.8%` 16K prefill) |
