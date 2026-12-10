@@ -154,7 +154,9 @@ Idx make_idx() {
     }
     return {_mm512_load_si512(a), _mm512_load_si512(b)};
 }
-const Idx kIdx = make_idx();
+// lazy: a static initializer here would run make_idx()'s _mm512_load_si512 at load time on CPUs
+// without AVX-512 (VMs mask it); the replica is only reached behind cpu_avx512_ok().
+const Idx& kIdx() { static const Idx v = make_idx(); return v; }
 
 inline __m512i reduce4(__m512i a0, __m512i a1, __m512i a2, __m512i a3) {
     const __m512i t0 = _mm512_add_epi32(_mm512_unpacklo_epi32(a0, a1), _mm512_unpackhi_epi32(a0, a1));
@@ -216,8 +218,8 @@ inline void row80(const uint8_t* row, const ActX* const* y, float* res) {
     for (int t = 0; t < NT; ++t) {
         __m512 D[5], S[5];
         for (int q = 0; q < 5; ++q) {
-            const __m512i h0 = _mm512_permutex2var_epi32(H[t][2 * q], kIdx.h0, H[t][2 * q + 1]);
-            const __m512i h1 = _mm512_permutex2var_epi32(H[t][2 * q], kIdx.h1, H[t][2 * q + 1]);
+            const __m512i h0 = _mm512_permutex2var_epi32(H[t][2 * q], kIdx().h0, H[t][2 * q + 1]);
+            const __m512i h1 = _mm512_permutex2var_epi32(H[t][2 * q], kIdx().h1, H[t][2 * q + 1]);
             __m512i si;
             if constexpr (TY == 22) {   // (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4
                 si = div4(_mm512_add_epi32(_mm512_add_epi32(_mm512_mullo_epi32(h0, LA[q]), _mm512_mullo_epi32(h1, LB[q])),
