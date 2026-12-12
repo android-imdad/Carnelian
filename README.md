@@ -49,6 +49,10 @@ Run against the local OpenAI server with **exact BF16 (`STRATA_HC_Q8=0`)**, **th
 
 *Weights: code 0.30, reasoning 0.20, prose 0.15, json 0.15, file_edit 0.10, summarization 0.10.*
 
+> [!TIP]
+> **Why lead with BetterBench weighted median instead of peak numbers?**
+> Individual BetterBench runs on this setup peaked at **498.1 tok/s** with DFlash2 Q8 (`json` — multiple passes hit `476–498 tok/s`), **376.5 tok/s** with MTP 5 (`json` / `file_edit`), and **408.3 tok/s** on 512-token greedy chat/code. It would be easy to cherry-pick a ~500 tok/s headline, but BetterBench's 20-pass weighted median across all 8 categories (**286.3** DFlash2 / **270.8** MTP 5) is the fairest, most honest measure of real-world speed.
+
 <details>
 <summary><b>BetterBench 0.6.1 cold prompt reading sweep (2K – 64K)</b></summary>
 
