@@ -64,7 +64,7 @@
     <rect x="42" y="172" width="264" height="4" rx="2" fill="#38bdf8"/>
     <text x="62" y="202" class="card-lbl">BETTERBENCH 0.6.1 (8-CAT)</text>
     <text x="62" y="244" class="card-val" fill="#38bdf8">286.3 tok/s</text>
-    <text x="62" y="272" class="card-sub">MTP 5: 270.8 · JSON 413.6 · Prose 179</text>
+    <text x="62" y="272" class="card-sub">MTP 5: 270.8 · Peak 498.1 (JSON)</text>
 
     <!-- Card 2 -->
     <rect x="326" y="172" width="264" height="118" rx="12" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.2"/>
@@ -77,8 +77,8 @@
     <rect x="610" y="172" width="264" height="118" rx="12" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.2"/>
     <rect x="610" y="172" width="264" height="4" rx="2" fill="#a78bfa"/>
     <text x="630" y="202" class="card-lbl">500K CONTEXT TESTED</text>
-    <text x="630" y="244" class="card-val" fill="#c4b5fd">147 tok/s</text>
-    <text x="630" y="272" class="card-sub">5,709 tok/s read · 5.16 GiB RAM</text>
+    <text x="630" y="244" class="card-val" fill="#c4b5fd">160 tok/s</text>
+    <text x="630" y="272" class="card-sub">MTP 5 · 147 DFlash2 · 5.7K read</text>
 
     <!-- Card 4 -->
     <rect x="894" y="172" width="264" height="118" rx="12" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.2"/>
