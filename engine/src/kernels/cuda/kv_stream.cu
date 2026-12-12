@@ -20,7 +20,7 @@ void check(const char* what) {
     }
 }
 
-constexpr int RT = 1024;   // the resolve block
+constexpr int RT = 256;    // the resolve block (was 1024: one whole WGP that must be free before the block starts)
 
 // The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
@@ -72,7 +72,7 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     if (lane == 31) warp_sums[w] = x;
     __syncthreads();
     if (w == 0) {
-        int t = warp_sums[lane];
+        int t = lane < RT / 32 ? warp_sums[lane] : 0;   // fewer than 32 warps: the rest count as zero
         for (int o = 1; o < 32; o <<= 1) {
             const int y = __shfl_up_sync(0xffffffffu, t, o);
             if (lane >= o) t += y;

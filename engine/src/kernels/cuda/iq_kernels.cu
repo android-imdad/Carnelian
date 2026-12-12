@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#include "strata/kernels/rdna3_wddm_guard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
@@ -7826,6 +7827,83 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #include "moe_tc_kq_w64.cuh"
 #endif
 
+#include "iq_xtx_fused.cuh"
+bool xtx_expert_shared_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS && defined(STRATA_Q6K_EXPERTS)
+    return n_embd == 2048 && n_ff == 512 && LDS_RB == 64 && g_exp_phase == 0 && !g_grouped_v1 &&
+           ((gu_type == 12 && (d_type == 13 || d_type == 14)) || (gu_type == 13 && d_type == 14));
+#else
+    (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    return false;
+#endif
+}
+
+bool xtx_expert_slim(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch,
+                     float* out, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS && defined(STRATA_Q6K_EXPERTS)
+    if (!xtx_expert_shared_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 || L.gu_nib ||
+        cap_groups < 1 || cap_groups > 64)
+        return false;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const unsigned cap = (unsigned) cap_groups;
+    const size_t lds = (size_t) LDS_NT * 64 * sizeof(block_q8_1);
+    cudaStream_t s = (cudaStream_t) stream;
+    const dim3 gg(16, cap), gd(32, cap);
+    if (L.gu_type == 12 && cap >= 40) xtx_gu_w0<12><<<gg, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+    else if (L.gu_type == 12) xtx_gu_w12<12><<<gg, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+    else xtx_gu_w12<13><<<gg, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+    if (L.d_type == 13) xtx_dn_w12<13><<<gd, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else xtx_dn_w12<14><<<gd, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    check("xtx_expert_slim");
+    return true;
+#else
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok; (void) cap_groups; (void) cap_entries;
+    (void) x_q8_1; (void) scratch; (void) out; (void) stream;
+    return false;
+#endif
+}
+
+bool xtx_expert_shared(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                       void* scratch, float* out, const float* sh_gate, const float* sh_up, const void* sh_down, float* sh_out, int n_tok,
+                       void* stream, const XtxCombine* combine) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS && defined(STRATA_Q6K_EXPERTS)
+    if (!xtx_expert_shared_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 || L.gu_nib ||
+        cap_groups < 1 || cap_groups > 64 || n_tok < 1 || n_tok > 8)
+        return false;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const unsigned cap = (unsigned) cap_groups;
+    const size_t lds = (size_t) LDS_NT * 64 * sizeof(block_q8_1);   // >= 8 tokens x 16 blocks of h
+    static_assert(LDS_NT * 64 >= 8 * 16, "xtx_shared_body's h blocks share the dynamic LDS");
+    cudaStream_t s = (cudaStream_t) stream;
+    const XtxShared S{sh_gate, sh_up, (const uint8_t*) sh_down, sh_out, n_tok};
+    const bool gu0 = L.gu_type == 12 && cap >= 40;   // (native_expert_grouped's choice of widths under & 8192)
+    strata::dispatch::kernel(strata::dispatch::kExpert, 4, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+#define XG(G) do { const dim3 gs(16, cap + 2); \
+        if (gu0) xtx_gu_sh_w0<G><<<gs, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, S); \
+        else xtx_gu_sh_w12<G><<<gs, 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, S); } while (0)
+#define XD(D) do { \
+        if (combine != nullptr) xtx_dn_cmb_w12<D><<<dim3(32, cap), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, *combine); \
+        else xtx_dn_w12<D><<<dim3(32, cap), 256, lds, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); } while (0)
+    if (L.gu_type == 12) XG(12); else XG(13);
+    if (L.d_type == 13) XD(13); else XD(14);
+#undef XG
+#undef XD
+    check("xtx_expert_shared");
+    return true;
+#else
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok; (void) cap_groups; (void) cap_entries;
+    (void) x_q8_1; (void) scratch; (void) out; (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_out; (void) n_tok; (void) stream;
+    (void) combine;
+    return false;
+#endif
+}
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7833,6 +7911,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && STRATA_EXP_LAYOUTS
+    // STRATA_XTX_FUSE & 8192: the same gate/up and down bodies compiled for 12 waves a SIMD (<= 120 registers instead of 132-157, so more
+    // work-groups are resident; iq_xtx_fused.cuh).  The same bits out.
+    static const long xtx = [] { const char* e = std::getenv("STRATA_XTX_FUSE"); return e != nullptr ? std::strtol(e, nullptr, 0) : 0L; }();
+    if ((xtx & 8192) != 0 && grid_groups == 0 && g_exp_phase == 0 && !g_grouped_v1) {
+        if (xtx_expert_slim(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream)) return;
+    }
+#endif
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
     if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
@@ -7994,7 +8080,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
-        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
+        // Carnelian-speed: STRATA_GU_NT512_IQ4=1 adds IQ4_XS (type 23) to the 512-thread gate/up.
+        static const bool nt512_iq4 = [] { const char* v = std::getenv("STRATA_GU_NT512_IQ4"); return v != nullptr && v[0] == '1'; }();
+        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13) || (nt512_iq4 && L.gu_type == 23)
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
@@ -8020,6 +8108,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 11: STRATA_GU_FUSED_PDL_512(11); break;
                 case 12: STRATA_GU_FUSED_PDL_512(12); break;
                 case 13: STRATA_GU_FUSED_PDL_512(13); break;
+                case 23: STRATA_GU_FUSED_PDL_512(23); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
 #endif

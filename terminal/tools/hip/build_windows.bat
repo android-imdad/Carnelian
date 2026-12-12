@@ -22,6 +22,8 @@ rem   STRATA_VISION_HIP_ARCHS  the GPU reader's archs (default: STRATA_HIP_ARCHS
 rem   STRATA_NO_VISION     1 = skip the two picture readers (strata-vision.exe for the CPU, strata-vision-hip.exe for the GPU)
 rem   STRATA_NO_SPLIT      1 = skip the 2-GPU split engine (strata-split-2-amd.exe)
 rem   STRATA_CMAKE_EXTRA   extra cmake configure arguments (for example -DSTRATA_WINDOW_MAX_T=8)
+rem   STRATA_HIP_EXTRA_FLAGS  extra HIP compile flags (Carnelian gfx1100: -DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL)
+rem   STRATA_VS            Visual Studio folder to use (default: vswhere -latest)
 setlocal EnableDelayedExpansion
 for %%I in ("%~dp0..\..\..") do set "SRC=%%~fI"
 if not defined STRATA_HIP_ARCHS set "STRATA_HIP_ARCHS=gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201;gfx1030;gfx1031"
@@ -58,8 +60,8 @@ set "BITCODE=%ROCM_F%/lib/llvm/amdgcn/bitcode"
 
 rem ---- 2. MSVC: the linker, the C runtime and the Windows SDK (ROCm's clang uses them)
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-set "VS="
-if exist "%VSWHERE%" for /f "delims=" %%V in ('"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath') do set "VS=%%V"
+set "VS=%STRATA_VS%"
+if not defined VS if exist "%VSWHERE%" for /f "delims=" %%V in ('"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath') do set "VS=%%V"
 if not defined VS (echo Visual Studio Build Tools with the C++ workload are needed & exit /b 1)
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 set "HIP_PLATFORM=amd"
@@ -77,7 +79,7 @@ if not exist "%BUILD_DIR%\build.ninja" (
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON "-DCMAKE_HIP_ARCHITECTURES=%STRATA_HIP_ARCHS%" ^
     "-DCMAKE_C_COMPILER=%ROCM_F%/lib/llvm/bin/clang.exe" "-DCMAKE_CXX_COMPILER=%ROCM_F%/lib/llvm/bin/clang++.exe" ^
     "-DCMAKE_HIP_COMPILER=%ROCM_F%/lib/llvm/bin/clang++.exe" "-DCMAKE_HIP_COMPILER_ROCM_ROOT=%ROCM_F%" ^
-    "-DCMAKE_PREFIX_PATH=%ROCM_F%" "-DCMAKE_HIP_FLAGS=--rocm-path=%ROCM_F% --rocm-device-lib-path=%BITCODE%" ^
+    "-DCMAKE_PREFIX_PATH=%ROCM_F%" "-DCMAKE_HIP_FLAGS=--rocm-path=%ROCM_F% --rocm-device-lib-path=%BITCODE% %STRATA_HIP_EXTRA_FLAGS%" ^
     %STRATA_CMAKE_EXTRA% || exit /b 1
 )
 if "%TESTS%"=="ON" (

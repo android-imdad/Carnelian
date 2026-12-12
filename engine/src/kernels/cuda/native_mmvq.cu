@@ -200,6 +200,53 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// STRATA_XTX_FUSE & 33554432: native_qsa.cu's norm<1024> of T rows of n columns (the embeddings), then T rows of hc * n (the hidden
+// states), each block quantizing the row it normed
+__global__ void __launch_bounds__(1024) mtp_norm_quantize_kernel(const float* __restrict__ emb, const float* __restrict__ ge, Q81Block* __restrict__ qe,
+                                                                 const float* __restrict__ hid, const float* __restrict__ gh,
+                                                                 Q81Block* __restrict__ qh, int n, int hc, int T, float eps) {
+    const bool is_h = int(blockIdx.x) >= T;
+    const int row = is_h ? int(blockIdx.x) - T : int(blockIdx.x), cols = is_h ? n * hc : n, tid = threadIdx.x, lane = tid & 31;
+    const float* x = (is_h ? hid : emb) + (size_t) row * cols;
+    const float* g = is_h ? gh : ge;
+    Q81Block* q = (is_h ? qh : qe) + (size_t) row * (cols / Q8K);
+    float partial = 0.0f;
+    for (int col = tid; col < cols; col += 1024) { const float v = x[col]; partial += v * v; }
+    __shared__ float sums[32];
+    partial = warp_sum(partial);
+    if (lane == 0) sums[tid >> 5] = partial;
+    __syncthreads();
+    partial = warp_sum(sums[lane]);
+    const float scale = rsqrtf(partial / cols + eps);
+    for (int col = tid; col < cols; col += 1024) {
+        const float xi = scale * x[col] * g[col];
+        const float amax = warp_max(fabsf(xi)), sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        q[col / Q8K].qs[lane] = q8_1_quant(xi, d, amax);
+        if (lane == 0) q[col / Q8K].ds = q8_1_ds(d, sum);
+    }
+}
+
+// STRATA_XTX_FUSE & 262144: native_qsa_gate_apply and native_quantize_q8_1 of its rows in one launch
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void qsa_gate_quantize_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, Q81Block* __restrict__ y,
+                                         int n_in, int head_dim) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return;
+    const int head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[(size_t) head * 2 * head_dim + head_dim + channel];
+    const float xi = attn[i] * (1.0f / (1.0f + expf(-raw)));
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
@@ -1940,7 +1987,7 @@ struct IlQ4K {
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-        { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
         return r;
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }   // the lane's q8_1 block and int within a 256-chunk
@@ -2031,7 +2078,7 @@ struct IlQ5K {
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-        { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
         return r;
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }
@@ -3379,6 +3426,23 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     launch_check();
 }
 
+void native_mtp_norm_quantize(const float* emb, const float* gamma_e, void* xq_e, const float* hid, const float* gamma_h, void* xq_h, int n, int hc,
+                              int n_tok, float eps, void* stream) {
+    if (!emb || !gamma_e || !xq_e || !hid || !gamma_h || !xq_h || !stream || n % 1024 != 0 || hc < 1 || n_tok < 1)
+        throw std::invalid_argument("native_mtp_norm_quantize: invalid arguments");
+    mtp_norm_quantize_kernel<<<(unsigned) (2 * n_tok), 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+        emb, gamma_e, static_cast<Q81Block*>(xq_e), hid, gamma_h, static_cast<Q81Block*>(xq_h), n, hc, n_tok, eps);
+    launch_check();
+}
+
+void native_qsa_gate_quantize(const float* attn, const float* q_full, void* x_q8_1, int n_head, int head_dim, void* stream) {
+    const int n = n_head * head_dim;
+    if (!attn || !q_full || !x_q8_1 || !stream || n <= 0 || head_dim % Q8K != 0) throw std::invalid_argument("native_qsa_gate_quantize: invalid arguments");
+    qsa_gate_quantize_kernel<<<(unsigned) ((n + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, static_cast<Q81Block*>(x_q8_1), n, head_dim);
+    launch_check();
+}
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T);
@@ -3796,6 +3860,13 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const bool xtx_seg = [] { const char* e = std::getenv("STRATA_XTX_FUSE"); return e != nullptr && (std::strtol(e, nullptr, 0) & 32) != 0; }();
+    if (xtx_seg && ncols >= 1 && ncols <= 8 && n_out > 0 && rdna_q80_seg_mmvq(&weights, &y, &n_out, 1, x_q8_1, n_in, ncols, stream)) {
+        launch_check();
+        return;
+    }
+#endif
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }

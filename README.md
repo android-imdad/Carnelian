@@ -1,183 +1,181 @@
 <p align="center">
-  <img src="docs/assets/carnelian-hero-v0.2.29.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.29" width="100%" />
+  <img src="docs/assets/windows-7900xtx-hero.svg" alt="Carnelian Windows RX 7900 XTX Kit" width="100%" />
 </p>
 
 <p align="center">
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#where-the-time-goes">Bottlenecks</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#recommended-settings">Settings</a> ·
-  <a href="docs/RX7900XTX.md">Deep Dive</a> ·
-  <a href="docs/AGENT_SETUP.md">Agent Guide</a>
+  <a href="#benchmarks"><b>Benchmarks</b></a> ·
+  <a href="#whats-in-this-fork"><b>What's New</b></a> ·
+  <a href="#accuracy"><b>Accuracy</b></a> ·
+  <a href="#quick-start"><b>Quick Start</b></a> ·
+  <a href="WINDOWS_GUIDE.md"><b>Windows Guide</b></a> ·
+  <a href="KERNELS_AND_CHANGES.md"><b>Kernels &amp; Changes</b></a> ·
+  <a href="#credits"><b>Credits</b></a>
 </p>
 
-> **Carnelian** tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.29` / engine `0.1.77`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), **DFlash2** speculative decoding, **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Windows 10/11 bit-exact fork** of [Carnelian](https://github.com/android-imdad/Carnelian) ([Strata](https://github.com/Niko1221/Strata)) tuned for a single **AMD Radeon RX 7900 XTX (24 GB, `gfx1100`)** running **Qwen4-35B-A3B (`UD-IQ4_XS`)** at **256K–512K context**. Adds **1 clean commit** on top of `b6f15be` where every kept speed change is **100% bit-exact (`0.000 KL`)**.
+
+> [!IMPORTANT]
+> **Experimental Sandbox · AI-Built & AI-Tested (Use at Your Own Risk):**
+> - **Experimental sandbox:** Shared as-is from a personal Windows setup — **use at your own risk**.
+> - **No big updates / light maintenance:** I likely won't actively maintain this or push major updates, though **issues will be looked at**.
+> - **AI-built & AI-tested on one PC:** Kernel edits, builds, and accuracy checks were created and tested with AI tools (**Claude Code** & **Antigravity**) on a single Windows 10 PC, and benchmarked with **[BetterBench 0.6.1](https://github.com/GGZ14/BetterBench)** (standard profile, 20 passes/category, cold cache) — not yet verified on other PCs. All "bit-exact" claims are based on what those automated AI test runs measured, and I can't personally guarantee them on every prompt or machine. Community testers and forks are welcome!
 
 ---
 
 ## Benchmarks
 
+### BetterBench 0.6.1 (Standard Profile, Batch = 1)
+
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.29-benchmarks.svg" alt="Carnelian RX 7900 XTX v0.2.29 Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/windows-7900xtx-betterbench.svg" alt="BetterBench 0.6.1 Standard Profile Dashboard: DFlash2 Q8 286.3 tok/s vs MTP 5 270.8 tok/s" width="100%" />
 </p>
 
-*Idle host · RX 7900 XTX (stock 327 W TDP, `940.3 GB/s` RO VRAM BW `nt` / `919 GB/s` cached) · Ryzen 7 9800X3D · 62.4 GiB DDR5 · ROCm 10.2 · `N=6` fixed greedy panel (256 tok), cold prefill (`--prompt-cache 0`).*
+Run against the local OpenAI server with **exact BF16 (`STRATA_HC_Q8=0`)**, **thinking off** (`0` reasoning tokens across all 160 runs per drafter), temperature `0.7`, top-p `0.95`, top-k `20`, cold prefix cache (nonce), `3 warmup + 20 measured passes` per category.
 
-| Model (`GSQ-RCO IQ3_S`) | Mode | Direct Decode | `<think>` Decode | Cold Prefill (4K / 16K) | VRAM Experts / Free | Long-Context Needle |
-| --- | --- | ---: | ---: | ---: | ---: | :---: |
-| **Qwen4-35B-A3B** + `Q8_0` n-gram | Baseline (`--spec 3`) | 248.2 tok/s | 263.8 tok/s | 2.67K / 4.76K tok/s | 10,240/10,240 · 4.5 GiB | — |
-| **Qwen4-35B-A3B** + `Q8_0` n-gram | **MTP** (`blk.40`, `--spec 5`) | 290.2 tok/s *(pk 343.2)* | **308.1 tok/s** *(pk 329.8)* | **5.51K** / 6.22K tok/s | 10,240/10,240 · 5.1 GiB | — |
-| **Qwen4-35B-A3B** + `Q8_0` n-gram | **DFlash2 Q8** (`--spec 6`) | **301.7 tok/s** *(pk 347.0)* | 299.7 tok/s *(pk 346.1)* | 5.36K / **6.27K** tok/s* | 10,240/10,240 · **5.3 GiB** | **64K & 250K PASS** |
-| **Flash-Next 125B** | Baseline (`--spec 6`) | 122.4 tok/s | — | 2.18K / 3.52K tok/s | 8,600/24,576 · 0.67 GiB | — |
-| **Flash-Next 125B** | **MTP** (`--spec 5`) | 134.3 tok/s | 125.1 tok/s | **2.21K / 3.58K** tok/s* | 8,925/24,576 · 0.79 GiB | — |
-| **Flash-Next 125B** | **DFlash2 Q4** (`--spec 6`) | **144.3 tok/s** *(pk 153.4)* | **130.3 tok/s** | 2.04K / 3.22K tok/s | **9,194**/24,576 · 0.63 GiB | **64K PASS** |
+- **DFlash2 Q8:** **`286.3 tok/s`** weighted median · `163 ms` TTFT p50 · `12.3 ms` update p99 *(best on JSON, math, code)*
+- **MTP 5:** **`270.8 tok/s`** weighted median · `154 ms` TTFT p50 · `11.0 ms` update p99 *(faster on reasoning, prose, and 25K–89K contexts)*
 
-*\*Opt-in `STRATA_GDN_CHUNKED=1` lifts Qwen4-35B prefill to **5.84K / 6.68K tok/s** (**98.1%** of the 6.81K practical ceiling) and Flash-Next MTP to **2.25K / 3.70K tok/s** (kept opt-in to hold default 4K KLD low).*
+| Category | DFlash2 Q8 (tok/s) | MTP 5 (tok/s) | DFlash2 TTFT / p99 | MTP 5 TTFT / p99 |
+| :--- | ---: | ---: | ---: | ---: |
+| **json** | **413.6** | 331.2 | 163 ms / 12.2 ms | 150 ms / 10.9 ms |
+| **math** | **362.0** | 309.4 | 158 ms / 12.2 ms | 149 ms / 10.9 ms |
+| **file_edit** | **325.2** | 323.5 | 165 ms / 13.3 ms | 153 ms / 13.7 ms |
+| **code** | **313.6** | 284.8 | 161 ms / 12.4 ms | 152 ms / 10.8 ms |
+| **chat** | **290.0** | 280.1 | 162 ms / 12.4 ms | 154 ms / 12.3 ms |
+| **summarization** | **263.9** | 260.7 | 168 ms / 12.2 ms | 157 ms / 10.7 ms |
+| **reasoning** | 222.5 | **245.6** | 163 ms / 12.1 ms | 160 ms / 10.7 ms |
+| **prose** | 178.9 | **187.3** | 162 ms / 11.9 ms | 154 ms / 10.5 ms |
+| **Weighted Median** | **286.3** | **270.8** | **163 ms / 12.3 ms** | **154 ms / 11.0 ms** |
 
-**Quality gates** (vs untouched `v0.2.29` baseline):
-- **Qwen4-35B:** `12/12` (100%) full-vocab top-1 match · mean KLD `0.0047` (short) / `0.0053` (4K) / `0.0012` (16K) · PPL `5.111 → 5.059` (`-1.02%`) · 250K `int8` KV prefill `5,613 tok/s` / decode `311 tok/s`.
-- **Flash-Next 125B:** `12/12` (100%) full-vocab top-1 match · mean KLD `0.0024` / `0.0053` / `0.0007` · PPL `5.352 → 5.304` (`-0.90%`) · 64K KV-streaming prefill `3,554 tok/s` / decode `117 tok/s`.
+*Weights: code 0.30, reasoning 0.20, prose 0.15, json 0.15, file_edit 0.10, summarization 0.10.*
+
+<details>
+<summary><b>BetterBench 0.6.1 cold prompt reading sweep (2K – 64K)</b></summary>
+
+| Target Depth | Prompt Tokens (med) | Prefill Median (tok/s) | TTFT p50 |
+| :---: | ---: | ---: | ---: |
+| ~2K | 1,531 | **4,020.9** | 378.7 ms |
+| ~8K | 5,932 | **6,279.8** | 946.7 ms |
+| ~16K | 11,820 | **6,567.0** | 1,802.0 ms |
+| ~32K | 23,624 | **6,595.0** | 3,591.6 ms |
+| ~64K | 47,064 | **6,710.2** | 7,024.0 ms |
+
+</details>
+
+### Long-Context Sweep (Short to 500K)
+
+<p align="center">
+  <img src="docs/assets/windows-7900xtx-benchmarks.svg" alt="RX 7900 XTX Windows 10 Bit-Exact BF16 Benchmark Dashboard" width="100%" />
+</p>
+
+*Windows 10 (Build 19045) · Ryzen 7 9800X3D (-10 CO) · 64 GB DDR5-6000 · RX 7900 XTX OC/UV (3100 target / ~3047 avg max, 1130 mV, 2700 MHz Fast Timing VRAM, +15% / 430 W max) · Custom water loop (~30 °C) · Qwen4-35B-A3B `UD-IQ4_XS` · `STRATA_HC_Q8=0` (BF16) · `--kv int8` · 2-round server medians.*
+
+Each reply column tests one mode: **With DFlash2** (DFlash2 on, MTP off), **With MTP 5** (MTP 5 on, DFlash2 off), or **Plain — Both Off** (raw model writing 1 token at a time, no drafter).
+
+| Length | Max Ctx | Prompt Read (tok/s) | With DFlash2 (tok/s) | With MTP 5\* (tok/s) | Plain — Both Off (tok/s) |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **Short** | 256K | — | **354** *(304–397)* | **330** *(318–335)* | **166** *(155–173)* |
+| **25K** | 256K | **6,985** *(3.6 s)* | **211** *(207–216)* | **231–234** | **134** *(133–135)* |
+| **89K** | 256K | **7,139** *(12.5 s)* | **198** *(176–220)* | **197–200** | **144** |
+| **250K** | 256K | **6,538** *(38.1 s)* | **163** *(158–168)* | **184** *(170–197)* | **134** |
+| **500K** | 512K | **5,709** *(87.4 s)* | **147** *(143–150)* | **160** *(141–179)* | **117** |
+
+*<sup>\*</sup>**MTP 5 (`STRATA_XTX_FUSE=169225858`):** beats DFlash2 at every long context — 25K (`231–234` vs `217`), 89K (`197–200` vs `174`), **250K (`184` vs `163`, needle PASS)**, and **500K (`160` vs `147`, needle PASS)** — while DFlash2 Q8 wins short chats and JSON/math/code.*
+
+> [!NOTE]
+> **Not directly comparable with Carnelian's Linux table:** different model quant (`UD-IQ4_XS` vs `IQ3_S`), different prompts, overclocked/water-cooled GPU (stock cards will sit slightly lower), full BF16 (`STRATA_HC_Q8=0`), and `STRATA_GDN_CHUNKED=1`. No Linux run was made on this PC.
+
+<details>
+<summary><b>Full Test PC specs, OC notes &amp; VRAM / RAM usage</b></summary>
+
+#### Hardware & Tuning
+| Component | Spec |
+| :--- | :--- |
+| **OS** | Windows 10 (Build 19045) |
+| **CPU** | AMD Ryzen 7 9800X3D (8C/16T, **-10 Curve Optimizer**) |
+| **RAM** | 64 GB DDR5 (2×32 GB) @ 6000 MT/s |
+| **GPU** | AMD Radeon RX 7900 XTX 24 GB (`gfx1100`, AMD driver `32.0.32029.2010`) |
+| **GPU Tuning (OC/UV)** | Core target **3100 MHz** (~**3047 MHz** avg max), **1130 mV** UV, **VRAM 2700 MHz Fast Timing**, **+15% power limit** (**430 W** max). Looking into a software voltage-reporting mod (TBA — **not used** in these tests) |
+| **Cooling** | Custom water loop (~30 °C avg water temp) |
+| **Model & Drafter** | Qwen4-35B-A3B `UD-IQ4_XS` + DFlash2 Q8 (or MTP 5) |
+| **Precision & KV** | Full-precision BF16 layer link (`STRATA_HC_Q8=0`), `--kv int8`, `--kv-resident 32768` |
+
+#### Memory Footprint
+| Context | 8-bit KV in Pinned RAM | Experts in VRAM (with DFlash2) | Experts in VRAM (no drafter) |
+| :---: | :---: | :---: | :---: |
+| **256K** | 2.58 GiB | 9,594 – 9,922 / 10,240 | 10,135 – 10,240 / 10,240 |
+| **512K** | 5.16 GiB | 9,684 / 10,240 | all 10,240 / 10,240 |
+
+Windows automatically keeps **1,280 MiB** of VRAM free so the display driver never pages VRAM. Setting 256K causes no short-chat slowdown (`368 tok/s` at 128K vs `366 tok/s` at 256K). Single-prompt short peak reached `408 tok/s`.
+
+</details>
 
 ---
 
-## Where the Time Goes
+## What's in This Fork
 
-<p align="center">
-  <img src="docs/assets/rx7900xtx-bottleneck-anatomy.svg" alt="Carnelian Per-Stage VRAM Bandwidth and Flash-Next Window Anatomy" width="100%" />
-</p>
+| Area | What Changed | Effect |
+| :--- | :--- | :--- |
+| **Decode Kernels** | Fused 7900 XTX decode launches (`STRATA_XTX_FUSE=169225346`), device-side hits, `FLUSH_US=100`, ported from [routhjim `xtx-qwen4`](https://github.com/routhjim/Strata/tree/xtx-qwen4) | Cuts Windows WDDM launch overhead across all lengths |
+| **BF16 Layer Link** | In-flight BF16 hyper-connection reads (`rdna_gr.cu`, default with `STRATA_HC_Q8=0`) | Faster exact BF16 read with zero 8-bit rounding drift |
+| **Long-Context QSA** | Exact two-pass block scorer + split/sample top-k on HIP RDNA3 (default on `gfx1100`) | 250K prefill `40.2 → 38.1 s` (**-5.3%**), 250K decode `127 → 134 tok/s` (**+6.0%**) |
+| **Windows Kit** | [`WINDOWS_GUIDE.md`](WINDOWS_GUIDE.md), [`build-windows-template.bat`](build-windows-template.bat), [`config-template-256k-bf16.json`](config-template-256k-bf16.json) | Clean no-admin build & local-only (`127.0.0.1`) setup |
 
-| What Carnelian enables by default on `gfx1100` | Scope | Effect |
-| --- | --- | --- |
-| `STRATA_NH_IQD=1` | `q4_lite` | Fuses `IQ2/IQ3/IQ4_XS` 256-superblock `down` in `native_h11p_kernel` (**39/40 layers**, 4K MoE **6.4×** faster) |
-| `STRATA_Q6_RDNA_WIDE=1` | Both | Routes ≥100K `Q6_K` heads to Wave32 DPP `rdna_q6k_mmvq` (`0.81 → 0.55 ms` = `758 GB/s`, **80.6% BW**, **−398 MiB** VRAM); keeps small MTP heads packed |
-| `STRATA_IQ_NT=2` + `STRATA_DF2_NT=1` | `q4_lite` | Wide unaligned non-temporal loads + SWAR sign negation (`iq2_swar_neg`, halves `IQ3_S`/`IQ3_XXS` LDS grids) for `IQ2/IQ3` MoE decode + non-temporal DFlash2 Q8 weight loads (**+2.0–2.3%**, 24/24 bit-exact) |
-| `STRATA_SH_STREAM=1` + `STRATA_SIDE_MIXER=2` | `q4_lite` | Overlaps shared expert & mixer side branches across all 96 CUs (`+8.3%` bit-exact; kept off on partial-residency Flash-Next) |
-| `STRATA_ATTN_PRE75=1` + `STRATA_DF_PLE=1` + `STRATA_PF_LEAN_ISSUE=1` + `STRATA_ONE_TOKEN_COMMIT=1` | `q4_lite` | Bit-exact decode & `Q8_0` n-gram PLE overlap (`+1.5%` stacked) |
-| `STRATA_QFUSE_HC_LOCAL=0` + `STRATA_ATTN_LANECELL=0` + `STRATA_PF_HCDOWN=1` | `flash_next` | 160-block wide HC kernel across 96 CUs (`+2.3%` bit-exact decode, `+1.8%` 16K prefill) |
+Full kernel breakdown, kept/dropped switches (with measured errors), and rollback steps: **[`KERNELS_AND_CHANGES.md`](KERNELS_AND_CHANGES.md)**.
 
-*Disable all matrix-core/fast defaults with `STRATA_GFX11_WMMA_DEFAULTS=0` or every RDNA3 switch with `STRATA_GFX11_DEFAULTS=0`.*
+---
+
+## Accuracy
+
+Every speed change kept in this fork passed the automated AI test gate with **zero measured drift** against the same BF16 setup with that change off *(note: these are the automated AI test results on this PC — I can't personally guarantee bit-exact parity across every prompt, driver, or system)*:
+
+- ✅ **`44 / 44`** greedy replies word-for-word identical at both **256K** and **512K** (including a 512-token reply at 250K)
+- ✅ **`0.000 KL`** & **`0`** max first-token logit diff up to **500K**
+- ✅ **Needles PASS** at `24K`, `85K`, `250K`, and `500K` (`7429`) · **`8 / 8`** fact questions right
+- ✅ **`0 / 2.33M`** QSA queries differed at 250K · **`43 / 43`** second-checkout rebuild match
+
+> [!NOTE]
+> **Want even more speed and don't mind tiny rounding drift?** Several options tested **faster** than this setup (for example: Carnelian's default 8-bit layer link `STRATA_HC_Q8=1`, a tuned `hipBLASLt` GEMM table at **+8.3% 250K prefill**, WMMA BF16 GEMMs at **+7% prefill**, and `HC_REQ8` at **~+4% decode**), but were left off or dropped because they pushed output off the strict bit-exact bar. See the dropdown below and [`KERNELS_AND_CHANGES.md`](KERNELS_AND_CHANGES.md) for each option's measured speed gain and KL drift.
+
+<details>
+<summary><b>Faster non-exact options tested &amp; dropped (with measured speed vs drift)</b></summary>
+
+Every faster option below shifted outputs off strict bit-exactness, so it was dropped or left off by default:
+- `STRATA_HC_Q8=1` (Carnelian's default 8-bit layer link): slightly faster without drafting; changed `148 / 5,049` (2.9%) top word picks vs BF16 (mean KL `0.0146`, worst word `1.40`)
+- `HC_REQ8` group (~+4% drafted decode): worst-word KL spike `5.62`
+- Tuned `hipBLASLt` GEMM table (**+8.3% 250K prefill**): KL up to `0.089`, some long replies differed
+- WMMA BF16 GEMMs (**~+7% prefill**): KL `0.080` at 25K · Router WMMA (+1.0–1.3%): KL `0.0078`
+- `STRATA_KV_HOST_DMA=1` (+1.4% prefill): KL `0.00012` at 89K/512K
+- `STRATA_XTX_FUSE` bits `1` and `64`: not bit-exact (mean KL `0.043` / `0.038`)
+
+See [`KERNELS_AND_CHANGES.md`](KERNELS_AND_CHANGES.md) for the complete table.
+
+</details>
 
 ---
 
 ## Quick Start
 
-### Requirements
+Follow **[`WINDOWS_GUIDE.md`](WINDOWS_GUIDE.md)** for full step-by-step instructions. Short version:
 
-| Component | Recommended |
-| --- | --- |
-| **GPU** | AMD Radeon **RX 7900 XTX** (`gfx1100`, 24 GB) — other GPUs should use [upstream Strata](https://github.com/Niko1221/Strata) |
-| **RAM** | 64 GB DDR5 for `IQ3_S` (~11 GB less with EXL3 experts; Qwen4-35B fits 100% in VRAM + 21 GB RAM for `Q8_0` n-gram) |
-| **CPU** | x86-64 with AVX2 (**AVX-512** on Zen 4/5 for CPU parity build & EXL3) |
-| **OS / Stack** | Linux · ROCm 10.2 · ~80 GB free SSD space |
-
-### Option A — Automated setup with an AI coding agent
-
-Paste into Claude Code, Codex, Antigravity, Cursor, or OpenCode (full runbook: **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)**):
-
-```text
-Clone https://github.com/android-imdad/Carnelian.git and follow docs/AGENT_SETUP.md to build Carnelian for my RX 7900 XTX, download and prepare Qwen4-35B-A3B with DFlash2 Q8, and start + verify the server on port 8080.
+```powershell
+git clone https://github.com/DovaSinS/Carnelian.git C:\AI\Carnelian
+cd C:\AI\Carnelian
 ```
 
-### Option B — Build from source
-
-```bash
-git clone https://github.com/android-imdad/Carnelian.git && cd Carnelian
-./setup.sh   # downloads model & base config
-
-# Qwen4-35B-A3B (q4_lite — includes DFlash2 & optional Loop support)
-cmake -S engine -B build-q4-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL"
-cmake --build build-q4-hip --target strata -j$(nproc)
-
-# Qwen3.8-Flash-Next 125B (add -DSTRATA_SWIGLU_SEXP to CMAKE_HIP_FLAGS for CPU/GPU parity)
-cmake -S engine -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL"
-cmake --build build-hip --target strata -j$(nproc)
-```
-
-Serve via `./setup.sh` (OpenAI API at `/v1`, Anthropic API at `/v1/messages` on `127.0.0.1:8080`), or run `./bench.sh` to measure your card.
+1. **Build:** run [`build-windows-template.bat`](build-windows-template.bat) (uses a space-free path; auto-downloads ROCm wheels into `.rocm-win`, no admin rights or HIP SDK needed).
+2. **Prepare model:** follow Carnelian's `docs/AGENT_SETUP.md` (sections 3 & 4).
+3. **Configure & run:** edit paths in [`config-template-256k-bf16.json`](config-template-256k-bf16.json) (pinned to `127.0.0.1:8080`, local-only) and launch the server.
 
 ---
 
-## Recommended Settings
+## License & Credits
 
-All core `gfx1100` kernel flags are **on by default**. Point `"exe"` in your `strata-*.json` config at your built binary and add the drafting args below:
+**MIT License** — same as Strata and Carnelian (`Copyright (c) 2026 Niko1221 and the Strata contributors`). Model and drafter weights are not included and keep their own licenses.
 
-| Model / Profile | Key `args` | Key extra `env` |
-| --- | --- | --- |
-| **Qwen4-35B** · DFlash2 *(best direct)* | `--kv int8 --max-context 262144 --draft dflash2 --draft-model dflash2-qwen4-q8.pack --draft-tap block-input --draft-fallback none --spec 6 --draft-cap 6 --spec-min-p 0 --draft-conf 0.40 --lookup-chain 3 --mtp-draft-vocab draft_vocab_en.bin` | `STRATA_HIPBLASLT_TUNING` |
-| **Qwen4-35B** · MTP *(best `<think>`)* | `--kv int8 --max-context 262144 --mtp mtp-rt-native --mtp-draft-vocab draft_vocab_en.bin --spec 5 --spec-min-p 0.5` | `STRATA_HIPBLASLT_TUNING` |
-| **Flash-Next 125B** · DFlash2 *(best decode)* | `--kv int8 --kv-resident 32768 --vram-reserve-mib 768 --draft dflash2 --draft-model flash-next-dflash2-q4-q4sel.pack --draft-tap output --draft-fallback none --spec 6 --draft-cap 6 --spec-min-p 0 --draft-conf 0.50 --lookup-chain 3 --mtp-draft-vocab draft_vocab_en_agent.bin` | `STRATA_CPU_PARITY=1` *(parity build)*, `STRATA_PCIE_USAGE=1`, `STRATA_PCIE_KEEP=96` |
-| **Flash-Next 125B** · MTP *(best prefill)* | `--kv int8 --kv-resident 32768 --mtp rt --mtp-draft-vocab draft_vocab_en_agent.bin --spec 5 --spec-min-p 0.5 --lookup-chain 3` | Same + `STRATA_SPEC_CUM=0.5` |
-
-> **Guardrails:** Never set `STRATA_COPY_HIP_PRIO=1` or `STRATA_FUSE_HEAD_GR=1` (breaks perplexity). Keep `STRATA_SH_STREAM` and `STRATA_SIDE_MIXER` **off** on partial-residency Flash-Next (deadlocks doorbell spin graphs `#267`). Avoid `--kv q4_0` on Qwen4-35B `IQ3_S` (`-12.9%` decode; full 262K `int8` KV already fits with `5.2 GiB` free).
-
-<details>
-<summary><b>Full Flash-Next env block, strict non-WMMA exact mode &amp; opt-in prefill</b></summary>
-
-```json
-"STRATA_WAIT_FUSE": "1", "STRATA_MMVQ_IL_PLAIN": "1", "STRATA_COMBINE_HITS": "1",
-"STRATA_ROUTE_PUB": "1", "STRATA_WAIT_COMBINE": "1", "STRATA_PF_LEAN_ISSUE": "1",
-"STRATA_PF_COPY2": "1", "STRATA_IO_THREADS": "64", "STRATA_IQ_MT_MIN": "1",
-"STRATA_PCIE_USAGE": "1", "STRATA_PCIE_KEEP": "96", "STRATA_GFX11_CHUNK": "1",
-"STRATA_DF_PLE": "1", "STRATA_ATTN_PRE75": "1"
-```
-
-- **Faster opt-in prefill:** add `"STRATA_GDN_CHUNKED": "1"` (`+6–8%` 16K prefill; bit-exact decode; occasional higher short/4K KLD).
-- **Strict bit-exact non-WMMA mode (matches rocBLAS):** set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0 STRATA_PF_GU_EXACT=1 STRATA_PF_PIECE=8192 STRATA_PF_DOWN_STREAMS=4`.
-- **Full flag reference:** [docs/RX7900XTX.md](docs/RX7900XTX.md).
-
-</details>
-
-<details>
-<summary><b>Optional add-ons: Loop Transformer (T=2) &amp; EXL3 2.68 bpw experts</b></summary>
-
-#### Loop Transformer (`Qwen4-35B-A3B`, off by default)
-Carnelian enables Loop on AMD HIP GGUF (`("gguf", "hip"): True`), retains `STRATA_SIDE_MIXER=2` (`+6.9%` bit-exact), and pairs `T=2` (56 effective layers) with MTP (**156.3 tok/s**) or DFlash2 (**163.8** direct / **214.4** `<think>` / **267.5** peak tok/s on `UD-IQ4_XS`). Add `--loop on` or:
-```json
-"--loop-adapter", "/path/to/Qwen4-35B-A3B-Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--vram-reserve-mib", "512"
-```
-Set `"loop_direct_t1": true` to bypass to bit-exact single-pass (`T=1`) automatically when thinking is off. See [Loop quality evaluation](docs/RX7900XTX.md#loop-transformer-quality--thinking-efficiency-evaluation).
-
-#### EXL3 2.68 bpw Experts (`Flash-Next 125B`, `-22%` size)
-Swaps the 24,576 routed experts (`50.3 → 39.5 GB`, `8,796 → 11,150` VRAM slots, **−5.2%** better code/doc PPL):
-```bash
-hf download turboderp/Qwen3.8-Flash-Next-exl3 --revision 2.68bpw_h6_ng8 \
-  --exclude ngram_embedding.safetensors --local-dir models/Qwen3.8-Flash-Next-exl3/2.68bpw_h6_ng8
-python tools/exl3_pack.py --exl3 models/Qwen3.8-Flash-Next-exl3/2.68bpw_h6_ng8 \
-  --base <iq3_s_pack> --out <exl3_pack> --check
-```
-Use the parity build (`build-sexp`) with `STRATA_CPU_PARITY=1` and `STRATA_PREFILL_RING=512`.
-
-</details>
-
-<details>
-<summary><b>Historical benchmarks (v0.2.28 UD-IQ4_XS + Loop · v0.2.27 · v0.2.4.1)</b></summary>
-
-<p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.28-benchmarks.svg" alt="Historical v0.2.28 UD-IQ4_XS and Loop Transformer Benchmark Dashboard" width="100%" />
-</p>
-
-- **v0.2.28 (`Qwen4-35B UD-IQ4_XS`, 5 Dec 2026):** Upstream `--spec 2` `127.4 tok/s` → Fork MTP `214.8 tok/s` sampled (`241.8` greedy) → DFlash2 Q8 `270.7` greedy (`310.9` `<think>`, peak `435.0`); Loop `T=2` + DFlash2 `163.8` (`214.4` `<think>`, `296.1` `loop_passes=1` bypass); 4K/16K/32K prefill `2.77K/4.00K/4.29K → 5.93K/6.39K/6.35K`. Details: [docs/RX7900XTX.md](docs/RX7900XTX.md#qwen4-35b-a3b-q4_lite-ud-iq4_xs-on-rx-7900-xtx-5-december-2026).
-- **v0.2.27 (`Flash-Next 125B`, 3 alternating rounds, 5 Dec 2026):** Short chat `89.6 → 111.3 tok/s` (`+24.2%`, EXL3 **114.5** `+27.8%`), TTFT `0.40 → 0.29 s`, 4K `1,845 → 2,175 tok/s` (`+17.9%`), 16K `3,422 → 3,573 tok/s`, agent `100.2 → 112.2 tok/s` (EXL3 **113.7**). Report: [2026-12-05-0.2.27](docs/bench-results/2026-12-05-community-rx-7900-xtx-gfx1100-0.2.27/).
-- **v0.2.4.1 (strict non-WMMA baseline, Oct 2026):** Short chat `82.6 → 97.5 tok/s` (`+18%`), 4K/16K/32K `+34% / +39% / +42%`. Report: [2026-10-24-0.2.4](docs/bench-results/2026-10-24-community-rx-7900-xtx-gfx1100-0.2.4/).
-
-</details>
-
-<details>
-<summary><b>Why a separate fork?</b></summary>
-
-1. **Card-specific tuning:** Includes a Tensile-tuned `gfx1100` kernel and Linux ROCm defaults validated on one RX 7900 XTX (`docs/RX7900XTX.md`).
-2. **Opt-in CPU/GPU parity (`-DSTRATA_SWIGLU_SEXP`):** Keeps CPU expert rows bit-identical to GPU kernels across placements (`AVX-512` required; shifts baseline PPL once `4.425 → 4.469`).
-3. **Fast release cadence:** Tracks upstream Strata (`v0.2.29`) cleanly; everything is MIT licensed for upstream reuse.
-
-</details>
-
----
-
-## Credits & License
-
-Built on **[Strata](https://github.com/Niko1221/Strata)** by [Niko](https://github.com/Niko1221) and contributors · Models by the [Qwen team](https://huggingface.co/Qwen) · Quants by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), Unsloth, and [turboderp (`exllamav3`)](https://github.com/turboderp-org/exllamav3) · DFlash2 drafters by [RadixArk](https://huggingface.co/RadixArk) and [incoai](https://huggingface.co/incoai) · Parts from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp).
-Open source under the **[MIT License](LICENSE)** ([full credits & model licenses](docs/HOW_IT_WORKS.md#credits)). Issues with Carnelian changes: [open an issue here](https://github.com/android-imdad/Carnelian/issues).
+- **[Strata](https://github.com/Niko1221/Strata)** (Niko1221 & contributors, MIT) — core engine, server, and tools
+- **[Carnelian](https://github.com/android-imdad/Carnelian)** (android-imdad, MIT) — RX 7900 XTX fork this repo builds on
+- **[routhjim](https://github.com/routhjim/Strata/tree/xtx-qwen4)** (MIT) — huge thank you for the `xtx-qwen4` fused decode kernels behind `STRATA_XTX_FUSE`
+- **[nicejunjie](https://github.com/nicejunjie/Strata-rdna3)** (MIT) — `Strata-rdna3` GDN megakernel
+- **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** (MIT) · **[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** (Apache-2.0 DFlash2 drafter) · **Qwen** · **Unsloth** · **AMD ROCm**
+- **AI Tooling:** kernel edits, debugging, and testing performed with **Claude Code** and **Antigravity**

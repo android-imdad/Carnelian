@@ -55,9 +55,9 @@ int main() {
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
 #if defined(STRATA_Q4_OPT)
-        CHECK(ex_lin.size() == 30);
-        CHECK(ex_win.size() == 30);
-        CHECK(wm.size() == 13);
+        CHECK(ex_lin.size() == 39);
+        CHECK(ex_win.size() == 39);
+        CHECK(wm.size() == 15);
         CHECK(has_kv(ex_lin, "STRATA_QFUSE_HC_LOCAL", "0"));
         CHECK(has_kv(ex_lin, "STRATA_GRUP_WIDE_G", "2"));
         CHECK(has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
@@ -65,9 +65,9 @@ int main() {
         CHECK(!has_kv(ex_win, "STRATA_SH_STREAM", "1"));
         CHECK(!has_kv(ex_win, "STRATA_SIDE_MIXER", "2"));
 #else
-        CHECK(ex_lin.size() == 24);
-        CHECK(ex_win.size() == 26);
-        CHECK(wm.size() == 12);
+        CHECK(ex_lin.size() == 28);
+        CHECK(ex_win.size() == 30);
+        CHECK(wm.size() == 15);
         CHECK(!has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
 #endif
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));

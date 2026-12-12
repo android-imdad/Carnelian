@@ -244,6 +244,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the FP32 tiled scorer (STRATA_SELECT_SIMT=1) on HIP: FP64 gate and selections against the warp kernel at 131K
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
     set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_SELECT_SIMT=1")
+    # the one-read prompt top-k and the split decode top-k (their HIP defaults) against the capacity dispatch: the same ids
+    add_executable(qsa_topk_active_parity src/kernels/qsa_topk_active_parity.cpp)
+    set_source_files_properties(src/kernels/qsa_topk_active_parity.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(qsa_topk_active_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
+    set_tests_properties(qsa_topk_active_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_TOPK_SAMPLE=1;STRATA_TOPK_SPLIT=1")
+    # STRATA_SELECT_TWO_PASS on gfx11 against the WMMA scorer (ids, scored-again bits, the bound); 77 elsewhere
+    add_executable(qsa_two_pass_parity src/kernels/qsa_two_pass_parity.cpp)
+    set_source_files_properties(src/kernels/qsa_two_pass_parity.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(qsa_two_pass_parity PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME qsa_two_pass_parity COMMAND qsa_two_pass_parity)
+    set_tests_properties(qsa_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+                         ENVIRONMENT "STRATA_SELECT_TWO_PASS=1;STRATA_SELECT_WMMA=1")
   endif()
   # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
   # STRATA_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K

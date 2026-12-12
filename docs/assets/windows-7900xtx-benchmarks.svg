@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="Carnelian Windows RX 7900 XTX Benchmark Dashboard showing decode and prefill speeds from short prompts to 500K context">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#141a23"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="barSlate" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="barOrange" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .hdr { font-size: 19px; font-weight: 800; fill: #f0f6fc; }
+      .hdr-sub { font-size: 12.5px; font-weight: 500; fill: #8b949e; }
+      .sec { font-size: 11.5px; font-weight: 700; letter-spacing: 0.7px; fill: #8b949e; }
+      .leg { font-size: 12px; font-weight: 600; fill: #c9d1d9; }
+      .ctx { font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .val { font-size: 12px; font-weight: 700; }
+      .pval { font-size: 13px; font-weight: 700; fill: #fed7aa; }
+      .ptime { font-size: 12px; font-weight: 500; fill: #9fb0c3; }
+      .foot-l { font-size: 12.5px; font-weight: 600; fill: #6ee7b7; }
+      .foot-r { font-size: 11.5px; font-weight: 500; fill: #8b949e; }
+    </style>
+  </defs>
+
+  <!-- Card Frame -->
+  <rect x="1" y="1" width="1198" height="438" rx="16" fill="url(#bg)" stroke="#30363d" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="38" class="f hdr">RX 7900 XTX · Windows 10 Bit-Exact BF16 Dashboard</text>
+  <text x="1164" y="38" text-anchor="end" class="f hdr-sub">Qwen4-35B-A3B UD-IQ4_XS · --kv int8 · STRATA_HC_Q8=0</text>
+  <line x1="36" y1="54" x2="1164" y2="54" stroke="#21262d" stroke-width="1.5"/>
+
+  <!-- Divider -->
+  <line x1="636" y1="74" x2="636" y2="362" stroke="#21262d" stroke-width="1.5"/>
+
+  <!-- LEFT PANEL: DECODE -->
+  <g class="f">
+    <text x="36" y="88" class="sec">REPLY SPEED / DECODE (tok/s)</text>
+
+    <!-- Legend -->
+    <rect x="278" y="78" width="10" height="10" rx="2" fill="#38bdf8"/>
+    <text x="293" y="88" class="leg">DFlash2 Only</text>
+    <rect x="394" y="78" width="10" height="10" rx="2" fill="#fbbf24"/>
+    <text x="409" y="88" class="leg">MTP 5 Only*</text>
+    <rect x="498" y="78" width="10" height="10" rx="2" fill="#64748b"/>
+    <text x="513" y="88" class="leg">Plain (Both Off)</text>
+
+    <!-- Gridlines (x=108 to x=548 => 440px = 400 tok/s => 1.1px per tok/s) -->
+    <line x1="108" y1="104" x2="108" y2="360" stroke="#21262d" stroke-width="1"/>
+    <line x1="218" y1="104" x2="218" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="328" y1="104" x2="328" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="438" y1="104" x2="438" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="548" y1="104" x2="548" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+
+    <!-- Row 1: Short (y=110) -->
+    <text x="96" y="131" text-anchor="end" class="ctx">Short</text>
+    <rect x="108" y="110" width="389" height="10" rx="4" fill="url(#barCyan)"/>
+    <text x="505" y="119" class="val" fill="#7dd3fc">354</text>
+    <rect x="108" y="123" width="363" height="10" rx="4" fill="url(#barAmber)"/>
+    <text x="479" y="132" class="val" fill="#fde68a">330*</text>
+    <rect x="108" y="136" width="183" height="10" rx="4" fill="url(#barSlate)"/>
+    <text x="299" y="145" class="val" fill="#94a3b8">166</text>
+
+    <!-- Row 2: 25K (y=160) -->
+    <text x="96" y="181" text-anchor="end" class="ctx">25K</text>
+    <rect x="108" y="160" width="232" height="10" rx="4" fill="url(#barCyan)"/>
+    <text x="348" y="169" class="val" fill="#7dd3fc">211</text>
+    <rect x="108" y="173" width="257" height="10" rx="4" fill="url(#barAmber)"/>
+    <text x="373" y="182" class="val" fill="#fde68a">234*</text>
+    <rect x="108" y="186" width="147" height="10" rx="4" fill="url(#barSlate)"/>
+    <text x="263" y="195" class="val" fill="#94a3b8">134</text>
+
+    <!-- Row 3: 89K (y=210) -->
+    <text x="96" y="231" text-anchor="end" class="ctx">89K</text>
+    <rect x="108" y="210" width="218" height="10" rx="4" fill="url(#barCyan)"/>
+    <text x="334" y="219" class="val" fill="#7dd3fc">198</text>
+    <rect x="108" y="223" width="220" height="10" rx="4" fill="url(#barAmber)"/>
+    <text x="336" y="232" class="val" fill="#fde68a">200*</text>
+    <rect x="108" y="236" width="158" height="10" rx="4" fill="url(#barSlate)"/>
+    <text x="274" y="245" class="val" fill="#94a3b8">144</text>
+
+    <!-- Row 4: 250K (y=260) -->
+    <text x="96" y="281" text-anchor="end" class="ctx">250K</text>
+    <rect x="108" y="260" width="179" height="10" rx="4" fill="url(#barCyan)"/>
+    <text x="295" y="269" class="val" fill="#7dd3fc">163</text>
+    <rect x="108" y="273" width="202" height="10" rx="4" fill="url(#barAmber)"/>
+    <text x="318" y="282" class="val" fill="#fde68a">184</text>
+    <rect x="108" y="286" width="147" height="10" rx="4" fill="url(#barSlate)"/>
+    <text x="263" y="295" class="val" fill="#94a3b8">134</text>
+
+    <!-- Row 5: 500K (y=310) -->
+    <text x="96" y="331" text-anchor="end" class="ctx">500K</text>
+    <rect x="108" y="310" width="162" height="10" rx="4" fill="url(#barCyan)"/>
+    <text x="278" y="319" class="val" fill="#7dd3fc">147</text>
+    <rect x="108" y="323" width="176" height="10" rx="4" fill="url(#barAmber)"/>
+    <text x="292" y="332" class="val" fill="#fde68a">160</text>
+    <rect x="108" y="336" width="129" height="10" rx="4" fill="url(#barSlate)"/>
+    <text x="245" y="345" class="val" fill="#94a3b8">117</text>
+  </g>
+
+  <!-- RIGHT PANEL: PREFILL -->
+  <g class="f">
+    <text x="664" y="88" class="sec">PROMPT READING / PREFILL (tok/s)</text>
+
+    <!-- Gridlines (x=726 to x=1006 => 280px = 8000 tok/s => 0.035px per tok/s) -->
+    <line x1="726" y1="104" x2="726" y2="360" stroke="#21262d" stroke-width="1"/>
+    <line x1="796" y1="104" x2="796" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="866" y1="104" x2="866" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="936" y1="104" x2="936" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="1006" y1="104" x2="1006" y2="360" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+
+    <!-- 25K (y=124) -->
+    <text x="714" y="142" text-anchor="end" class="ctx">25K</text>
+    <rect x="726" y="122" width="244" height="26" rx="6" fill="url(#barOrange)"/>
+    <text x="1164" y="135" text-anchor="end" class="pval">6,985 tok/s</text>
+    <text x="1164" y="150" text-anchor="end" class="ptime">~3.6 s read</text>
+
+    <!-- 89K (y=186) -->
+    <text x="714" y="204" text-anchor="end" class="ctx">89K</text>
+    <rect x="726" y="184" width="250" height="26" rx="6" fill="url(#barOrange)"/>
+    <text x="1164" y="197" text-anchor="end" class="pval">7,139 tok/s</text>
+    <text x="1164" y="212" text-anchor="end" class="ptime">12.5 s read</text>
+
+    <!-- 250K (y=248) -->
+    <text x="714" y="266" text-anchor="end" class="ctx">250K</text>
+    <rect x="726" y="246" width="229" height="26" rx="6" fill="url(#barOrange)"/>
+    <text x="1164" y="259" text-anchor="end" class="pval">6,538 tok/s</text>
+    <text x="1164" y="274" text-anchor="end" class="ptime">38.1 s (-5.3%)</text>
+
+    <!-- 500K (y=310) -->
+    <text x="714" y="328" text-anchor="end" class="ctx">500K</text>
+    <rect x="726" y="308" width="200" height="26" rx="6" fill="url(#barOrange)"/>
+    <text x="1164" y="321" text-anchor="end" class="pval">5,709 tok/s</text>
+    <text x="1164" y="336" text-anchor="end" class="ptime">87.4 s read</text>
+  </g>
+
+  <!-- Bottom Verified Strip -->
+  <rect x="36" y="382" width="1128" height="38" rx="9" fill="#0d241c" stroke="#1f6f4a" stroke-width="1.2"/>
+  <text x="54" y="406" class="f foot-l">✓ 100% Bit-Exact BF16 (0.000 KL)   ·   44/44 Greedy Parity   ·   24K / 85K / 250K / 500K Needles PASS   ·   8/8 Facts</text>
+  <text x="1146" y="405" text-anchor="end" class="f foot-r">*Short/25K/89K MTP 5 from earlier pass; 250K/500K live</text>
+</svg>

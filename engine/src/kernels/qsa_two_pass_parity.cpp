@@ -3,8 +3,8 @@
 // small integers with exact ties, near-duplicate and duplicate keys), qsa_block_topk over the two-pass row must return
 // exactly the ids it returns over qsa_block_scores_tc's row, every scored-again block must hold today's score bit for
 // bit, and every kept single-pass score must lie inside its bound (qsa_two_pass_check's counters).  Then, for the
-// larger cases, the time of each scorer (one synthetic run, not a benchmark).  Needs CUDA sm_80+ (77 = skipped
-// otherwise, and on HIP).
+// larger cases, the time of each scorer (one synthetic run, not a benchmark).  Needs CUDA sm_80+ or HIP gfx11 with
+// the WMMA scorer (77 = skipped otherwise).
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
@@ -186,13 +186,12 @@ bool run(const Case& c, int64_t stride) {
 }  // namespace
 
 int main() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-    // AMD: the two-pass scorer is CUDA-only (qsa_select.cu builds stubs under HIP), so the engine keeps today's scorer
-    std::puts("SKIP: the two-pass scorer is CUDA-only");
-    return 77;
-#endif
 #if defined(_WIN32)
     if (std::getenv("STRATA_SELECT_TWO_PASS") == nullptr) _putenv_s("STRATA_SELECT_TWO_PASS", "1");
+#if defined(STRATA_USE_HIP)
+    // AMD (gfx11): today's scorer is the WMMA kernel only with STRATA_SELECT_WMMA=1, the engine's gfx11 default
+    if (std::getenv("STRATA_SELECT_WMMA") == nullptr) _putenv_s("STRATA_SELECT_WMMA", "1");
+#endif
 #else
     setenv("STRATA_SELECT_TWO_PASS", "1", 0);   // read once, at the first call
 #endif
@@ -211,6 +210,7 @@ int main() {
         {40000, 256, kWide, false},     {50000, 200, kNear, false},    {70000, 256, kDup, false},
         {131072, 256, kIndexer, false}, {131075, 129, kNormal, false}, {262144, 256, kIndexer, true},
         {262144, 256, kNormal, true},   {200003, 256, kSmall, false},  {65536, 256, kIndexer, true},
+        {524288, 256, kIndexer, true},
     };
     bool all = true;
     for (const int64_t stride : {(int64_t) 0, (int64_t) 65538})

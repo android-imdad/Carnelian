@@ -26,7 +26,8 @@ public:
         if (not_here == nullptr) return true;
         if (!warned_.exchange(true)) {
             std::fprintf(log, "strata: STRATA_SELECT_TWO_PASS=1 is not used on %s: the two-pass scorer runs only in "
-                              "the CUDA prompt path's tensor-core selection (sm_80+); the selection is unchanged\n",
+                              "the prompt path's tensor-core selection (CUDA sm_80+, HIP gfx11 with the WMMA scorer); "
+                              "the selection is unchanged\n",
                          not_here);
             std::fflush(log);
         }

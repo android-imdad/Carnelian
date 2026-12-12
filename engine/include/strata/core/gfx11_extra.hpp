@@ -52,9 +52,17 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_CVEC_FUSE", "1"},
         {"STRATA_PF_PAD", "1"},
         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},
+        // The WMMA block scorer's calls past 48K cells: the hi*hi and first-order products first, all six again only where
+        // the error bound reaches the cut-off (the same ids; 250K prompt 40.4 -> 39.0 s on an RX 7900 XTX)
+        {"STRATA_SELECT_TWO_PASS", "1"},
+        // The prompt top-k past ~115K cells with one read of the scores (the same ids; 250K select -0.7 s)
+        {"STRATA_TOPK_SAMPLE", "1"},
         // Decode (bitwise-exact)
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
+        // Decode windows past 64K cells: the long-context graphs, whose top-k runs on many CTAs past the register kernel
+        // (capacity past ~135K cells; the same ids; 250K -5% a window); shorter contexts keep their one-CTA graphs
+        {"STRATA_SELECT_LONG", "1"},
 #if !defined(STRATA_Q4_OPT)
         // On q4_lite, MMVF_ROWS=0 takes bf16_f32_mmvf_multi_aux_cta_kernel (2048-wide unrolled).
         // On flash_next (gfx1100), ATTN_LANECELL=0 beats LANE_CELL=1 (+0.98% bit-exact C-X-C).

@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="BetterBench 0.6.1 results on Windows 10 RX 7900 XTX: DFlash2 Q8 286.3 tok/s weighted median vs MTP 5 270.8 tok/s weighted median across 8 categories">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#141a23"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .hdr { font-size: 19px; font-weight: 800; fill: #f0f6fc; }
+      .hdr-sub { font-size: 12px; font-weight: 500; fill: #8b949e; }
+      .sec { font-size: 11.5px; font-weight: 700; letter-spacing: 0.7px; fill: #8b949e; }
+      .leg { font-size: 12px; font-weight: 600; fill: #c9d1d9; }
+      .cat { font-size: 13px; font-weight: 700; fill: #e6edf3; }
+      .val { font-size: 11.5px; font-weight: 700; }
+      .card-lbl { font-size: 11px; font-weight: 700; letter-spacing: 0.7px; fill: #8b949e; }
+      .card-val { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; }
+      .card-sub { font-size: 12px; font-weight: 500; fill: #9fb0c3; }
+      .pill { font-size: 11.5px; font-weight: 600; fill: #6ee7b7; }
+    </style>
+  </defs>
+
+  <!-- Frame -->
+  <rect x="1" y="1" width="1198" height="418" rx="16" fill="url(#bg)" stroke="#30363d" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="38" class="f hdr">BetterBench 0.6.1 · Standard Profile (8 Categories, 20 Passes Each)</text>
+  <text x="1164" y="38" text-anchor="end" class="f hdr-sub">Batch = 1 · temp 0.7 · cold cache · thinking off · exact BF16</text>
+  <line x1="36" y1="54" x2="1164" y2="54" stroke="#21262d" stroke-width="1.5"/>
+
+  <!-- Divider -->
+  <line x1="776" y1="74" x2="776" y2="394" stroke="#21262d" stroke-width="1.5"/>
+
+  <!-- LEFT PANEL: 8 CATEGORIES -->
+  <g class="f">
+    <text x="36" y="86" class="sec">DECODE MEDIAN BY CATEGORY (tok/s)</text>
+
+    <!-- Legend -->
+    <rect x="554" y="76" width="10" height="10" rx="2" fill="#38bdf8"/>
+    <text x="569" y="86" class="leg">DFlash2 Q8</text>
+    <rect x="658" y="76" width="10" height="10" rx="2" fill="#fbbf24"/>
+    <text x="673" y="86" class="leg">MTP 5</text>
+
+    <!-- Gridlines (x=136 to x=676 => 540px = 450 tok/s => 1.2px/tok) -->
+    <line x1="136" y1="100" x2="136" y2="392" stroke="#21262d" stroke-width="1"/>
+    <line x1="256" y1="100" x2="256" y2="392" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="376" y1="100" x2="376" y2="392" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="496" y1="100" x2="496" y2="392" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+    <line x1="616" y1="100" x2="616" y2="392" stroke="#1b212a" stroke-width="1" stroke-dasharray="3,4"/>
+
+    <!-- 1. JSON (y=106) -->
+    <text x="124" y="122" text-anchor="end" class="cat">JSON</text>
+    <rect x="136" y="106" width="496" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="640" y="115" class="val" fill="#7dd3fc">413.6</text>
+    <rect x="136" y="119" width="397" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="541" y="128" class="val" fill="#fde68a">331.2</text>
+
+    <!-- 2. Math (y=142) -->
+    <text x="124" y="158" text-anchor="end" class="cat">Math</text>
+    <rect x="136" y="142" width="434" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="578" y="151" class="val" fill="#7dd3fc">362.0</text>
+    <rect x="136" y="155" width="371" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="515" y="164" class="val" fill="#fde68a">309.4</text>
+
+    <!-- 3. File Edit (y=178) -->
+    <text x="124" y="194" text-anchor="end" class="cat">File Edit</text>
+    <rect x="136" y="178" width="390" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="534" y="187" class="val" fill="#7dd3fc">325.2</text>
+    <rect x="136" y="191" width="388" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="532" y="200" class="val" fill="#fde68a">323.5</text>
+
+    <!-- 4. Code (y=214) -->
+    <text x="124" y="230" text-anchor="end" class="cat">Code</text>
+    <rect x="136" y="214" width="376" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="520" y="223" class="val" fill="#7dd3fc">313.6</text>
+    <rect x="136" y="227" width="342" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="486" y="236" class="val" fill="#fde68a">284.8</text>
+
+    <!-- 5. Chat (y=250) -->
+    <text x="124" y="266" text-anchor="end" class="cat">Chat</text>
+    <rect x="136" y="250" width="348" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="492" y="259" class="val" fill="#7dd3fc">290.0</text>
+    <rect x="136" y="263" width="336" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="480" y="272" class="val" fill="#fde68a">280.1</text>
+
+    <!-- 6. Summary (y=286) -->
+    <text x="124" y="302" text-anchor="end" class="cat">Summary</text>
+    <rect x="136" y="286" width="317" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="461" y="295" class="val" fill="#7dd3fc">263.9</text>
+    <rect x="136" y="299" width="313" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="457" y="308" class="val" fill="#fde68a">260.7</text>
+
+    <!-- 7. Reasoning (y=322) -->
+    <text x="124" y="338" text-anchor="end" class="cat">Reasoning</text>
+    <rect x="136" y="322" width="267" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="411" y="331" class="val" fill="#7dd3fc">222.5</text>
+    <rect x="136" y="335" width="295" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="439" y="344" class="val" fill="#fde68a">245.6</text>
+
+    <!-- 8. Prose (y=358) -->
+    <text x="124" y="374" text-anchor="end" class="cat">Prose</text>
+    <rect x="136" y="358" width="215" height="11" rx="4" fill="url(#barCyan)"/>
+    <text x="359" y="367" class="val" fill="#7dd3fc">178.9</text>
+    <rect x="136" y="371" width="225" height="11" rx="4" fill="url(#barAmber)"/>
+    <text x="369" y="380" class="val" fill="#fde68a">187.3</text>
+  </g>
+
+  <!-- RIGHT PANEL: HEADLINE CARDS -->
+  <g class="f">
+    <text x="802" y="86" class="sec">WEIGHTED MEDIAN SUMMARY</text>
+
+    <!-- DFlash2 Card -->
+    <rect x="802" y="104" width="362" height="116" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <rect x="802" y="104" width="362" height="4" rx="2" fill="#38bdf8"/>
+    <text x="822" y="132" class="card-lbl">DFLASH2 Q8 · OVERALL SCORE</text>
+    <text x="822" y="176" class="card-val" fill="#38bdf8">286.3 tok/s</text>
+    <text x="822" y="203" class="card-sub">TTFT 163 ms · p99 12.3 ms · JSON 413.6</text>
+
+    <!-- MTP 5 Card -->
+    <rect x="802" y="236" width="362" height="116" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <rect x="802" y="236" width="362" height="4" rx="2" fill="#fbbf24"/>
+    <text x="822" y="264" class="card-lbl">MTP 5 · OVERALL SCORE</text>
+    <text x="822" y="308" class="card-val" fill="#fbbf24">270.8 tok/s</text>
+    <text x="822" y="335" class="card-sub">TTFT 154 ms · p99 11.0 ms · Wins Reasoning/Prose</text>
+
+    <!-- Bottom pill -->
+    <rect x="802" y="366" width="362" height="28" rx="8" fill="#0d241c" stroke="#1f6f4a" stroke-width="1"/>
+    <text x="983" y="384" text-anchor="middle" class="pill">✓ 0 reasoning tokens · 160 runs/drafter · 100% BF16</text>
+  </g>
+</svg>
