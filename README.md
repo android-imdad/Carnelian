@@ -12,7 +12,7 @@
   <a href="#credits"><b>Credits</b></a>
 </p>
 
-> **Windows 10/11 bit-exact fork** of [Carnelian](https://github.com/android-imdad/Carnelian) ([Strata](https://github.com/Niko1221/Strata)) tuned for a single **AMD Radeon RX 7900 XTX (24 GB, `gfx1100`)** running **Qwen4-35B-A3B (`UD-IQ4_XS`)** at **256K–512K context**. Adds **1 clean commit** on top of `b6f15be` where every kept speed change is **100% bit-exact (`0.000 KL`)**.
+> **Windows 10/11 bit-exact fork** of [Carnelian](https://github.com/android-imdad/Carnelian) ([Strata](https://github.com/Niko1221/Strata)) tuned for a single **AMD Radeon RX 7900 XTX (24 GB, `gfx1100`)** running **Qwen4-35B-A3B (`UD-IQ4_XS`)** at **256K–512K context**. Adds a clean bit-exact code patch ([`a69d308`](https://github.com/DovaSinS/Carnelian/commit/a69d308)) on top of `b6f15be` — also shared upstream in [Carnelian Issue #10](https://github.com/android-imdad/Carnelian/issues/10).
 
 > [!IMPORTANT]
 > **Experimental Sandbox · AI-Built & AI-Tested (Use at Your Own Risk):**
