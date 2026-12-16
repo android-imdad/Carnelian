@@ -10,6 +10,7 @@
 // logits rounds its weights differently from router_top10: q4_router_fast is false there).
 #pragma once
 
+#include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 
 #include <cstdlib>
@@ -25,37 +26,66 @@
 namespace strata::core {
 
 #if defined(STRATA_Q4_OPT)
+inline int q4_opt_env_state() noexcept {
+    static const int st = [] {
+        const char* v = std::getenv("STRATA_Q4_OPT");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] == '0' ? 0 : 1;
+    }();
+    return st;
+}
+
 inline bool q4_opt_enabled() {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    // Carnelian (RX 7900 XTX fork): enable q4_lite wave32 speedups on HIP by default unless STRATA_Q4_OPT=0.
-    // Still honors STRATA_HALO_Q4_BUILD when built for Strix Halo.
-    static const bool env_off = [] {
-        const char* v = std::getenv("STRATA_Q4_OPT");
-        return v != nullptr && v[0] == '0';
-    }();
-    if (env_off) return false;
+    // Carnelian (RX 7900 XTX fork): enable q4_lite wave32 speedups on HIP by default unless
+    // STRATA_Q4_OPT=0, STRATA_GFX11_DEFAULTS=0, or STRATA_DEFAULTS=026 (explicit STRATA_Q4_OPT=1 wins).
+    // Still honors STRATA_RDNA23 / STRATA_R9700_Q4 / STRATA_Q4_ARCH / STRATA_HALO_Q4_BUILD.
+    const int env = q4_opt_env_state();
+    if (env == 0) return false;
+    if (env == 1) return true;
     if (strata::core::rdna23_active()) return true;
     if (strata::core::r9700_q4_active()) return !strata::core::r9700_q4_exact();
     if (strata::core::q4_arch_enabled()) return true;
 #if defined(STRATA_HALO_Q4_BUILD)
     if (strata::core::halo_q4_active()) return true;
 #endif
-    return true;
+    static const bool defaults_off = [] {
+        if (strata::qwen_defaults_026()) return true;
+        const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
+        return v != nullptr && v[0] == '0';
+    }();
+    return !defaults_off;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_OPT"); return v == nullptr || v[0] != '0'; }();
-    return on;
+    return q4_opt_env_state() != 0;
 #endif
 }
 #else
 constexpr bool q4_opt_enabled() { return false; }
 #endif
 
-/// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA whenever q4_opt_enabled() (as before); on the HIP Strix Halo build
-/// not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+inline bool q4_opt_wmma_disabled() noexcept {
+#if defined(STRATA_Q4_OPT)
+    if (q4_opt_env_state() == 1) return false;
+#endif
+    static const bool woff = [] {
+        if (strata::qwen_defaults_026()) return true;
+        const char* g = std::getenv("STRATA_GFX11_DEFAULTS");
+        if (g != nullptr && g[0] == '0') return true;
+        const char* w = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
+        return w != nullptr && w[0] == '0';
+    }();
+    return woff;
+}
+#endif
+
+/// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA whenever q4_opt_enabled() (as before); on HIP
+/// disabled under STRATA_GFX11_WMMA_DEFAULTS=0 / STRATA_GFX11_DEFAULTS=0 / STRATA_DEFAULTS=026 (unless STRATA_Q4_OPT=1),
+/// STRATA_HALO_Q4_EXACT=1, STRATA_R9700_Q4_EXACT=1, or STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1.
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #else
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
 #endif

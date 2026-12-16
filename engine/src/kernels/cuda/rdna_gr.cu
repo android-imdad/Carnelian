@@ -381,7 +381,19 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     const int8_t q = q8_1_quant(xi, d, amax);
     RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[wave].q8_mixed) + c0 / 32;
     y->qs[lane] = q;
-    if (lane == 0) y->ds = q8_1_ds(d, sum);
+    const half2 ds = q8_1_ds(d, sum);
+    if (lane == 0) y->ds = ds;
+    if constexpr (T >= 2 && T <= 4) {
+        if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+            // Same interleaved copy as native_q8_1_interleave and fused_gr.cu::gr_q8_tail_n (column = token)
+            constexpr int cp = T <= 2 ? 2 : 4;
+            const int b = c0 / 32, p = lane / 4;
+            const size_t words = size_t(N / 32) * 8 * cp;
+            il[((size_t(b) * 8 + p) * cp + wave) * 4 + lane % 4] = q;
+            il[(words + (size_t(p) * (N / 32) + b) * cp + wave) * 4 + lane % 4] = q;
+            if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + wave] = __low2float(ds);
+        }
+    }
 }
 
 template <int T, bool Q8 = false, bool A8 = false>

@@ -4814,7 +4814,18 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
             const int8_t q = q8_1_quant(xi, d, amax);
             GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + (d0 / 32);
             y->qs[lane] = q;
-            if (lane == 0) y->ds = q8_1_ds(d, sum);
+            const half2 ds = q8_1_ds(d, sum);
+            if (lane == 0) y->ds = ds;
+            if constexpr (T >= 2 && T <= 4) {
+                if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+                    constexpr int cp = T <= 2 ? 2 : 4;
+                    const int b = d0 / 32, p = lane / 4;
+                    const size_t words = size_t(N / 32) * 8 * cp;
+                    il[((size_t(b) * 8 + p) * cp + warp) * 4 + lane % 4] = q;
+                    il[(words + (size_t(p) * (N / 32) + b) * cp + warp) * 4 + lane % 4] = q;
+                    if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + warp] = __low2float(ds);
+                }
+            }
         }
 #else
         __trap();   // guarded on host by binaryVersion >= 90 && ptxVersion >= 90
@@ -4962,7 +4973,15 @@ __device__ __forceinline__ void gr_q8_tail_n_4w(const GrMulti& m, int d0) {
         const int8_t q = q8_1_quant(xi, d, amax);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[tk].q8_mixed) + c0 / 32;
         y->qs[lane] = q;
-        if (lane == 0) y->ds = q8_1_ds(d, sum);
+        const half2 ds = q8_1_ds(d, sum);
+        if (lane == 0) y->ds = ds;
+        if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+            const int cp = m.T <= 2 ? 2 : 4, b = c0 / 32, p = lane / 4;
+            const size_t words = size_t(N / 32) * 8 * cp;
+            il[((size_t(b) * 8 + p) * cp + tk) * 4 + lane % 4] = q;
+            il[(words + (size_t(p) * (N / 32) + b) * cp + tk) * 4 + lane % 4] = q;
+            if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + tk] = __low2float(ds);
+        }
     }
 }
 
@@ -5356,7 +5375,18 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
                 const int8_t q = q8_1_quant(xi, d, amax);
                 GrQ81* y = reinterpret_cast<GrQ81*>(m.a[tok_i].q8_mixed) + (d0 / 32);
                 y->qs[lane] = q;
-                if (lane == 0) y->ds = q8_1_ds(d, sum);
+                const half2 ds = q8_1_ds(d, sum);
+                if (lane == 0) y->ds = ds;
+                if constexpr (T >= 2 && T <= 4) {
+                    if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+                        constexpr int cp = T <= 2 ? 2 : 4;
+                        const int b = d0 / 32, p = lane / 4;
+                        const size_t words = size_t(N / 32) * 8 * cp;
+                        il[((size_t(b) * 8 + p) * cp + tok_i) * 4 + lane % 4] = q;
+                        il[(words + (size_t(p) * (N / 32) + b) * cp + tok_i) * 4 + lane % 4] = q;
+                        if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + tok_i] = __low2float(ds);
+                    }
+                }
             };
             if (warp < T) quant_store(warp, xi0);
             if constexpr (T > 4) {

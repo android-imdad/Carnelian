@@ -633,7 +633,7 @@ static int bf16_w32_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_BF16_W32");
         if (v != nullptr) return std::atoi(v);
-        return strata::core::q4_opt_enabled() ? 1 : 0;
+        return strata::core::q4_opt_lossy() ? 1 : 0;
     }();
     return mode;
 }

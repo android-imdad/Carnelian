@@ -8501,8 +8501,18 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
     static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
-    // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo)
-    const bool q4_d12_ok = strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt);
+    static const bool explicit_i8 = [] {
+        const char* v = std::getenv("STRATA_EXPERT_I8");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    // Discrete RDNA3 (gfx1100/1101/1102) has FP16 WMMA / hipBLASLt: keep Q4_K (type 12) down out of the
+    // lossy INT8 native_expert_i8 / i8_few path on short prompts (avoids 60x higher KLD on UD-IQ4_XS)
+    // unless STRATA_RDNA23=1, STRATA_Q4_OPT, or STRATA_EXPERT_I8=1 is explicitly set.
+    const bool disc_rdna3 = strata::kernels::gfx_arch_is_discrete_rdna3(i8_device_gcn());
+    // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 or STRATA_GFX11_WMMA_DEFAULTS=0)
+    const bool q4_d12_ok = strata::core::q4_opt_lossy() &&
+                           (!strata::core::rdna23_exact() || explicit_q4_opt) &&
+                           (!disc_rdna3 || strata::core::rdna23_active() || explicit_q4_opt || explicit_i8);
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif

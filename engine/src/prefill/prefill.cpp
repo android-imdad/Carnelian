@@ -9146,7 +9146,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         auto down_spread = [&](int n, const int64_t* o0, const int64_t* cnt, const int* q) -> bool {
                             if (m.down_ns < 2 || n < 2) return false;
                             for (int i = 0; i < n; ++i)
-                                if (!m.gemm.f16_lt_ok(cnt[i], N, 640)) return false;
+                                if (!m.gemm.f16_lt_ok(cnt[i], N, kFF)) return false;
                             const int ns = std::min(n, m.down_ns);
                             pt.mark(kPfGemmD, cs);
                             cudaEventRecord(m.down_fork, m.cs);
@@ -9155,8 +9155,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             int nf = 0;
                             for (int i = 0; i < n; ++i) {
                                 const cudaStream_t st = m.down_st[i % ns];
-                                swiglu_interleaved(m.GU + o0[i] * 1280, m.Hh + o0[i] * 640, cnt[i], st);
-                                if (!m.gemm.f16_on(m.Hh + o0[i] * 640, m.dq_d[q[i]], m.Dm + o0[i] * N, cnt[i], N, 640, st))
+                                swiglu_interleaved(m.GU + o0[i] * kFF2, m.Hh + o0[i] * kFF, cnt[i], st);
+                                if (!m.gemm.f16_on(m.Hh + o0[i] * kFF, m.dq_d[q[i]], m.Dm + o0[i] * N, cnt[i], N, kFF, st))
                                     failed[nf++] = i;
                                 else
                                     exl3_d_out(l, m.Dm + o0[i] * N, cnt[i], m.dq_d[q[i]], st);
@@ -9166,8 +9166,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaStreamWaitEvent(m.cs, m.down_join[s], 0);
                             }
                             for (int f = 0; f < nf; ++f) {   // a failed launch (nothing ran): the call on cs, after its SwiGLU
-                                m.gemm.f16(m.Hh + o0[failed[f]] * 640, m.dq_d[q[failed[f]]], m.Dm + o0[failed[f]] * N,
-                                           cnt[failed[f]], N, 640);
+                                m.gemm.f16(m.Hh + o0[failed[f]] * kFF, m.dq_d[q[failed[f]]], m.Dm + o0[failed[f]] * N,
+                                           cnt[failed[f]], N, kFF);
                                 exl3_d_out(l, m.Dm + o0[failed[f]] * N, cnt[failed[f]], m.dq_d[q[failed[f]]], m.cs);
                             }
                             return true;
@@ -9177,16 +9177,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (gx.n == 0) return;
                             pt.mark(kPfGemmGU, cs);
                             if (!gu_exact_run(gx, m.gu_exact_ws, m.cs))   // (a failed launch: the same products, one call each)
-                                for (int i = 0; i < gx.n; ++i) m.gemm.f16(gx.x[i], gx.w[i], gx.y[i], gx.t[i], 1280, N);
+                                for (int i = 0; i < gx.n; ++i) m.gemm.f16(gx.x[i], gx.w[i], gx.y[i], gx.t[i], kFF2, N);
                             for (int i = 0; i < gx.n; ++i) exl3_gu_out(l, gx.y[i], gx.t[i], m.dq_gu[gx_q[i]], m.cs);
                             if (!dn_n.empty()) {
                                 if (dn_n.size() > (size_t) kGuExactMax ||
                                     !down_spread((int) dn_n.size(), dn_o0.data(), dn_n.data(), dn_q.data())) {
                                     for (int i = 0; i < gx.n; ++i)
-                                        swiglu_interleaved(m.GU + gx_o0[i] * 1280, m.Hh + gx_o0[i] * 640, gx.t[i], m.cs);
+                                        swiglu_interleaved(m.GU + gx_o0[i] * kFF2, m.Hh + gx_o0[i] * kFF, gx.t[i], m.cs);
                                     pt.mark(kPfGemmD, cs);
                                     for (size_t i = 0; i < dn_n.size(); ++i) {
-                                        m.gemm.f16(m.Hh + dn_o0[i] * 640, m.dq_d[dn_q[i]], m.Dm + dn_o0[i] * N, dn_n[i], N, 640);
+                                        m.gemm.f16(m.Hh + dn_o0[i] * kFF, m.dq_d[dn_q[i]], m.Dm + dn_o0[i] * N, dn_n[i], N, kFF);
                                         exl3_d_out(l, m.Dm + dn_o0[i] * N, dn_n[i], m.dq_d[dn_q[i]], m.cs);
                                     }
                                 }
@@ -9202,9 +9202,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             for (int i = 0; i < gx.n; ++i) {
                                 const int64_t o0 = gx_o0[i], ne = gx.t[i];
-                                swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                                swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
                                 pt.mark(kPfGemmD, cs);
-                                m.gemm.f16(m.Hh + o0 * 640, m.dq_d[gx_q[i]], m.Dm + o0 * N, ne, N, 640);
+                                m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[gx_q[i]], m.Dm + o0 * N, ne, N, kFF);
                                 exl3_d_out(l, m.Dm + o0 * N, ne, m.dq_d[gx_q[i]], m.cs);
                             }
                             gx.n = 0;
@@ -9238,8 +9238,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             bool dfr[64];
                             for (int i = 0; i < np; ++i)
-                                dfr[i] = m.gu_exact_ok && N == 2560 && pn[i] >= std::max(gx_min, kGuExactMinT) &&
-                                         pn[i] <= kGuExactMaxT && m.gemm.f16_on_rocblas(pn[i], 1280, N);
+                                dfr[i] = m.gu_exact_ok && N == 2560 && kFF == 640 && pn[i] >= std::max(gx_min, kGuExactMinT) &&
+                                         pn[i] <= kGuExactMaxT && m.gemm.f16_on_rocblas(pn[i], kFF2, N);
                             // gate/up entries: consecutive deferred pieces of 65+ tokens merge into one (that kernel's
                             // order depends only on the output column, not on the token count or a row's place);
                             // STRATA_PF_PIECE_MERGE=0 keeps one entry per piece
@@ -9279,7 +9279,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (int i = 0; i < nd; ++i) {
                                 gx.x[gx.n] = m.Xs + eo[i] * N;
                                 gx.w[gx.n] = m.dq_gu[q];
-                                gx.y[gx.n] = m.GU + eo[i] * 1280;
+                                gx.y[gx.n] = m.GU + eo[i] * kFF2;
                                 gx.t[gx.n] = (int) en[i];
                                 gx_o0[gx.n] = eo[i];
                                 gx_q[gx.n] = q;
@@ -9291,11 +9291,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     continue;
                                 }
                                 pt.mark(kPfGemmGU, cs);
-                                m.gemm.f16(m.Xs + po[i] * N, m.dq_gu[q], m.GU + po[i] * 1280, pn[i], 1280, N);
-                                exl3_gu_out(l, m.GU + po[i] * 1280, pn[i], m.dq_gu[q], m.cs);
-                                swiglu_interleaved(m.GU + po[i] * 1280, m.Hh + po[i] * 640, pn[i], m.cs);
+                                m.gemm.f16(m.Xs + po[i] * N, m.dq_gu[q], m.GU + po[i] * kFF2, pn[i], kFF2, N);
+                                exl3_gu_out(l, m.GU + po[i] * kFF2, pn[i], m.dq_gu[q], m.cs);
+                                swiglu_interleaved(m.GU + po[i] * kFF2, m.Hh + po[i] * kFF, pn[i], m.cs);
                                 pt.mark(kPfGemmD, cs);
-                                m.gemm.f16(m.Hh + po[i] * 640, m.dq_d[q], m.Dm + po[i] * N, pn[i], N, 640);
+                                m.gemm.f16(m.Hh + po[i] * kFF, m.dq_d[q], m.Dm + po[i] * N, pn[i], N, kFF);
                                 exl3_d_out(l, m.Dm + po[i] * N, pn[i], m.dq_d[q], m.cs);
                             }
                             if (gx.n == gu_exact_group()) gx_flush();
@@ -9681,8 +9681,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             static const int64_t gx_min = [] { const char* v = std::getenv("STRATA_PF_GU_EXACT_MINT"); return v ? (int64_t) std::atoll(v) : kGuExactMinT; }();   // (debug)
-                            const bool defer = !has_moe_down_lora && m.gu_exact_ok && N == 2560 && ne >= std::max(gx_min, kGuExactMinT) && ne <= kGuExactMaxT &&
-                                               m.gemm.f16_on_rocblas(ne, 1280, N);
+                            const bool defer = !has_moe_down_lora && m.gu_exact_ok && N == 2560 && kFF == 640 && ne >= std::max(gx_min, kGuExactMinT) && ne <= kGuExactMaxT &&
+                                               m.gemm.f16_on_rocblas(ne, kFF2, N);
                             const bool side = defer && dq_sets() == 2;   // STRATA_PF_DQ_OVERLAP: on the dequant stream
                             const int q = defer ? DQ + (side ? m.dq_set : 0) * gu_exact_group() + gx.n : (int) (j % DQ);
                             const cudaStream_t dqs = side ? m.dq_st : m.cs;
@@ -9711,7 +9711,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (defer) {
                                 gx.x[gx.n] = m.Xs + o0 * N;
                                 gx.w[gx.n] = m.dq_gu[q];
-                                gx.y[gx.n] = m.GU + o0 * 1280;
+                                gx.y[gx.n] = m.GU + o0 * kFF2;
                                 gx.t[gx.n] = (int) ne;
                                 gx_o0[gx.n] = o0;
                                 gx_q[gx.n] = q;

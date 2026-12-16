@@ -143,7 +143,8 @@ All core `gfx1100` kernel flags are **on by default**. Point `"exe"` in your `st
 ```
 
 - **Faster opt-in prefill:** add `"STRATA_GDN_CHUNKED": "1"` (`+6–8%` 16K prefill; bit-exact decode; occasional higher short/4K KLD).
-- **Strict bit-exact non-WMMA mode (matches rocBLAS):** set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0 STRATA_PF_GU_EXACT=1 STRATA_PF_PIECE=8192 STRATA_PF_DOWN_STREAMS=4`.
+- **Upstream bit-exact parity mode:** set `STRATA_GFX11_DEFAULTS=0` (disables all discrete RDNA3 and `q4_opt` defaults in one switch, matching upstream Strata bit-for-bit).
+- **Strict bit-exact non-WMMA mode (matches rocBLAS):** set `STRATA_GFX11_WMMA_DEFAULTS=0 STRATA_HC_Q8=0 STRATA_PREFILL_CPU_SHARE=0` (on Flash-Next 125B you can also add `STRATA_PF_GU_EXACT=1 STRATA_PF_PIECE=8192 STRATA_PF_DOWN_STREAMS=4`).
 - **Full flag reference:** [docs/RX7900XTX.md](docs/RX7900XTX.md).
 
 </details>
