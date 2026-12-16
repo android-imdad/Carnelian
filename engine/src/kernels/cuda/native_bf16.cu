@@ -630,12 +630,13 @@ static bool bf16_w32_device_ok() {
 }
 
 static int bf16_w32_mode() {
-    static const int mode = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_BF16_W32");
-        if (v != nullptr) return std::atoi(v);
-        return strata::core::q4_opt_lossy() ? 1 : 0;
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v);
     }();
-    return mode;
+    if (env >= 0) return env;
+    return strata::core::q4_opt_lossy() ? 1 : 0;
 }
 
 template <int NT, bool HAS_AUX, int WPB>
@@ -1502,7 +1503,12 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t ldy_aux, void* stream, float* x_pub, bool* x_published) {
     if (x_published != nullptr) *x_published = false;
 #if defined(STRATA_Q4_OPT) && defined(__HIPCC__)
-    if (try_bf16_w32<true>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, (cudaStream_t) stream, x_pub))
+    // Do not preempt R9700's WMMA router / BF16 rows kernel at T >= 4 when active on gfx1201.
+    const bool r97_router_takes = strata::core::r9700_q4_router_wmma() && n_in == 2048 && n_out == 256 &&
+                                  n_tok >= strata::core::r9700_q4_dense_wmma_min_t();
+    const bool r97_rows_takes = strata::core::r9700_q4_bf16_rows() && n_tok >= 4 && n_tok <= 32 && n_out >= 64;
+    if (!r97_router_takes && !r97_rows_takes &&
+        try_bf16_w32<true>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, (cudaStream_t) stream, x_pub))
         return true;
 #endif
 #ifdef STRATA_Q4_OPT

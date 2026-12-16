@@ -52,14 +52,17 @@ static_assert(N % UC == 0, "up covers N in UC columns");
 static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
 
 unsigned* g_gr_bar[64] = {};
-int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
-int g_gr_off[64] = {};        // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
+unsigned* g_gr_stall_host[64] = {};  // coherent host-mapped stall latch polled by host launch_gr
+unsigned* g_gr_stall_dev[64] = {};   // device pointer alias for g_gr_stall_host passed to rdna_gr_fused
+int g_gr_can_fuse[64] = {};          // 0 unknown, 1 no, 2 yes
+int g_gr_off[64] = {};               // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
 
 struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
     float* part = nullptr;
     float* ss = nullptr;
     unsigned* bar = nullptr;
+    unsigned* stall = nullptr;
 };
 
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
@@ -499,29 +502,40 @@ __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
     up_body<T, Q8, A8>(m, blockIdx.x);
 }
 
-__device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
+__device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned* stall, unsigned nblocks, uint64_t t0) {
     __shared__ int ok;
     __syncthreads();
     if (threadIdx.x == 0) {
         volatile unsigned* gen = bar + 1;
-        const unsigned g = *gen;
-        __threadfence();
-        int done = 1;
-        if (atomicAdd(bar, 1u) == nblocks - 1) {
-            atomicExch(bar, 0u);
-            __threadfence();
-            atomicAdd(bar + 1, 1u);
+        volatile unsigned* poisoned = bar + 2;
+        if (*poisoned != 0u) {
+            ok = 0;
         } else {
-            uint32_t iter = 0;
-            while (*gen == g) {
-                __builtin_amdgcn_s_sleep(1);
-                if (rdna3_spin_expired(t0, iter, nullptr, 1u)) {
-                    done = 0;
-                    break;
+            const unsigned g = *gen;
+            __threadfence();
+            int done = 1;
+            if (atomicAdd(bar, 1u) == nblocks - 1) {
+                atomicExch(bar, 0u);
+                __threadfence();
+                atomicAdd(bar + 1, 1u);
+            } else {
+                uint32_t iter = 0;
+                while (*gen == g) {
+                    if (*poisoned != 0u) {
+                        done = 0;
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(1);
+                    if (rdna3_spin_expired(t0, iter, stall, 1u)) {
+                        atomicExch(bar + 2, 1u);
+                        __threadfence();
+                        done = 0;
+                        break;
+                    }
                 }
             }
+            ok = done;
         }
-        ok = done;
     }
     __syncthreads();
     __threadfence();
@@ -534,7 +548,7 @@ __global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
     const uint64_t t0 = (uint64_t) wall_clock64();
     const int b = (int) blockIdx.x;
     down_a8_body<T, 2>(m, b % NBX, b / NBX);
-    if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
+    if (!grid_barrier_bounded(m.bar, m.stall, gridDim.x, t0)) return;
     if (b < UB) up_body<T, true, true>(m, b);
 }
 
@@ -554,6 +568,12 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         const bool fused_req = gr_fused_requested();
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+            if (g_gr_stall_host[dev] != nullptr && __atomic_load_n(g_gr_stall_host[dev], __ATOMIC_ACQUIRE) != 0u) {
+                if (g_gr_can_fuse[dev] == 2) {
+                    std::fprintf(stderr, "strata hc: CUDA%d: rdna_gr_fused grid barrier timed out; disabling fused mode\n", dev);
+                }
+                g_gr_can_fuse[dev] = 1;
+            }
             if (g_gr_can_fuse[dev] == 0) {
                 int cus = 0, per = 0;
                 cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
@@ -611,8 +631,23 @@ void rdna_gr_init() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;
     unsigned* bar = nullptr;
     if (cudaMalloc((void**) &bar, 64) == cudaSuccess) {
-        if (cudaMemset(bar, 0, 64) == cudaSuccess) g_gr_bar[dev] = bar;
-        else cudaFree(bar);
+        if (cudaMemset(bar, 0, 64) == cudaSuccess) {
+            g_gr_bar[dev] = bar;
+            unsigned* stall_h = nullptr;
+            unsigned* stall_d = nullptr;
+            if (cudaHostAlloc((void**) &stall_h, sizeof(unsigned), cudaHostAllocMapped) == cudaSuccess) {
+                *stall_h = 0u;
+                if (cudaHostGetDevicePointer((void**) &stall_d, stall_h, 0) == cudaSuccess) {
+                    g_gr_stall_host[dev] = stall_h;
+                    g_gr_stall_dev[dev] = stall_d;
+                } else {
+                    cudaFreeHost(stall_h);
+                    (void) cudaGetLastError();
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        } else cudaFree(bar);
     }
 }
 
@@ -632,6 +667,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         // #6730 / #6760: the barrier word is made by rdna_gr_init() before any graph capture; a cudaMalloc here (the first call
         // is the verifier's capture of its 1-token window) invalidated the capture and the engine exited. No word: the two-kernel read runs.
         m.bar = g_gr_bar[dev];
+        m.stall = g_gr_stall_dev[dev];
     }
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {

@@ -1758,6 +1758,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const bool lora_batch = (lora_hook != nullptr && mjobs_[0].lora_layer >= 0);
         if (f.exl3_gu) {   // EXL3: by 128-output blocks, each expert's inputs prepared once (exl3_cpu.hpp)
             run_exl3(f, nb);
+            if (lora_batch) {
+                for (int e = 0; e < nb; ++e) {
+                    if (mjobs_[e].lora_layer < 0 || mjobs_[e].lora_expert < 0) continue;
+                    for (int t = 0; t < mjobs_[e].nt; ++t) {
+                        lora_hook(mjobs_[e].lora_layer, mjobs_[e].lora_expert, split_multi_[(size_t) e].ff[t],
+                                  mjobs_[e].out[t]);
+                    }
+                }
+            }
             continue;
         }
         narithmetic_ = arithmetic;

@@ -303,13 +303,15 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     y->qs[lane] = q;
     const half2 ds = q8_1_ds(d, sum);
     if (lane == 0) y->ds = ds;   // #606: clamped scale/sum - an unclamped pair NaN-poisons the dot path
-    if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
-        // the interleaved copy native_q8_1_interleave would write (native_mmvq.hpp): the same bytes, column = token
-        const int cp = m.T <= 2 ? 2 : 4, b = c0 / 32, p = lane / 4;
-        const size_t words = size_t(N / 32) * 8 * cp;
-        il[((size_t(b) * 8 + p) * cp + warp) * 4 + lane % 4] = q;                      // block-major
-        il[(words + (size_t(p) * (N / 32) + b) * cp + warp) * 4 + lane % 4] = q;        // position-major
-        if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + warp] = __low2float(ds);
+    if (m.T >= 2 && m.T <= 4) {
+        if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+            // the interleaved copy native_q8_1_interleave would write (native_mmvq.hpp): the same bytes, column = token
+            const int cp = m.T <= 2 ? 2 : 4, b = c0 / 32, p = lane / 4;
+            const size_t words = size_t(N / 32) * 8 * cp;
+            il[((size_t(b) * 8 + p) * cp + warp) * 4 + lane % 4] = q;                      // block-major
+            il[(words + (size_t(p) * (N / 32) + b) * cp + warp) * 4 + lane % 4] = q;        // position-major
+            if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + warp] = __low2float(ds);
+        }
     }
 }
 __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
@@ -4975,12 +4977,14 @@ __device__ __forceinline__ void gr_q8_tail_n_4w(const GrMulti& m, int d0) {
         y->qs[lane] = q;
         const half2 ds = q8_1_ds(d, sum);
         if (lane == 0) y->ds = ds;
-        if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
-            const int cp = m.T <= 2 ? 2 : 4, b = c0 / 32, p = lane / 4;
-            const size_t words = size_t(N / 32) * 8 * cp;
-            il[((size_t(b) * 8 + p) * cp + tk) * 4 + lane % 4] = q;
-            il[(words + (size_t(p) * (N / 32) + b) * cp + tk) * 4 + lane % 4] = q;
-            if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + tk] = __low2float(ds);
+        if (m.T >= 2 && m.T <= 4) {
+            if (int8_t* il = reinterpret_cast<int8_t*>(m.a[0].q8_il); il != nullptr) {
+                const int cp = m.T <= 2 ? 2 : 4, b = c0 / 32, p = lane / 4;
+                const size_t words = size_t(N / 32) * 8 * cp;
+                il[((size_t(b) * 8 + p) * cp + tk) * 4 + lane % 4] = q;
+                il[(words + (size_t(p) * (N / 32) + b) * cp + tk) * 4 + lane % 4] = q;
+                if (lane == 0) reinterpret_cast<float*>(il + 2 * words * 4)[b * cp + tk] = __low2float(ds);
+            }
         }
     }
 }
@@ -6547,7 +6551,10 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
 #if !STRATA_GR_FAST_BUILD
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr && !rdna_gr_enabled();
+    static const bool gr_fuse_env = [] { const char* v = std::getenv("STRATA_GR_FUSE"); return v && v[0] == '1'; }();
+    const bool want_il_slice = a[0].q8_il != nullptr && n_tok >= 2 && n_tok <= 4;
+    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr && !rdna_gr_enabled() &&
+                            !want_il_slice && !(gr_fuse_env && gr_sync != nullptr && n_tok <= 5);
 #else
     const bool q32_no_cnt = false;
 #endif
@@ -10059,8 +10066,12 @@ static bool fused_gr_q8_r97_coop(const FusedGrArgs* a, int n_tok, float* xn_scra
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0, unsigned* gr_sync) {
+#if defined(__HIPCC__)
+    // R9700 / wide HC paths write q8_mixed only (not q8_il); fall through to fused_gr_read_multi_slice when q8_il is requested.
+    const bool want_il = a != nullptr && a[0].q8_il != nullptr && n_tok >= 2 && n_tok <= 4;
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= kFusedGrWideT && a != nullptr && xn_scratch != nullptr &&
+    if (!want_il && n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= kFusedGrWideT && a != nullptr && xn_scratch != nullptr &&
         (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2())) {
         if (n_tok <= 32) {
             bool q8_r97 = false;
@@ -10091,7 +10102,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (all_ok) return all_q8;
         }
     }
-    if (n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && strata::core::r9700_q4_hc_r97()) {
+    if (!want_il && n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && strata::core::r9700_q4_hc_r97()) {
         if (n_tok <= 32) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_coop_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
@@ -10112,7 +10123,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
 #endif
 #if defined(__HIPCC__)
-    if (n_tok >= strata::core::r9700_q4_hc_wide_min_t() && n_tok <= kFusedGrWideT &&
+    if (!want_il && n_tok >= strata::core::r9700_q4_hc_wide_min_t() && n_tok <= kFusedGrWideT &&
         a != nullptr && xn_scratch != nullptr && strata::core::r9700_q4_hc_wide()) {
         bool q8_r97 = false;
         if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;

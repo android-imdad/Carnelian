@@ -833,31 +833,25 @@ inline bool fused_ring_impl(bool allow_mxf) {
         return false;   // the small-card prompt path decided on MMQ's layout
     if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const bool has_any_moe_lora = strata::kernels::lora_adapter().total_moe_down_layers > 0;
     // the Q2_0 pack: fused::enabled().  A native pack: native_supported() alone - it implies enabled() wherever the Q2_0
     // kernels exist, and on gfx12 (the native kernels only) enabled() is false while the native layers do run fused.
-    if (!lay.native) return fused::enabled();
-    // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
-    // not cover (Unsloth UD-IQ4_XS's Q8_0 down projections) would run MMQ in them at the full chunk and overflow them
-    // (garbage, an illegal memory access or a hung prompt on gfx1151).  A pack with such a layer keeps MMQ's buffers;
-    // its covered layers still take the fused kernels.
-    // PER DEVICE: native_supported() asks the CURRENT device (the SM count and compute capability of moe_fused_iq.cu's
-    // dev_info()), so on a layer split over unlike cards the answer differs by stage: an 84-SM 5080 takes the fused
-    // kernels at 12.0, a 70-SM 5070 Ti beside it does not.  Cached as one global bool, the answer came from whichever
-    // card happened to be current at the first call: on a split whose first stage was the 5080 the MoE buffers were
-    // shrunk for every stage, and each 5070 Ti stage then failed every chunk >= stream_all_min() with "Prefill: the
-    // fused layout's MoE buffers are too small for layer 25's expert path at a chunk of 8192 tokens" (measured
-    // 2026-10-26, 2x 5080 + 2x 5070 Ti, --layer-split 12,25,37 - layer 25 opens the first 5070 Ti stage).  Atomic
-    // because the batch-slot threads read this too; a lost race recomputes the same per-device answer.
-    static std::atomic<int8_t> per_dev[2][32];   // indexed by MXFP8 eligibility and device
+    if (!lay.native) return !has_any_moe_lora && fused::enabled();
+    static std::atomic<int8_t> per_dev[2][2][32];   // indexed by MXFP8 eligibility, MoE LoRA presence, and device
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void) cudaGetLastError(); dev = 0; }
-    const int8_t known = per_dev[allow_mxf][dev].load(std::memory_order_relaxed);
+    const int8_t known = per_dev[allow_mxf][has_any_moe_lora ? 1 : 0][dev].load(std::memory_order_relaxed);
     if (known != 0) return known == 1;
     bool all = !lay.fmt.empty();
-    for (const auto& f : lay.fmt)
-        if (!fused::native_supported(f.gu_type, f.d_type) &&
-            (!allow_mxf || f.had_gu || f.had_d || f.tail_off || !fp8_mxf_prefill_wanted(f.gu_type, f.d_type))) { all = false; break; }
-    per_dev[allow_mxf][dev].store(all ? 1 : 2, std::memory_order_relaxed);
+    constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
+    for (size_t li = 0; li < lay.fmt.size(); ++li) {
+        const auto& f = lay.fmt[li];
+        const bool lora_l = strata::kernels::lora_adapter().has_moe_down((int64_t) li);
+        const bool nvfp4_tc_only = lora_l && f.gu_type == kTypeNvfp4 && f.d_type == kTypeNvfp4 && fp4_tc::wanted();
+        const bool mxf_ok = allow_mxf && !lora_l && !f.had_gu && !f.had_d && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
+        if ((nvfp4_tc_only || !fused::native_supported(f.gu_type, f.d_type)) && !mxf_ok) { all = false; break; }
+    }
+    per_dev[allow_mxf][has_any_moe_lora ? 1 : 0][dev].store(all ? 1 : 2, std::memory_order_relaxed);
     return all;
 }
 // MXFP8 uses the fused buffer layout but does not require the deeper expert ring.
@@ -954,6 +948,7 @@ constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + do
 // then, so the ring gains G entries.  0 = off: every call as before.
 inline int gu_exact_group() {
 #if defined(STRATA_USE_HIP)
+    if constexpr (strata::core::kCompiledGeometry.n_embd != 2560 || strata::core::kCompiledGeometry.n_ff != 640) return 0;
     static const int g = [] {
         const char* v = std::getenv("STRATA_PF_GU_EXACT");
         const int n = v ? std::atoi(v) : 0;
@@ -7297,8 +7292,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
                     const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
                                          (!had_gu || m.Xr != nullptr);
+                    constexpr int kTypeNvfp4Pre = (int) strata::quant::Type::NVFP4;
+                    const bool nvfp4_lora_block = has_moe_down_lora && mmq_gt == kTypeNvfp4Pre && mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
                     const bool fp8_supported = !has_moe_down_lora && lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
-                    const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native &&
+                    const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !nvfp4_lora_block &&
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && !has_moe_down_lora && fused::enabled()) || fused_nat;
@@ -7934,9 +7931,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
 #if defined(STRATA_HAVE_Q4S)
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cpu_q4s, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, q4s_l, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cpu_q4s, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, q4s_l, has_moe_down_lora, this]() -> bool {
 #else
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, has_moe_down_lora, this]() -> bool {
 #endif
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
@@ -7953,7 +7950,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                                 use_i8_cpu = strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
 #endif
-                                             cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
+                                             !has_moe_down_lora && cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
                                              strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type);
 #endif
                                 const size_t act_stride = use_i8_cpu ? std::max(AB, (size_t) (N / 32) * 36) : AB;
@@ -8078,6 +8075,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             j.q4s = q4s_l ? cpu_q4s[(size_t) e] : nullptr;
 #endif
                                             j.nt = std::min<int>(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - r0j);
+                                            if (has_moe_down_lora) {
+                                                j.lora_layer = (int32_t) l;
+                                                j.lora_expert = e;
+                                            }
                                             for (int r = 0; r < j.nt; ++r) {
                                                 const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
                                                 if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
@@ -8131,7 +8132,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
-                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
+                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && !nvfp4_lora_block && share_keeps_own_kernels(rows_cpu) &&
                                                on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
@@ -8788,6 +8789,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     dn.ids = P.ident; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = P.Dm + r0 * N;
                                     dn.ld_dst = N;
                                     P.run_ctx->run(dn, ps);
+                                    if (has_moe_down_lora && lay.native) {
+                                        strata::kernels::LoraExpIdBatch b_ids{};
+                                        b_ids.count = ngx;
+                                        for (int bi = 0; bi < ngx; ++bi) b_ids.ids[bi] = order_peer[j0 + (size_t) bi];
+                                        strata::kernels::lora_moe_down_add_grouped(
+                                            l, P.H + r0 * kFF, strata::kernels::LoraMoeHFmt::kF32, dn.bounds, ngx,
+                                            (int) nr, 0, b_ids, P.Dm + r0 * N, ps);
+                                    }
                                     if (P.out_pipe && nr > 0) {   // this group's rows go back while the next group computes
                                         cudaEventRecord(P.ev_grp[g2], ps);
                                         cudaStreamWaitEvent(P.s_out, P.ev_grp[g2], 0);
@@ -9267,11 +9276,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                        m.dq_d[q], m.cs);
                             } else if (lay.native) {
                                 const auto& f = lay.fmt[(size_t) l];
+                                constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
-                                                                   f.tail_off ? (const float*) (blob_dev + f.tail_off) : nullptr);
+                                                                   (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
                                 strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                f.tail_off ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                                                (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
@@ -9537,9 +9547,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             strata::kernels::LoraExpIdBatch b_ids{};
                                             b_ids.count = nx;
                                             for (int bi = 0; bi < nx; ++bi) b_ids.ids[bi] = order[(size_t) (rg.a + bi)];
+                                            const float* tail4 = (lay.native && lay.fmt[(size_t) l].tail_off)
+                                                                     ? (m.grp_tail + eo * 4)
+                                                                     : nullptr;
                                             strata::kernels::lora_moe_down_add_grouped(
                                                 l, m.H, strata::kernels::LoraMoeHFmt::kF32, dn.bounds, nx, (int) nra,
-                                                0, b_ids, m.Dm + ra * N, m.cs);
+                                                0, b_ids, m.Dm + ra * N, m.cs, false, tail4);
                                         }
                                         if (lay.native && lay.fmt[(size_t) l].tail_off)
                                             mmq::down_row_scales(m.row_sd + ra, dn.bounds, nx, m.grp_tail + eo * 4, nra, m.cs);
@@ -9608,9 +9621,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::kernels::LoraExpIdBatch b_ids{};
                                     b_ids.count = ngx;
                                     for (int bi = 0; bi < ngx; ++bi) b_ids.ids[bi] = order[j0 + (size_t) bi];
+                                    const float* tail4 = (lay.native && lay.fmt[(size_t) l].tail_off) ? m.grp_tail : nullptr;
                                     strata::kernels::lora_moe_down_add_grouped(
                                         l, m.H + r0 * kFF, strata::kernels::LoraMoeHFmt::kF32, dn.bounds, ngx, (int) nr,
-                                        0, b_ids, m.Dm + r0 * N, m.cs);
+                                        0, b_ids, m.Dm + r0 * N, m.cs, false, tail4);
                                 }
                                 if (lay.native && lay.fmt[(size_t) l].tail_off)   // s_down: applied by the combine
                                     mmq::down_row_scales(m.row_sd + r0, dn.bounds, ngx, m.grp_tail, nr, m.cs);
@@ -9645,7 +9659,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (px.n == px_max) px_flush();
                                 return true;
                             }
-                            if (!has_moe_down_lora && pf_piece() > 0 && !m.pp && on_cpu.empty())
+                            if (!has_moe_down_lora && !had_d && pf_piece() > 0 && !m.pp && on_cpu.empty())
                                 return compute_pieces(j, blob_dev, slot, o0, ne);
                             // few rows: the quantized grouped kernels on the GGUF blob, no dequantize (fewrows.hpp)
                             if (!has_moe_down_lora && fr_env && !exl3_layer(l)) {
@@ -9681,7 +9695,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             static const int64_t gx_min = [] { const char* v = std::getenv("STRATA_PF_GU_EXACT_MINT"); return v ? (int64_t) std::atoll(v) : kGuExactMinT; }();   // (debug)
-                            const bool defer = !has_moe_down_lora && m.gu_exact_ok && N == 2560 && kFF == 640 && ne >= std::max(gx_min, kGuExactMinT) && ne <= kGuExactMaxT &&
+                            const bool defer = !has_moe_down_lora && !had_d && m.gu_exact_ok && N == 2560 && kFF == 640 && ne >= std::max(gx_min, kGuExactMinT) && ne <= kGuExactMaxT &&
                                                m.gemm.f16_on_rocblas(ne, kFF2, N);
                             const bool side = defer && dq_sets() == 2;   // STRATA_PF_DQ_OVERLAP: on the dequant stream
                             const int q = defer ? DQ + (side ? m.dq_set : 0) * gu_exact_group() + gx.n : (int) (j % DQ);
@@ -9743,7 +9757,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         auto try_ex_mstream = [&](bool check_stage_of) -> bool {
                             static const bool ex_mstream_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MSTREAM", true);
                             static const int ex_n = std::max(1, std::min(Impl::EX_STREAMS, strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_EXACT_STREAMS", 4)));
-                            if (!(strata::core::r9700_pf_exact() && ex_mstream_on && !has_moe_down_lora && lay.native && !ws_layer &&
+                            if (!(strata::core::r9700_pf_exact() && ex_mstream_on && !has_moe_down_lora && pf_piece() <= 0 &&
+#if defined(STRATA_HAVE_Q4S)
+                                  !q4s_l &&
+#endif
+                                  lay.native && !ws_layer &&
                                   !fz_staged && !group_resident && !group_gather && !i8_l && !had_d &&
                                   !order.empty() && T >= 64 && m.host_res && m.cache))
                                 return false;
@@ -9753,7 +9771,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             const auto& f = lay.fmt[(size_t) l];
                             constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
-                            if (f.gu_type == kNvfp4 || f.d_type == kNvfp4) return false;
+                            if (f.exl3_gu || f.gu_type == kNvfp4 || f.d_type == kNvfp4) return false;
                             const size_t need_gu = (size_t) f.n_ff * 2u * (size_t) f.n_embd;
                             const size_t need_d = (size_t) f.n_embd * (size_t) f.n_ff;
                             if (!m.ex_init_tried) {

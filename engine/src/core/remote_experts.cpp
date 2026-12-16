@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/lora_adapter.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -28,6 +29,7 @@ struct RemoteMeta {
     int32_t start[CAP + 1];
     int32_t dst[CAP];
     int32_t tok[CAP];
+    int32_t expert_id[CAP];
     int32_t count;
 };
 
@@ -332,6 +334,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
     std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
+    for (size_t g = 0; g < group_id_.size(); ++g) {
+        for (int32_t r = start_[g]; r < start_[g + 1]; ++r) meta->expert_id[r] = group_id_[g];
+    }
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
@@ -355,8 +360,17 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
         if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
+        float* dst_buf = zero_copy_ && !reduce ? z_out_ : d_out_;
         strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                               groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+                                               groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, dst_buf, s);
+        if (strata::kernels::lora_adapter().has_moe_down(layer)) {
+            const size_t f_sz = dst_.size() * (size_t) fmt.n_ff * sizeof(float);
+            const size_t fa_sz = (f_sz + 255u) & ~(size_t) 255u;
+            const void* hq_ptr = (const uint8_t*) d_scratch_ + 3u * fa_sz;
+            strata::kernels::lora_moe_down_add_q8_1(layer, hq_ptr, d_start_, d_count_, d_dst_,
+                                                    ((const RemoteMeta*) d_meta_)->expert_id, (int) dst_.size(),
+                                                    dst_buf, s);
+        }
     } else {
         strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
         strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,

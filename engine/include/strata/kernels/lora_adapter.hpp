@@ -143,8 +143,12 @@ const LoraAdapter& lora_adapter();
 bool lora_adapter_load(const std::vector<LoraSpec>& specs, float global_scale, const LoraModelGeom& geom,
                        std::string& summary, std::string& err);
 
-/// Replicate the loaded LoRA adapter stack onto the current CUDA/HIP device (for `--layer-split` multi-GPU).
-bool lora_adapter_replicate(std::string& err);
+/// Replicate the loaded LoRA adapter stack onto the current CUDA/HIP device (for `--layer-split` / peer / remote GPUs).
+/// When `moe_only` is true (peer / remote expert helper GPUs), uploads only 3D routed-expert `down_proj` weights.
+bool lora_adapter_replicate(std::string& err, bool moe_only = false);
+
+/// Release the uncompressed FP32 host staging bundle after multi-GPU replication completes.
+void lora_adapter_release_host_staging();
 
 /// Free all device & host memory held by the global LoRA adapter stack.
 void lora_adapter_free();
@@ -180,9 +184,10 @@ void lora_gdn_ab_add_epilogue(const float* x, int x_ld, const float* alpha, cons
 
 /// Decode 3D routed-expert `down_proj` LoRA add reading Q8_1 `hq` from `native_expert_grouped`'s scratch.
 /// Processes grouped entries `i in [grp_start[0], grp_start[n_groups[0]])` (bounded by `cap_entries`),
-/// mapping each entry to `dst = ent_dst[i]`, expert `e = ids[dst]`, and accumulating into `out[dst * n_embd]`.
+/// mapping each entry to `dst = ent_dst[i]`, expert `e = ids[id_idx ? id_idx[i] : dst]`, and accumulating into `out[dst * n_embd]`.
 void lora_moe_down_add_q8_1(int64_t layer, const void* hq_q8_1, const int32_t* grp_start, const int32_t* n_groups,
-                            const int32_t* ent_dst, const int32_t* ids, int cap_entries, float* out, void* stream);
+                            const int32_t* ent_dst, const int32_t* ids, int cap_entries, float* out, void* stream,
+                            const int32_t* id_idx = nullptr);
 
 /// Prefill 3D routed-expert `down_proj` LoRA add for a single expert `expert_id` on `n_rows` contiguous rows.
 void lora_moe_down_add_single(int64_t layer, int32_t expert_id, const void* h, LoraMoeHFmt fmt, int n_rows, float* dm,
@@ -192,9 +197,11 @@ void lora_moe_down_add_single(int64_t layer, int32_t expert_id, const void* h, L
 /// `bounds[0 .. n_groups]` (relative to `h_row_base` / `dm_row_base`).
 /// If `batch_ids.count > 0`, group `g` uses expert `batch_ids.ids[g]`; otherwise expert `expert_offset + g`.
 /// When `dm_is_f16` is true, `dm` is treated as IEEE FP16 (`uint16_t*`) with saturated FP16 RMW.
+/// When `expert_tail4` is non-null (NVFP4 MMQ prefill where combine multiplies `dm` by `s_down = tail[4*g+2]`),
+/// pre-divides the added LoRA delta by `s_down` so post-combine results are exact.
 void lora_moe_down_add_grouped(int64_t layer, const void* h, LoraMoeHFmt fmt, const int32_t* bounds, int n_groups,
                                int total_rows, int expert_offset, const LoraExpIdBatch& batch_ids, float* dm,
-                               void* stream, bool dm_is_f16 = false);
+                               void* stream, bool dm_is_f16 = false, const float* expert_tail4 = nullptr);
 
 /// Host CPU fallback for 3D routed-expert `down_proj` LoRA (used by partial-residency CPU expert pool).
 /// Adds `(B_eff[e] @ (A[e] @ h))` into `out[0..n_embd-1]` in FP32. No-op if `layer` has no routed-expert LoRA.

@@ -6,6 +6,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/lora_adapter.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -43,6 +44,7 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t tok[CAP];
     int32_t count[4];                   // [0] groups, [1] entries
     int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
+    int32_t expert_id[CAP];             // compact row -> routed expert ID (for 3D MoE down_proj LoRA)
 };
 
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
@@ -493,6 +495,13 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
             L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
             CAP, CAP, d_q8_, d_scratch_, d_out_, s
         );
+        if (strata::kernels::lora_adapter().has_moe_down(l)) {
+            const size_t f_sz = (size_t) CAP * (size_t) f.n_ff * sizeof(float);
+            const size_t fa_sz = (f_sz + 255u) & ~(size_t) 255u;
+            const void* hq_ptr = (const uint8_t*) d_scratch_ + 3u * fa_sz;
+            strata::kernels::lora_moe_down_add_q8_1(
+                l, hq_ptr, pl->start, pl->count, pl->dst, d_ids_m + (size_t) tb * k, (int) CAP, d_out_, s, pl->out_row);
+        }
 
         strata::kernels::scatter_rows_and_signal_fixed_f32(
             d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H,
@@ -539,6 +548,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
                 m.dst[rows] = rows;
                 m.tok[rows] = (int32_t) (j / k);
                 m.out_row[rows] = (int32_t) j;
+                m.expert_id[rows] = ids[j];
                 row_of_.push_back((int32_t) j);
                 ++rows;
             }
@@ -589,6 +599,13 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);
+        if (strata::kernels::lora_adapter().has_moe_down(layer)) {
+            const size_t f_sz = (size_t) rows * (size_t) f.n_ff * sizeof(float);
+            const size_t fa_sz = (f_sz + 255u) & ~(size_t) 255u;
+            const void* hq_ptr = (const uint8_t*) d_scratch_ + 3u * fa_sz;
+            strata::kernels::lora_moe_down_add_q8_1(layer, hq_ptr, dm->start, dm->count, dm->dst, dm->expert_id, rows,
+                                                    d_out_, s);
+        }
     } else {
         err = "peer experts: only native packs are supported";
         return false;

@@ -1,6 +1,7 @@
 // src/kernels/cuda/lora_adapter.cu - Optimized stackable PEFT / GGUF LoRA runtime & CUDA/HIP kernels.
 #include "strata/kernels/lora_adapter.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_fp16.h>
@@ -18,10 +19,19 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kMaxDevices = 16;
+constexpr int kMaxDevices = 64;
 constexpr int kDecodeMaxTok = 64;     // per-stream lock-free decode scratch cap (covers kVerifyMaxT up to 64)
 constexpr int kDecodeMaxOut = 16384;  // larger outputs (e.g. lm_head) use the prefill path on cs
 constexpr size_t kMaxPfTmpBytes = 4ull * 1024ull * 1024ull;
+constexpr size_t kLoraMaxDynSmemBytes = 49152u;  // 48 KiB default CUDA/HIP dynamic shared memory budget
+
+__device__ __forceinline__ void lora_memcpy4(void* dst, const void* src) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_memcpy(dst, src, 4);
+#else
+    memcpy(dst, src, 4);
+#endif
+}
 
 struct LoraQ81Block {
     uint16_t d_f16;
@@ -167,9 +177,7 @@ struct LoraMoeDownHostF16 {
 
 LoraAdapter g_pub;
 LoraDeviceStore g_stores[kMaxDevices];
-std::vector<LoraSpec> g_specs;
-float g_global_scale = 1.0f;
-LoraModelGeom g_geom{};
+strata::core::LoraHostBundle g_bundle;
 std::vector<LoraMoeDownHostF16> g_host_moe_down;
 
 int current_dev() {
@@ -567,7 +575,7 @@ __global__ void lora_gdn_ab_epilogue_kernel(const float* __restrict__ alpha, con
 }
 
 // Single zero-scratch launch on side_ (or cs): adds kGdnA / kGdnB LoRAs in registers and writes gate_out / beta_out.
-// Launch: grid(n_tok), block(256), hv <= 256.
+// Launch: grid(n_tok), block(256); supports arbitrary hv > 0 (loops in 256-head tiles, 1 iteration for hv <= 256).
 __global__ void lora_gdn_ab_add_epilogue_kernel(const float* __restrict__ x, int x_ld, int in_dim,
                                                 const float* __restrict__ alpha, const float* __restrict__ beta,
                                                 const float* __restrict__ dt, const float* __restrict__ ssm_a,
@@ -585,8 +593,9 @@ __global__ void lora_gdn_ab_add_epilogue_kernel(const float* __restrict__ x, int
     __shared__ float s_out[4];
 
     // Alpha + softplus * ssm_a
-    {
-        float acc_a = (tid < hv) ? alpha[(size_t) t * (size_t) hv + (size_t) tid] : 0.0f;
+    for (int h0 = 0; h0 < hv; h0 += 256) {
+        const int h = h0 + tid;
+        float acc_a = (h < hv) ? alpha[(size_t) t * (size_t) hv + (size_t) h] : 0.0f;
         for (int r0 = 0; r0 < r_a; r0 += 4) {
             const int nr = min(4, r_a - r0);
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -623,24 +632,25 @@ __global__ void lora_gdn_ab_add_epilogue_kernel(const float* __restrict__ x, int
                 }
             }
             block_sum4_256(s0, s1, s2, s3, s_red, s_out);
-            if (tid < hv) {
-                const float* br = b_a_t + (size_t) r0 * (size_t) hv + (size_t) tid;
+            if (h < hv) {
+                const float* br = b_a_t + (size_t) r0 * (size_t) hv + (size_t) h;
                 acc_a = fmaf(s0, br[0], acc_a);
                 if (nr > 1) acc_a = fmaf(s1, br[hv], acc_a);
                 if (nr > 2) acc_a = fmaf(s2, br[2 * hv], acc_a);
                 if (nr > 3) acc_a = fmaf(s3, br[3 * hv], acc_a);
             }
         }
-        if (tid < hv) {
-            const float a = acc_a + dt[tid];
+        if (h < hv) {
+            const float a = acc_a + dt[h];
             const float sp = (a > 20.0f) ? a : log1pf(expf(a));
-            gate_out[(size_t) t * (size_t) hv + (size_t) tid] = sp * ssm_a[tid];
+            gate_out[(size_t) t * (size_t) hv + (size_t) h] = sp * ssm_a[h];
         }
     }
 
     // Beta + sigmoid
-    {
-        float acc_b = (tid < hv) ? beta[(size_t) t * (size_t) hv + (size_t) tid] : 0.0f;
+    for (int h0 = 0; h0 < hv; h0 += 256) {
+        const int h = h0 + tid;
+        float acc_b = (h < hv) ? beta[(size_t) t * (size_t) hv + (size_t) h] : 0.0f;
         for (int r0 = 0; r0 < r_b; r0 += 4) {
             const int nr = min(4, r_b - r0);
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -677,16 +687,16 @@ __global__ void lora_gdn_ab_add_epilogue_kernel(const float* __restrict__ x, int
                 }
             }
             block_sum4_256(s0, s1, s2, s3, s_red, s_out);
-            if (tid < hv) {
-                const float* br = b_b_t + (size_t) r0 * (size_t) hv + (size_t) tid;
+            if (h < hv) {
+                const float* br = b_b_t + (size_t) r0 * (size_t) hv + (size_t) h;
                 acc_b = fmaf(s0, br[0], acc_b);
                 if (nr > 1) acc_b = fmaf(s1, br[hv], acc_b);
                 if (nr > 2) acc_b = fmaf(s2, br[2 * hv], acc_b);
                 if (nr > 3) acc_b = fmaf(s3, br[3 * hv], acc_b);
             }
         }
-        if (tid < hv) {
-            beta_out[(size_t) t * (size_t) hv + (size_t) tid] = 1.0f / (1.0f + expf(-acc_b));
+        if (h < hv) {
+            beta_out[(size_t) t * (size_t) hv + (size_t) h] = 1.0f / (1.0f + expf(-acc_b));
         }
     }
 }
@@ -874,7 +884,7 @@ template <bool DmF16>
 __device__ __forceinline__ void moe_down_apply_row(int e, const uint16_t* __restrict__ a_f16,
                                                    const uint16_t* __restrict__ b_eff_f16_t, int n_ff, int n_embd,
                                                    int rank, const float* s_h, float* s_tmp, float* s_red, float* s_out,
-                                                   void* dm_base, int out_row_idx) {
+                                                   void* dm_base, int out_row_idx, float inv_sd = 1.0f) {
     const int tid = (int) threadIdx.x;
     const uint16_t* ae = a_f16 + (size_t) e * (size_t) rank * (size_t) n_ff;
     const bool even_ff = ((n_ff & 1) == 0);
@@ -919,10 +929,10 @@ __device__ __forceinline__ void moe_down_apply_row(int e, const uint16_t* __rest
         }
         block_sum4_256(s0, s1, s2, s3, s_red, s_out);
         if (tid == 0) {
-            s_tmp[r0 + 0] = s0;
-            if (nr > 1) s_tmp[r0 + 1] = s1;
-            if (nr > 2) s_tmp[r0 + 2] = s2;
-            if (nr > 3) s_tmp[r0 + 3] = s3;
+            s_tmp[r0 + 0] = s0 * inv_sd;
+            if (nr > 1) s_tmp[r0 + 1] = s1 * inv_sd;
+            if (nr > 2) s_tmp[r0 + 2] = s2 * inv_sd;
+            if (nr > 3) s_tmp[r0 + 3] = s3 * inv_sd;
         }
     }
     __syncthreads();
@@ -967,7 +977,7 @@ template <bool DmF16>
 __device__ __forceinline__ void moe_down_apply_4rows(int e, const uint16_t* __restrict__ a_f16,
                                                      const uint16_t* __restrict__ b_eff_f16_t, int n_ff, int n_embd,
                                                      int rank, const float* s_h, float* s_tmp, float* s_red,
-                                                     float* s_out, void* dm_base, int r_base) {
+                                                     float* s_out, void* dm_base, int r_base, float inv_sd = 1.0f) {
     const int tid = (int) threadIdx.x;
     const int n_ff2 = n_ff >> 1;
     const float2* sh0 = reinterpret_cast<const float2*>(s_h);
@@ -994,10 +1004,10 @@ __device__ __forceinline__ void moe_down_apply_4rows(int e, const uint16_t* __re
         }
         block_sum4_256(s0, s1, s2, s3, s_red, s_out);
         if (tid == 0) {
-            s_tmp[0 * rank + r] = s0;
-            s_tmp[1 * rank + r] = s1;
-            s_tmp[2 * rank + r] = s2;
-            s_tmp[3 * rank + r] = s3;
+            s_tmp[0 * rank + r] = s0 * inv_sd;
+            s_tmp[1 * rank + r] = s1 * inv_sd;
+            s_tmp[2 * rank + r] = s2 * inv_sd;
+            s_tmp[3 * rank + r] = s3 * inv_sd;
         }
     }
     __syncthreads();
@@ -1038,9 +1048,9 @@ __device__ __forceinline__ void moe_down_apply_4rows(int e, const uint16_t* __re
 // Decode kernel: reads Q8_1 hq[i] for grouped entry i in [grp_start[0], grp_start[n_groups[0]]).
 __global__ void lora_moe_down_q8_1_kernel(const LoraQ81Block* __restrict__ hq, const int32_t* __restrict__ grp_start,
                                           const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                                          const int32_t* __restrict__ ids, const uint16_t* __restrict__ a_f16,
-                                          const uint16_t* __restrict__ b_eff_f16_t, int n_expert, int n_ff, int n_embd,
-                                          int rank, float* __restrict__ out) {
+                                          const int32_t* __restrict__ ids, const int32_t* __restrict__ id_idx,
+                                          const uint16_t* __restrict__ a_f16, const uint16_t* __restrict__ b_eff_f16_t,
+                                          int n_expert, int n_ff, int n_embd, int rank, float* __restrict__ out) {
     const int ng = n_groups[0];
     if (ng <= 0) return;
     const int ent_lo = grp_start[0];
@@ -1049,7 +1059,7 @@ __global__ void lora_moe_down_q8_1_kernel(const LoraQ81Block* __restrict__ hq, c
     if (i >= ent_hi) return;
 
     const int dst = ent_dst[i];
-    const int e = ids[dst];
+    const int e = ids[id_idx != nullptr ? id_idx[i] : dst];
     if (e < 0 || e >= n_expert) return;
 
     extern __shared__ float smem_dyn[];
@@ -1069,7 +1079,7 @@ __global__ void lora_moe_down_q8_1_kernel(const LoraQ81Block* __restrict__ hq, c
             const int j = (k4 & 7) << 2;
             const float d = dev_f32_from_f16(row_blk[b].d_f16);
             uint32_t q4;
-            __builtin_memcpy(&q4, row_blk[b].qs + j, 4);
+            lora_memcpy4(&q4, row_blk[b].qs + j);
             sh4[k4] = make_float4(d * (float) (int8_t) (q4 & 0xFFu), d * (float) (int8_t) ((q4 >> 8) & 0xFFu),
                                   d * (float) (int8_t) ((q4 >> 16) & 0xFFu), d * (float) (int8_t) ((q4 >> 24) & 0xFFu));
         }
@@ -1125,9 +1135,9 @@ __device__ __forceinline__ void load_prefill_h_row(const void* h_base, int row, 
             const int j = (k4 & 15) << 2;
             const uint8_t* bp = hr + blk64 * kAB;
             uint32_t q4;
-            __builtin_memcpy(&q4, bp + j, 4);
+            lora_memcpy4(&q4, bp + j);
             float d = 0.0f;
-            __builtin_memcpy(&d, bp + ((j < 32) ? 64 : 68), 4);
+            lora_memcpy4(&d, bp + ((j < 32) ? 64 : 68));
             d4[k4] = make_float4(d * (float) (int8_t) (q4 & 0xFFu), d * (float) (int8_t) ((q4 >> 8) & 0xFFu),
                                  d * (float) (int8_t) ((q4 >> 16) & 0xFFu), d * (float) (int8_t) ((q4 >> 24) & 0xFFu));
         }
@@ -1165,9 +1175,9 @@ __device__ __forceinline__ void load_prefill_h_4rows(const void* h_base, int r_b
             const int j = (k4 & 15) << 2;
             const uint8_t* bp = h0 + (size_t) ri * (size_t) row_bytes + (size_t) blk64 * kAB;
             uint32_t q4;
-            __builtin_memcpy(&q4, bp + j, 4);
+            lora_memcpy4(&q4, bp + j);
             float d = 0.0f;
-            __builtin_memcpy(&d, bp + ((j < 32) ? 64 : 68), 4);
+            lora_memcpy4(&d, bp + ((j < 32) ? 64 : 68));
             d4[idx] = make_float4(d * (float) (int8_t) (q4 & 0xFFu), d * (float) (int8_t) ((q4 >> 8) & 0xFFu),
                                   d * (float) (int8_t) ((q4 >> 16) & 0xFFu), d * (float) (int8_t) ((q4 >> 24) & 0xFFu));
         }
@@ -1211,7 +1221,8 @@ __global__ void lora_moe_down_grouped_kernel(const void* __restrict__ h, const i
                                              int n_groups, int expert_offset, LoraExpIdBatch batch_ids,
                                              const uint16_t* __restrict__ a_f16,
                                              const uint16_t* __restrict__ b_eff_f16_t, int n_expert, int n_ff,
-                                             int n_embd, int rank, void* __restrict__ dm, bool use_4row) {
+                                             int n_embd, int rank, void* __restrict__ dm, bool use_4row,
+                                             const float* __restrict__ expert_tail4) {
     if (n_groups <= 0) return;
     const int r_lo = bounds[0];
     const int r_hi = bounds[n_groups];
@@ -1236,10 +1247,15 @@ __global__ void lora_moe_down_grouped_kernel(const void* __restrict__ h, const i
         if (use_4row && idx + 3 < n_rows && r0 + 3 < bounds[lo + 1]) {
             const int e = (batch_ids.count > 0) ? batch_ids.ids[lo] : (expert_offset + lo);
             if (e >= 0 && e < n_expert) {
+                float inv_sd = 1.0f;
+                if (expert_tail4 != nullptr) {
+                    const float sd = expert_tail4[4 * lo + 2];
+                    inv_sd = (sd != 0.0f) ? (1.0f / sd) : 0.0f;
+                }
                 load_prefill_h_4rows<Fmt>(h, r0, n_ff, s_h);
                 __syncthreads();
                 moe_down_apply_4rows<DmF16>(e, a_f16, b_eff_f16_t, n_ff, n_embd, rank, s_h, s_tmp, s_red, s_out, dm,
-                                            r0);
+                                            r0, inv_sd);
                 __syncthreads();
             }
         } else {
@@ -1250,9 +1266,15 @@ __global__ void lora_moe_down_grouped_kernel(const void* __restrict__ h, const i
                 while (g + 1 < n_groups && bounds[g + 1] <= r) ++g;
                 const int e = (batch_ids.count > 0) ? batch_ids.ids[g] : (expert_offset + g);
                 if (e < 0 || e >= n_expert) continue;
+                float inv_sd = 1.0f;
+                if (expert_tail4 != nullptr) {
+                    const float sd = expert_tail4[4 * g + 2];
+                    inv_sd = (sd != 0.0f) ? (1.0f / sd) : 0.0f;
+                }
                 load_prefill_h_row<Fmt>(h, r, n_ff, s_h);
                 __syncthreads();
-                moe_down_apply_row<DmF16>(e, a_f16, b_eff_f16_t, n_ff, n_embd, rank, s_h, s_tmp, s_red, s_out, dm, r);
+                moe_down_apply_row<DmF16>(e, a_f16, b_eff_f16_t, n_ff, n_embd, rank, s_h, s_tmp, s_red, s_out, dm, r,
+                                          inv_sd);
                 __syncthreads();
             }
         }
@@ -1261,7 +1283,8 @@ __global__ void lora_moe_down_grouped_kernel(const void* __restrict__ h, const i
 
 // ================================ UPLOAD & DISPATCH HELPERS ================================
 
-bool upload_bundle_to_store(LoraDeviceStore& st, int dev, const strata::core::LoraHostBundle& bundle, std::string& err) {
+bool upload_bundle_to_store(LoraDeviceStore& st, int dev, const strata::core::LoraHostBundle& bundle, std::string& err,
+                            bool moe_only = false) {
     st.reset();
     st.device = dev;
     cudaDeviceProp prop{};
@@ -1275,39 +1298,63 @@ bool upload_bundle_to_store(LoraDeviceStore& st, int dev, const strata::core::Lo
         return true;
     }
 
-    const size_t n_dense = bundle.dense.size();
-    st.dense.resize(n_dense);
-    for (size_t i = 0; i < n_dense; ++i) {
-        const auto& src = bundle.dense[i];
-        if (!src.valid()) continue;
-        auto& dst = st.dense[i];
-        dst.a = st.upload_f32(src.a, err);
-        if (!dst.a) { st.reset(); return false; }
-        dst.b_eff = st.upload_f32_transposed(src.b_eff, src.out_dim, src.rank, err);
-        if (!dst.b_eff) { st.reset(); return false; }
-        dst.in_dim = src.in_dim;
-        dst.out_dim = src.out_dim;
-        dst.rank = src.rank;
-    }
+    if (!moe_only) {
+        const size_t n_dense = bundle.dense.size();
+        st.dense.resize(n_dense);
+        for (size_t i = 0; i < n_dense; ++i) {
+            const auto& src = bundle.dense[i];
+            if (!src.valid()) continue;
+            auto& dst = st.dense[i];
+            dst.a = st.upload_f32(src.a, err);
+            if (!dst.a) { st.reset(); return false; }
+            dst.b_eff = st.upload_f32_transposed(src.b_eff, src.out_dim, src.rank, err);
+            if (!dst.b_eff) { st.reset(); return false; }
+            dst.in_dim = src.in_dim;
+            dst.out_dim = src.out_dim;
+            dst.rank = src.rank;
+        }
 
-    if (bundle.lm_head.valid()) {
-        st.lm_head.a = st.upload_f32(bundle.lm_head.a, err);
-        if (!st.lm_head.a) { st.reset(); return false; }
-        st.lm_head.b_eff =
-            st.upload_f32_transposed(bundle.lm_head.b_eff, bundle.lm_head.out_dim, bundle.lm_head.rank, err);
-        if (!st.lm_head.b_eff) { st.reset(); return false; }
-        st.lm_head.in_dim = bundle.lm_head.in_dim;
-        st.lm_head.out_dim = bundle.lm_head.out_dim;
-        st.lm_head.rank = bundle.lm_head.rank;
+        if (bundle.lm_head.valid()) {
+            st.lm_head.a = st.upload_f32(bundle.lm_head.a, err);
+            if (!st.lm_head.a) { st.reset(); return false; }
+            st.lm_head.b_eff =
+                st.upload_f32_transposed(bundle.lm_head.b_eff, bundle.lm_head.out_dim, bundle.lm_head.rank, err);
+            if (!st.lm_head.b_eff) { st.reset(); return false; }
+            st.lm_head.in_dim = bundle.lm_head.in_dim;
+            st.lm_head.out_dim = bundle.lm_head.out_dim;
+            st.lm_head.rank = bundle.lm_head.rank;
+        }
     }
 
     const size_t n_layers = bundle.moe_down.size();
     st.moe_down.resize(n_layers);
+    const auto& hs = strata::kernels::cpu::hadamard_spec();
     for (size_t l = 0; l < n_layers; ++l) {
         const auto& src = bundle.moe_down[l];
         if (!src.valid()) continue;
+        const size_t single_smem = (size_t) (src.n_ff + src.rank) * sizeof(float);
+        if (single_smem > kLoraMaxDynSmemBytes) {
+            err = "lora_adapter: stacked 3D MoE rank " + std::to_string(src.rank) + " at layer " + std::to_string(l) +
+                  " exceeds 48 KiB dynamic shared memory limit";
+            st.reset();
+            return false;
+        }
         auto& dst = st.moe_down[l];
-        dst.a_f16 = st.upload_f16_from_f32(src.a, err);
+        if (hs.any() && l < hs.roles.size() && hs.down((int64_t) l) && src.n_ff % hs.block == 0) {
+            // APR/Gyro Hadamard-folded down_proj: GPU paths rotate h -> h' = H_b (s * h) before calling lora_moe_down_add_*.
+            // Since H_b is symmetric orthonormal, a . h = (H_b (s * a)) . h'; pre-rotating GPU A once at load keeps
+            // runtime zero-overhead while g_host_moe_down stays unrotated for CPU misses.
+            std::vector<float> a_rot = src.a;
+            const float* signs = strata::kernels::cpu::hadamard_signs(src.n_ff);
+            const size_t total_rows = (size_t) src.n_expert * (size_t) src.rank;
+            for (size_t row = 0; row < total_rows; ++row) {
+                strata::kernels::cpu::hadamard_rotate(a_rot.data() + row * (size_t) src.n_ff, src.n_ff, hs.block,
+                                                      signs);
+            }
+            dst.a_f16 = st.upload_f16_from_f32(a_rot, err);
+        } else {
+            dst.a_f16 = st.upload_f16_from_f32(src.a, err);
+        }
         if (!dst.a_f16) { st.reset(); return false; }
         dst.b_eff_f16 = st.upload_moe_b_f16_transposed(src.b_eff, src.n_expert, src.n_embd, src.rank, err);
         if (!dst.b_eff_f16) { st.reset(); return false; }
@@ -1318,7 +1365,7 @@ bool upload_bundle_to_store(LoraDeviceStore& st, int dev, const strata::core::Lo
     }
 
     st.max_rank = std::max(1, bundle.max_dense_rank);
-    if (bundle.total_dense_hooks > 0 || bundle.lm_head.valid()) {
+    if (!moe_only && (bundle.total_dense_hooks > 0 || bundle.lm_head.valid())) {
         const size_t row_bytes = (size_t) st.max_rank * sizeof(float);
         const size_t dec_slot_bytes = (size_t) (2 * kDecodeMaxTok) * row_bytes;
         for (int s = 0; s < 3; ++s) {
@@ -1442,8 +1489,7 @@ const LoraMoeDownDev* LoraAdapter::moe_down(int64_t layer) const {
 void lora_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoraAdapter{};
-    g_specs.clear();
-    g_global_scale = 1.0f;
+    g_bundle = strata::core::LoraHostBundle{};
     g_host_moe_down.clear();
 }
 
@@ -1517,9 +1563,7 @@ bool lora_adapter_load(const std::vector<LoraSpec>& specs, float global_scale, c
     }
 
     g_pub = std::move(pub);
-    g_specs = specs;
-    g_global_scale = global_scale;
-    g_geom = geom;
+    g_bundle = std::move(bundle);
 
     char buf[384];
     std::snprintf(buf, sizeof buf, "%s vram=%.1f MiB", loader_sum.c_str(),
@@ -1528,14 +1572,19 @@ bool lora_adapter_load(const std::vector<LoraSpec>& specs, float global_scale, c
     return true;
 }
 
-bool lora_adapter_replicate(std::string& err) {
-    if (!g_pub.loaded() || g_specs.empty()) return true;
-    const int dev = current_dev();
+bool lora_adapter_replicate(std::string& err, bool moe_only) {
+    if (!g_pub.loaded() || g_bundle.empty()) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+        err = "lora_adapter_replicate: active GPU ordinal out of range";
+        return false;
+    }
     if (g_stores[dev].ready) return true;
-    strata::core::LoraHostBundle bundle;
-    std::string ignored_sum;
-    if (!strata::core::lora_load_stack(g_specs, g_global_scale, g_geom, bundle, ignored_sum, err)) return false;
-    return upload_bundle_to_store(g_stores[dev], dev, bundle, err);
+    return upload_bundle_to_store(g_stores[dev], dev, g_bundle, err, moe_only);
+}
+
+void lora_adapter_release_host_staging() {
+    g_bundle = strata::core::LoraHostBundle{};
 }
 
 void lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, LoraTarget target, int n_tok, void* stream) {
@@ -1624,28 +1673,22 @@ void lora_gdn_ab_add_epilogue(const float* x, int x_ld, const float* alpha, cons
         return;
     }
     const int in_dim = pa ? pa->in_dim : pb->in_dim;
-    if (hv <= 256 && (!pa || (pa->in_dim == in_dim && pa->out_dim == hv)) &&
-        (!pb || (pb->in_dim == in_dim && pb->out_dim == hv))) {
-        const bool vec_in = is_vec_in<0>(x, in_dim, x_ld);
-        lora_gdn_ab_add_epilogue_kernel<<<(unsigned) n_tok, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            x, x_ld, in_dim, alpha, beta, dt, ssm_a, gate_out, beta_out, hv, pa ? pa->a : nullptr,
-            pa ? pa->b_eff : nullptr, pa ? pa->rank : 0, pb ? pb->a : nullptr, pb ? pb->b_eff : nullptr,
-            pb ? pb->rank : 0, vec_in);
-        return;
-    }
-    if (pa) run_dense<0>(pa, x, x_ld, const_cast<float*>(alpha), hv, n_tok, 0, stream);
-    if (pb) run_dense<0>(pb, x, x_ld, const_cast<float*>(beta), hv, n_tok, 0, stream);
-    lora_gdn_ab_epilogue(alpha, beta, dt, ssm_a, gate_out, beta_out, hv, n_tok, stream);
+    const bool vec_in = is_vec_in<0>(x, in_dim, x_ld);
+    lora_gdn_ab_add_epilogue_kernel<<<(unsigned) n_tok, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, x_ld, in_dim, alpha, beta, dt, ssm_a, gate_out, beta_out, hv, pa ? pa->a : nullptr,
+        pa ? pa->b_eff : nullptr, pa ? pa->rank : 0, pb ? pb->a : nullptr, pb ? pb->b_eff : nullptr,
+        pb ? pb->rank : 0, vec_in);
 }
 
 void lora_moe_down_add_q8_1(int64_t layer, const void* hq_q8_1, const int32_t* grp_start, const int32_t* n_groups,
-                            const int32_t* ent_dst, const int32_t* ids, int cap_entries, float* out, void* stream) {
+                            const int32_t* ent_dst, const int32_t* ids, int cap_entries, float* out, void* stream,
+                            const int32_t* id_idx) {
     if (!g_pub.has_moe_down(layer) || cap_entries <= 0) return;
     const LoraMoeDownDev* md = g_pub.moe_down(layer);
     if (!md || !md->valid()) return;
     const size_t smem = (size_t) (md->n_ff + md->rank) * sizeof(float);
     lora_moe_down_q8_1_kernel<<<(unsigned) cap_entries, 256, smem, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const LoraQ81Block*>(hq_q8_1), grp_start, n_groups, ent_dst, ids, md->a_f16, md->b_eff_f16,
+        static_cast<const LoraQ81Block*>(hq_q8_1), grp_start, n_groups, ent_dst, ids, id_idx, md->a_f16, md->b_eff_f16,
         md->n_expert, md->n_ff, md->n_embd, md->rank, out);
 }
 
@@ -1657,8 +1700,9 @@ void lora_moe_down_add_single(int64_t layer, int32_t expert_id, const void* h, L
     const bool h_aligned = (fmt == LoraMoeHFmt::kF32)
                                ? ((reinterpret_cast<uintptr_t>(h) & 15u) == 0)
                                : ((fmt == LoraMoeHFmt::kF16) ? ((reinterpret_cast<uintptr_t>(h) & 7u) == 0) : true);
-    const bool use_4row = (md->n_ff <= 1024) && ((md->n_ff & 3) == 0) && ((md->n_embd & 3) == 0) && h_aligned &&
-                          ((reinterpret_cast<uintptr_t>(dm) & 15u) == 0);
+    const size_t smem_4row = (size_t) 4u * (size_t) (md->n_ff + md->rank) * sizeof(float);
+    const bool use_4row = (md->n_ff <= 1024) && (smem_4row <= kLoraMaxDynSmemBytes) && ((md->n_ff & 3) == 0) &&
+                          ((md->n_embd & 3) == 0) && h_aligned && ((reinterpret_cast<uintptr_t>(dm) & 15u) == 0);
     const int step = use_4row ? 4 : 1;
     const unsigned grid = (unsigned) std::min(std::max(1, (n_rows + step - 1) / step), 65535);
     const size_t smem = (size_t) step * (size_t) (md->n_ff + md->rank) * sizeof(float);
@@ -1681,7 +1725,7 @@ void lora_moe_down_add_single(int64_t layer, int32_t expert_id, const void* h, L
 
 void lora_moe_down_add_grouped(int64_t layer, const void* h, LoraMoeHFmt fmt, const int32_t* bounds, int n_groups,
                                int total_rows, int expert_offset, const LoraExpIdBatch& batch_ids, float* dm,
-                               void* stream, bool dm_is_f16) {
+                               void* stream, bool dm_is_f16, const float* expert_tail4) {
     if (!g_pub.has_moe_down(layer) || n_groups <= 0 || total_rows <= 0) return;
     const LoraMoeDownDev* md = g_pub.moe_down(layer);
     if (!md || !md->valid()) return;
@@ -1689,8 +1733,9 @@ void lora_moe_down_add_grouped(int64_t layer, const void* h, LoraMoeHFmt fmt, co
                                ? ((reinterpret_cast<uintptr_t>(h) & 15u) == 0)
                                : ((fmt == LoraMoeHFmt::kF16) ? ((reinterpret_cast<uintptr_t>(h) & 7u) == 0) : true);
     const uintptr_t dm_mask = dm_is_f16 ? 7u : 15u;
-    const bool use_4row = (md->n_ff <= 1024) && ((md->n_ff & 3) == 0) && ((md->n_embd & 3) == 0) && h_aligned &&
-                          ((reinterpret_cast<uintptr_t>(dm) & dm_mask) == 0);
+    const size_t smem_4row = (size_t) 4u * (size_t) (md->n_ff + md->rank) * sizeof(float);
+    const bool use_4row = (md->n_ff <= 1024) && (smem_4row <= kLoraMaxDynSmemBytes) && ((md->n_ff & 3) == 0) &&
+                          ((md->n_embd & 3) == 0) && h_aligned && ((reinterpret_cast<uintptr_t>(dm) & dm_mask) == 0);
     const int step = use_4row ? 4 : 1;
     const unsigned grid = (unsigned) std::min(std::max(1, (total_rows + step - 1) / step), 65535);
     const size_t smem = (size_t) step * (size_t) (md->n_ff + md->rank) * sizeof(float);
@@ -1701,17 +1746,17 @@ void lora_moe_down_add_grouped(int64_t layer, const void* h, LoraMoeHFmt fmt, co
             case LoraMoeHFmt::kF32:
                 lora_moe_down_grouped_kernel<0, kDmF16><<<grid, 256, smem, cs>>>(
                     h, bounds, n_groups, expert_offset, batch_ids, md->a_f16, md->b_eff_f16, md->n_expert, md->n_ff,
-                    md->n_embd, md->rank, dm, use_4row);
+                    md->n_embd, md->rank, dm, use_4row, expert_tail4);
                 break;
             case LoraMoeHFmt::kF16:
                 lora_moe_down_grouped_kernel<1, kDmF16><<<grid, 256, smem, cs>>>(
                     h, bounds, n_groups, expert_offset, batch_ids, md->a_f16, md->b_eff_f16, md->n_expert, md->n_ff,
-                    md->n_embd, md->rank, dm, use_4row);
+                    md->n_embd, md->rank, dm, use_4row, expert_tail4);
                 break;
             case LoraMoeHFmt::kActI8:
                 lora_moe_down_grouped_kernel<2, kDmF16><<<grid, 256, smem, cs>>>(
                     h, bounds, n_groups, expert_offset, batch_ids, md->a_f16, md->b_eff_f16, md->n_expert, md->n_ff,
-                    md->n_embd, md->rank, dm, use_4row);
+                    md->n_embd, md->rank, dm, use_4row, expert_tail4);
                 break;
         }
     };

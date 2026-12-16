@@ -15,9 +15,12 @@
 
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include <atomic>
+#include <cuda_runtime.h>
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
 #endif
@@ -35,11 +38,41 @@ inline int q4_opt_env_state() noexcept {
     return st;
 }
 
+#if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
+inline bool q4_opt_discrete_rdna3() noexcept {
+    static std::atomic<int> cached[64]{};   // 0 = unknown, 1 = no, 2 = yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        v = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+             p.integrated == 0 &&
+             strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName)) ? 2 : 1;
+        cached[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+}
+
+inline bool q4_opt_explicit_preset_active() noexcept {
+    if (strata::core::rdna23_active()) return true;
+    if (strata::core::r9700_q4_active()) return true;
+    if (strata::core::q4_arch_enabled()) return true;
+#if defined(STRATA_HALO_Q4_BUILD)
+    if (strata::core::halo_q4_active()) return true;
+#endif
+    return false;
+}
+#endif
+
 inline bool q4_opt_enabled() {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    // Carnelian (RX 7900 XTX fork): enable q4_lite wave32 speedups on HIP by default unless
-    // STRATA_Q4_OPT=0, STRATA_GFX11_DEFAULTS=0, or STRATA_DEFAULTS=026 (explicit STRATA_Q4_OPT=1 wins).
-    // Still honors STRATA_RDNA23 / STRATA_R9700_Q4 / STRATA_Q4_ARCH / STRATA_HALO_Q4_BUILD.
+#if defined(STRATA_HIP_GFX906)
+    // Wave64 gfx906 keeps upstream's paths off by default (neither discrete RDNA3 nor CUDA).
+    return false;
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // Carnelian (RX 7900 XTX fork): enable q4_lite wave32 speedups by default on discrete RDNA3 (gfx1100..gfx1102)
+    // unless STRATA_Q4_OPT=0, STRATA_GFX11_DEFAULTS=0, or STRATA_DEFAULTS=026 (explicit STRATA_Q4_OPT=1 wins).
+    // Non-discrete-RDNA3 HIP cards preserve upstream's opt-in presets (STRATA_RDNA23 / STRATA_R9700_Q4 / STRATA_Q4_ARCH / STRATA_HALO_Q4_BUILD).
     const int env = q4_opt_env_state();
     if (env == 0) return false;
     if (env == 1) return true;
@@ -54,7 +87,7 @@ inline bool q4_opt_enabled() {
         const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
         return v != nullptr && v[0] == '0';
     }();
-    return !defaults_off;
+    return !defaults_off && q4_opt_discrete_rdna3();
 #else
     return q4_opt_env_state() != 0;
 #endif
@@ -63,10 +96,10 @@ inline bool q4_opt_enabled() {
 constexpr bool q4_opt_enabled() { return false; }
 #endif
 
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
 inline bool q4_opt_wmma_disabled() noexcept {
 #if defined(STRATA_Q4_OPT)
-    if (q4_opt_env_state() == 1) return false;
+    if (q4_opt_env_state() == 1 || q4_opt_explicit_preset_active()) return false;
 #endif
     static const bool woff = [] {
         if (strata::qwen_defaults_026()) return true;
@@ -80,9 +113,11 @@ inline bool q4_opt_wmma_disabled() noexcept {
 #endif
 
 /// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA whenever q4_opt_enabled() (as before); on HIP
-/// disabled under STRATA_GFX11_WMMA_DEFAULTS=0 / STRATA_GFX11_DEFAULTS=0 / STRATA_DEFAULTS=026 (unless STRATA_Q4_OPT=1),
+/// disabled under STRATA_GFX11_WMMA_DEFAULTS=0 / STRATA_GFX11_DEFAULTS=0 / STRATA_DEFAULTS=026 (unless STRATA_Q4_OPT=1 or an explicit preset is active),
 /// STRATA_HALO_Q4_EXACT=1, STRATA_R9700_Q4_EXACT=1, or STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1.
-#if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
+#if defined(STRATA_HIP_GFX906)
+constexpr bool q4_opt_lossy() { return false; }
+#elif defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }

@@ -217,15 +217,38 @@ struct RawTensor {
     std::vector<float> data;
 };
 
+bool parse_nonneg_layer_id(const std::string& s, size_t len, int64_t n_layers, int64_t& out) {
+    if (len == 0 || n_layers <= 0) return false;
+    int64_t v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char) s[i];
+        if (!std::isdigit(c)) return false;
+        const int d = c - '0';
+        if (v > (n_layers - 1 - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    if (v < 0 || v >= n_layers) return false;
+    out = v;
+    return true;
+}
+
 bool load_safetensors(const std::string& path, std::map<std::string, RawTensor>& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         err = "lora: cannot open safetensors file '" + path + "'";
         return false;
     }
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsize_off = f.tellg();
+    if (fsize_off < 8) {
+        err = "lora: truncated safetensors file '" + path + "'";
+        return false;
+    }
+    const uint64_t file_size = (uint64_t) fsize_off;
+    f.seekg(0, std::ios::beg);
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (256ull << 20)) {
+    if (!f || hdr_len == 0 || hdr_len > (256ull << 20) || hdr_len > file_size - 8ull) {
         err = "lora: invalid safetensors header length in '" + path + "'";
         return false;
     }
@@ -241,6 +264,7 @@ bool load_safetensors(const std::string& path, std::map<std::string, RawTensor>&
         return false;
     }
     const uint64_t data_base = 8ull + hdr_len;
+    const uint64_t data_avail = file_size - data_base;
     std::vector<uint8_t> raw;
     for (const auto& [name, val] : root.obj) {
         if (name == "__metadata__" || val.type != JsonVal::kObj) continue;
@@ -249,25 +273,54 @@ bool load_safetensors(const std::string& path, std::map<std::string, RawTensor>&
         auto it_of = val.obj.find("data_offsets");
         if (it_dt == val.obj.end() || it_sh == val.obj.end() || it_of == val.obj.end() ||
             it_dt->second.type != JsonVal::kStr || it_sh->second.type != JsonVal::kArr ||
-            it_of->second.type != JsonVal::kArr || it_of->second.arr.size() != 2) {
+            it_of->second.type != JsonVal::kArr || it_of->second.arr.size() != 2 ||
+            it_of->second.arr[0].type != JsonVal::kNum || it_of->second.arr[1].type != JsonVal::kNum) {
             err = "lora: malformed safetensors entry '" + name + "' in '" + path + "'";
             return false;
         }
         const std::string& dtype = it_dt->second.str;
-        const uint64_t off0 = (uint64_t) it_of->second.arr[0].num;
-        const uint64_t off1 = (uint64_t) it_of->second.arr[1].num;
-        if (off1 < off0) {
-            err = "lora: invalid data offsets for '" + name + "'";
+        const double off0_d = it_of->second.arr[0].num;
+        const double off1_d = it_of->second.arr[1].num;
+        if (!std::isfinite(off0_d) || !std::isfinite(off1_d) || off0_d < 0.0 || off1_d < off0_d ||
+            off1_d > (double) data_avail) {
+            err = "lora: invalid data offsets for '" + name + "' in '" + path + "'";
+            return false;
+        }
+        const uint64_t off0 = (uint64_t) off0_d;
+        const uint64_t off1 = (uint64_t) off1_d;
+        if (off1 < off0 || off1 > data_avail) {
+            err = "lora: out-of-range data offsets for '" + name + "' in '" + path + "'";
             return false;
         }
         const uint64_t nbytes = off1 - off0;
+        uint64_t elem_bytes = 0;
+        if (dtype == "F32") elem_bytes = 4;
+        else if (dtype == "BF16" || dtype == "F16") elem_bytes = 2;
+        else {
+            err = "lora: unsupported safetensors dtype '" + dtype + "' for '" + name + "'";
+            return false;
+        }
         RawTensor rt;
         uint64_t nelem = 1;
         for (const auto& d : it_sh->second.arr) {
+            // IEEE-754 double represents integers exactly up to 2^53 (9007199254740992.0); reject anything larger or fractional.
+            if (d.type != JsonVal::kNum || !std::isfinite(d.num) || d.num < 0.0 ||
+                d.num >= 9007199254740992.0 || std::floor(d.num) != d.num) {
+                err = "lora: invalid dim in '" + name + "'";
+                return false;
+            }
             const int64_t dim = (int64_t) d.num;
             if (dim < 0) { err = "lora: negative dim in '" + name + "'"; return false; }
             rt.shape.push_back(dim);
+            if (dim > 0 && nelem > UINT64_MAX / (uint64_t) dim) {
+                err = "lora: shape overflow in '" + name + "'";
+                return false;
+            }
             nelem *= (uint64_t) dim;
+        }
+        if (nelem > UINT64_MAX / elem_bytes || nbytes != nelem * elem_bytes) {
+            err = "lora: " + dtype + " byte size mismatch for '" + name + "'";
+            return false;
         }
         raw.resize((size_t) nbytes);
         f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
@@ -278,19 +331,13 @@ bool load_safetensors(const std::string& path, std::map<std::string, RawTensor>&
         }
         rt.data.resize((size_t) nelem);
         if (dtype == "F32") {
-            if (nbytes != nelem * 4) { err = "lora: F32 byte size mismatch for '" + name + "'"; return false; }
             if (nbytes > 0) std::memcpy(rt.data.data(), raw.data(), (size_t) nbytes);
         } else if (dtype == "BF16") {
-            if (nbytes != nelem * 2) { err = "lora: BF16 byte size mismatch for '" + name + "'"; return false; }
             const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (uint64_t i = 0; i < nelem; ++i) rt.data[(size_t) i] = strata::kernels::f32_from_bf16(src[i]);
-        } else if (dtype == "F16") {
-            if (nbytes != nelem * 2) { err = "lora: F16 byte size mismatch for '" + name + "'"; return false; }
+        } else {
             const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (uint64_t i = 0; i < nelem; ++i) rt.data[(size_t) i] = strata::kernels::f32_from_f16(src[i]);
-        } else {
-            err = "lora: unsupported safetensors dtype '" + dtype + "' for '" + name + "'";
-            return false;
         }
         out.emplace(name, std::move(rt));
     }
@@ -387,7 +434,8 @@ bool load_gguf_lora(const std::string& path, std::map<std::string, RawTensor>& o
         } else if (k == "general.alignment") {
             uint64_t al = 32;
             r.skip_val(vt, nullptr, &al, nullptr);
-            if (al > 0) alignment = al;
+            if (al > 0 && al <= (1ull << 20) && (al & (al - 1ull)) == 0) alignment = al;
+            else { err = "lora: invalid GGUF general.alignment in '" + path + "'"; return false; }
         } else if (k == "adapter.type") {
             r.skip_val(vt, nullptr, nullptr, &adapter_type);
         } else {
@@ -425,7 +473,13 @@ bool load_gguf_lora(const std::string& path, std::map<std::string, RawTensor>& o
     }
 
     const uint64_t cur_pos = (uint64_t) f.tellg();
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsize_off = f.tellg();
+    if (fsize_off < 0) { err = "lora: failed to stat GGUF file '" + path + "'"; return false; }
+    const uint64_t file_size = (uint64_t) fsize_off;
     const uint64_t data_base = ((cur_pos + alignment - 1ull) / alignment) * alignment;
+    if (data_base > file_size) { err = "lora: truncated GGUF data section in '" + path + "'"; return false; }
+    const uint64_t data_avail = file_size - data_base;
 
     std::vector<uint8_t> raw;
     for (const auto& m : metas) {
@@ -436,6 +490,10 @@ bool load_gguf_lora(const std::string& path, std::map<std::string, RawTensor>& o
         for (size_t i = m.dims.size(); i-- > 0;) {
             if (m.dims[i] <= 0) { err = "lora: invalid GGUF dim in '" + m.name + "'"; return false; }
             rt.shape.push_back(m.dims[i]);
+            if (nelem > UINT64_MAX / (uint64_t) m.dims[i]) {
+                err = "lora: GGUF shape overflow in '" + m.name + "'";
+                return false;
+            }
             nelem *= (uint64_t) m.dims[i];
         }
         uint64_t elem_bytes = 0;
@@ -447,7 +505,15 @@ bool load_gguf_lora(const std::string& path, std::map<std::string, RawTensor>& o
                   "' (expected F32=0, F16=1, or BF16=30)";
             return false;
         }
+        if (nelem > UINT64_MAX / elem_bytes) {
+            err = "lora: GGUF tensor byte size overflow for '" + m.name + "'";
+            return false;
+        }
         const uint64_t nbytes = nelem * elem_bytes;
+        if (m.offset > data_avail || nbytes > data_avail - m.offset) {
+            err = "lora: GGUF tensor '" + m.name + "' exceeds file bounds in '" + path + "'";
+            return false;
+        }
         raw.resize((size_t) nbytes);
         f.seekg((std::streamoff) (data_base + m.offset), std::ios::beg);
         f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
@@ -865,16 +931,8 @@ bool load_one_peft(const std::filesystem::path& st_path, const std::filesystem::
             record_skipped(info, mod_raw);
             continue;
         }
-        bool digits = true;
-        for (size_t i = 0; i < dot; ++i) {
-            if (!std::isdigit((unsigned char) mod[i])) { digits = false; break; }
-        }
-        if (!digits) {
-            record_skipped(info, mod_raw);
-            continue;
-        }
-        const int64_t layer = std::stoll(mod.substr(0, dot));
-        if (layer < 0 || layer >= geom.n_layers) {
+        int64_t layer = -1;
+        if (!parse_nonneg_layer_id(mod, dot, geom.n_layers, layer)) {
             record_skipped(info, mod_raw);
             continue;
         }
@@ -908,12 +966,14 @@ bool load_one_peft(const std::filesystem::path& st_path, const std::filesystem::
                       std::to_string(n_embd) + ",E*r] for E=" + std::to_string(E) + ")";
                 return false;
             }
-            // Validate target_parameters if present: ensure this layer targets down_proj, not gate_up_proj.
+            // Validate target_parameters if present: ensure this layer specifically (or an unscoped entry) targets down_proj.
             if (!cfg.target_parameters.empty()) {
                 const std::string want_suf = "layers." + std::to_string(layer) + ".mlp.experts.down_proj";
                 bool ok_tp = false;
                 for (const auto& tp : cfg.target_parameters) {
-                    if (tp == "down_proj" || ends_with(tp, ".down_proj") || ends_with(tp, want_suf.c_str())) {
+                    const bool layer_scoped = tp.find("layers.") != std::string::npos;
+                    if (ends_with(tp, want_suf.c_str()) ||
+                        (!layer_scoped && (tp == "down_proj" || ends_with(tp, ".down_proj")))) {
                         ok_tp = true;
                         break;
                     }
@@ -1121,16 +1181,8 @@ bool load_one_gguf(const std::filesystem::path& path, float user_scale, float gl
             record_skipped(info, base_raw);
             continue;
         }
-        bool digits = true;
-        for (size_t i = 0; i < dot; ++i) {
-            if (!std::isdigit((unsigned char) base[i])) { digits = false; break; }
-        }
-        if (!digits) {
-            record_skipped(info, base_raw);
-            continue;
-        }
-        const int64_t layer = std::stoll(base.substr(0, dot));
-        if (layer < 0 || layer >= geom.n_layers) {
+        int64_t layer = -1;
+        if (!parse_nonneg_layer_id(base, dot, geom.n_layers, layer)) {
             record_skipped(info, base_raw);
             continue;
         }
@@ -1330,41 +1382,49 @@ uint64_t compute_bundle_fingerprint(const LoraHostBundle& b) {
             h *= 1099511628211ull;
         }
     };
-    auto mix_floats_sampled = [&](const std::vector<float>& v) {
+    auto mix_floats_full = [&](const std::vector<float>& v) {
         mix_u64((uint64_t) v.size());
         if (v.empty()) return;
-        const size_t step = std::max<size_t>(1, v.size() / 64);
-        for (size_t i = 0; i < v.size(); i += step) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &v[i], 4);
-            mix_u64(bits);
+        // Hash every word of the stacked weight matrix (64-bit chunks for speed: ~10-30 ms once at load).
+        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+        const size_t nbytes = v.size() * sizeof(float);
+        size_t off = 0;
+        for (; off + 8 <= nbytes; off += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + off, 8);
+            mix_u64(w);
         }
-        uint32_t last_bits = 0;
-        std::memcpy(&last_bits, &v.back(), 4);
-        mix_u64(last_bits);
+        if (off < nbytes) mix_bytes(p + off, nbytes - off);
     };
-    mix_bytes("STRATA_LORA_V1", 14);
+    mix_bytes("STRATA_LORA_V2", 14);
     for (size_t i = 0; i < b.dense.size(); ++i) {
         const auto& d = b.dense[i];
         if (!d.valid()) continue;
         mix_u64(i);
+        mix_u64((uint64_t) d.in_dim);
+        mix_u64((uint64_t) d.out_dim);
         mix_u64((uint64_t) d.rank);
-        mix_floats_sampled(d.a);
-        mix_floats_sampled(d.b_eff);
+        mix_floats_full(d.a);
+        mix_floats_full(d.b_eff);
     }
     for (size_t l = 0; l < b.moe_down.size(); ++l) {
         const auto& m = b.moe_down[l];
         if (!m.valid()) continue;
         mix_u64(0x100000ull + l);
+        mix_u64((uint64_t) m.n_expert);
+        mix_u64((uint64_t) m.n_ff);
+        mix_u64((uint64_t) m.n_embd);
         mix_u64((uint64_t) m.rank);
-        mix_floats_sampled(m.a);
-        mix_floats_sampled(m.b_eff);
+        mix_floats_full(m.a);
+        mix_floats_full(m.b_eff);
     }
     if (b.lm_head.valid()) {
         mix_u64(0x200000ull);
+        mix_u64((uint64_t) b.lm_head.in_dim);
+        mix_u64((uint64_t) b.lm_head.out_dim);
         mix_u64((uint64_t) b.lm_head.rank);
-        mix_floats_sampled(b.lm_head.a);
-        mix_floats_sampled(b.lm_head.b_eff);
+        mix_floats_full(b.lm_head.a);
+        mix_floats_full(b.lm_head.b_eff);
     }
     return h == 0 ? 1 : h;
 }

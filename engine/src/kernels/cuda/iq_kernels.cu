@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/lora_adapter.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -87,7 +88,9 @@ __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { retur
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
     ((defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS) || \
      (!(defined(STRATA_HIP_WAVE32_GFX103_OFF) && STRATA_HIP_WAVE32_GFX103_OFF) && \
-      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
+      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))) || \
+     (!(defined(STRATA_HIP_WAVE32_GFX1100_OFF) && STRATA_HIP_WAVE32_GFX1100_OFF) && \
+      defined(__gfx1100__)))
 #define STRATA_IQ_W32 1
 #else
 #define STRATA_IQ_W32 0
@@ -2278,7 +2281,7 @@ __device__ __forceinline__ typename Split<TY>::W split_load_iq(const void* __res
     }
 }
 
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80, bool HIP_NT = false>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -2288,8 +2291,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
     for (int k = t; k < NITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = split_load_iq<TY, STAGE_GRID, HIP_NT>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = split_load_iq<TY, STAGE_GRID, HIP_NT>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -2302,8 +2305,8 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = split_load_iq<TY, STAGE_GRID, HIP_NT>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = split_load_iq<TY, STAGE_GRID, HIP_NT>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -2322,7 +2325,7 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
 
 // 16-lane sub-warp dual-row for exact multiples of 32 items (q4_lite n_embd=2048: KITEMS=64 for IQ*/Q2_K/Q3_K/Q2_0/NVFP4,
 // KITEMS=128 for Q4_K/Q5_K). Bitwise identical addition tree to warp_sum (`k = lane; k < KITEMS; k += 32`).
-template<int TY, int NC, int KITEMS, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, int KITEMS, bool EXACT_N = false, bool STAGE_GRID = false, bool HIP_NT = false>
 __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                const uint32_t* __restrict__ s_grid = nullptr) {
@@ -2332,8 +2335,8 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
     for (int k = t; k < KITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = split_load_iq<TY, STAGE_GRID, HIP_NT>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = split_load_iq<TY, STAGE_GRID, HIP_NT>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -2346,8 +2349,8 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
     for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
     for (int k = t + 16; k < KITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
+        const typename S::W wa = split_load_iq<TY, STAGE_GRID, HIP_NT>(ra, kbx, iqs, s_grid);
+        const typename S::W wb = split_load_iq<TY, STAGE_GRID, HIP_NT>(rb, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) {
@@ -2364,11 +2367,11 @@ __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t*
     }
 }
 
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, bool HIP_NT = false>
 __device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
-    row_dot2_sub16<TY, NC, 64, EXACT_N, STAGE_GRID>(ra, rb, x, off, n, t, sa, sb, s_grid);
+    row_dot2_sub16<TY, NC, 64, EXACT_N, STAGE_GRID, HIP_NT>(ra, rb, x, off, n, t, sa, sb, s_grid);
 }
 
 // The sign-mask tables that follow the codebook words in a staged IQ3_XXS / IQ3_S table (see stage_iq_grid): the byte
@@ -8136,18 +8139,18 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
                         if constexpr (NV64_SUB16 && TG == 40) {
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                             (const uint32_t*) sgrid);
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 64, HIP_NT>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                     (const uint32_t*) sgrid);
                         } else if (kitems == 80) {
-                            row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                          (const uint32_t*) sgrid);
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 80, HIP_NT>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                      (const uint32_t*) sgrid);
                         } else if constexpr (SUB16_64) {
                             if (kitems == 64) {
-                                row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                              (const uint32_t*) sgrid);
+                                row_dot2_64_sub16<TG, NTC, true, kStageSplit, HIP_NT>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                      (const uint32_t*) sgrid);
                             } else {
-                                row_dot2_sub16<TG, NTC, 128, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                                (const uint32_t*) sgrid);
+                                row_dot2_sub16<TG, NTC, 128, true, kStageSplit, HIP_NT>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                        (const uint32_t*) sgrid);
                             }
                         }
                         if (t16 == 0) {
@@ -8361,10 +8364,10 @@ int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_ra
 const char* i8_device_gcn() {
 #if defined(__HIPCC__)
     static std::mutex mu;
-    static char names[16][64];
-    static bool done[16];
+    static char names[64][64];
+    static bool done[64];
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return "";
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return "";
     std::lock_guard<std::mutex> lk(mu);
     if (!done[dev]) {
         cudaDeviceProp p{};
@@ -8430,6 +8433,8 @@ bool down_swiglu(const NativeExpertLayout& L, int em0, bool sw_v1) {
     static const bool on = [] { const char* v = std::getenv("STRATA_DOWN_SWIGLU"); return v != nullptr && v[0] == '1'; }();
     (void) em0;
     if (!on || sw_v1 || g_old_kernels || g_no_sub16_gu || L.n_ff != 640 || (L.d_type != 20 && L.d_type != 42)) return false;
+    // 3D routed-expert down_proj LoRA reads hq_q8_1 written by swiglu_q8_1_entries_kernel; keep it materialized.
+    if (strata::kernels::lora_adapter().total_moe_down_layers > 0) return false;
 #if STRATA_EXP_LAYOUTS
     const int em = em0 >= 5 ? kExpFallback : em0;
     if (em0 == 7 || em0 == 8 || em == 1 || em == 2 || em == 4) return false;
@@ -8500,7 +8505,7 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
-    static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
+    const bool explicit_q4_opt = strata::core::q4_opt_env_state() == 1;
     static const bool explicit_i8 = [] {
         const char* v = std::getenv("STRATA_EXPERT_I8");
         return v != nullptr && v[0] != '\0' && v[0] != '0';

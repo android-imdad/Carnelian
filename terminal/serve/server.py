@@ -10167,16 +10167,47 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--parallel conflicts with an explicit --batch/--slots in the saved engine args")
         cfg["parallel"] = a.parallel
     if a.lora:
+        def _resolve_cli_lora(spec: str) -> str:
+            s = spec.strip()
+            if not s:
+                return s
+            if not os.path.exists(s) and ":" in s:
+                head, tail = s.rsplit(":", 1)
+                if head and not (len(head) == 1 and head.isalpha()):
+                    try:
+                        sc = float(tail)
+                    except ValueError:
+                        sc = None
+                    if sc is not None and math.isfinite(sc):
+                        return f"{os.path.abspath(head)}:{tail}"
+            return os.path.abspath(s)
+
+        resolved_cli_loras = [_resolve_cli_lora(x) for x in a.lora if x.strip()]
         existing_loras = cfg.get("loras")
         if existing_loras is None:
-            cfg["loras"] = list(a.lora)
+            cfg["loras"] = resolved_cli_loras
         elif isinstance(existing_loras, list):
-            cfg["loras"] = list(existing_loras) + list(a.lora)
+            cfg["loras"] = list(existing_loras) + resolved_cli_loras
         else:
-            cfg["loras"] = [existing_loras, *a.lora]
+            cfg["loras"] = [existing_loras, *resolved_cli_loras]
     if a.lora_scale is not None:
         if not math.isfinite(a.lora_scale):
             ap.error("--lora-scale must be a finite number")
+        # Override any --lora-scale already present in saved engine args so CLI --lora-scale always takes effect.
+        if isinstance(cfg.get("args"), list):
+            cleaned_args = []
+            i_arg = 0
+            raw_args = cfg["args"]
+            while i_arg < len(raw_args):
+                if raw_args[i_arg] == "--lora-scale":
+                    i_arg += 2
+                    continue
+                if isinstance(raw_args[i_arg], str) and raw_args[i_arg].startswith("--lora-scale="):
+                    i_arg += 1
+                    continue
+                cleaned_args.append(raw_args[i_arg])
+                i_arg += 1
+            cfg["args"] = cleaned_args
         cfg["lora_scale"] = a.lora_scale
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):

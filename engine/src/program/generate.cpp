@@ -6629,12 +6629,33 @@ int main(int argc, char** argv) {
         lgeom.n_expert = g.n_expert;
         lgeom.n_ff = g.n_ff;
         lgeom.n_ff_shexp = g.n_ff_shexp;
+        if (!native_pack) {
+            std::fprintf(stderr, "strata generate: --lora requires a native GGUF/IQ pack (legacy S2 packs are not supported)\n");
+            return 2;
+        }
         std::string lora_sum, lora_err;
         if (!strata::kernels::lora_adapter_load(lspecs, o.lora_scale, lgeom, lora_sum, lora_err)) {
             std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
             return 2;
         }
         if (strata::kernels::lora_adapter().total_moe_down_layers > 0) {
+            const auto& lay_lora = strata::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < g.n_layers && (size_t) l < lay_lora.fmt.size(); ++l) {
+                if (!strata::kernels::lora_adapter().has_moe_down(l)) continue;
+                const auto& fl = lay_lora.fmt[(size_t) l];
+                if (fl.exl3_gu) {
+                    std::fprintf(stderr, "strata generate: 3D routed-expert MoE down_proj LoRA is not supported on EXL3 expert packs (layer %lld)\n",
+                                 (long long) l);
+                    return 2;
+                }
+#if defined(STRATA_HAVE_Q4S)
+                if (fl.gu_type == strata::core::kNativeTypeQ4s || fl.d_type == strata::core::kNativeTypeQ4s) {
+                    std::fprintf(stderr, "strata generate: 3D routed-expert MoE down_proj LoRA is not supported on Q4S expert packs (layer %lld)\n",
+                                 (long long) l);
+                    return 2;
+                }
+#endif
+            }
             strata::kernels::cpu::set_moe_down_lora_hook(&strata::kernels::lora_moe_down_add_host);
         }
         std::fprintf(stderr, "strata generate: lora loaded (%s)\n", lora_sum.c_str());
@@ -12133,6 +12154,14 @@ int main(int argc, char** argv) {
                 if (st->cache.slot_of(pr.first, pr.second) >= 0)
                     claimed[(size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second] = 1;
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+            // Replicate MoE-only LoRA BEFORE remote_experts.open() so auto-sizing accounts for LoRA VRAM.
+            if (strata::kernels::lora_adapter().loaded() && strata::kernels::lora_adapter().total_moe_down_layers > 0) {
+                const strata::core::OnDevice on_rem_lora(remote_dev[r]);
+                if (!strata::kernels::lora_adapter_replicate(err, /*moe_only=*/true)) {
+                    std::fprintf(stderr, "strata generate: remote GPU %d: %s\n", remote_dev[r], err.c_str());
+                    return 1;
+                }
+            }
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
@@ -12153,6 +12182,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
             return 1;
         }
+        // Replicate MoE-only LoRA BEFORE peer.open() so peer VRAM reservation accounts for it.
+        if (strata::kernels::lora_adapter().loaded() && strata::kernels::lora_adapter().total_moe_down_layers > 0) {
+            const strata::core::OnDevice on_peer_lora(o.peer_device);
+            if (!strata::kernels::lora_adapter_replicate(err, /*moe_only=*/true)) {
+                std::fprintf(stderr, "strata generate: peer GPU %d: %s\n", o.peer_device, err.c_str());
+                return 1;
+            }
+        }
         const auto tp0 = Clock::now();
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
                        err)) {
@@ -12163,14 +12200,9 @@ int main(int argc, char** argv) {
                              "%lld that is %lld of %lld on the GPUs\n", o.peer_device, (long long) peer.resident(), peer.gib(),
                      std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
-        if (strata::kernels::lora_adapter().loaded() && strata::kernels::lora_adapter().total_moe_down_layers > 0) {
-            const strata::core::OnDevice on_peer_lora(o.peer_device);
-            if (!strata::kernels::lora_adapter_replicate(err)) {
-                std::fprintf(stderr, "strata generate: peer GPU %d: %s\n", o.peer_device, err.c_str());
-                return 1;
-            }
-        }
     }
+    // All multi-GPU replication (layer-split, remote, peer) is complete; reclaim FP32 host staging RAM.
+    strata::kernels::lora_adapter_release_host_staging();
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
