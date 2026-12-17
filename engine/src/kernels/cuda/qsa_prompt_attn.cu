@@ -4245,7 +4245,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -4257,7 +4257,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -4484,12 +4484,13 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             for (int ks = 0; ks < 2; ++ks) {
                 const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
                 wh8 ah, al;
+                const int prow = (!TR || col < G) ? col : 0;
 #pragma unroll
                 for (int i = 0; i < PA_KL; ++i) {
                     float pval = 0.0f;
                     if (!TR || col < G) {
-                        if constexpr (TR == 4) pval = S.part[0][col][cb + i];
-                        else pval = S.p[col][cb + i];
+                        if constexpr (TR == 4) pval = S.part[0][prow][cb + i];
+                        else pval = S.p[prow][cb + i];
                     }
                     const float pv = pval * (S.vs[warp][cb + i] * vup);
                     const _Float16 hi = (_Float16) pv;

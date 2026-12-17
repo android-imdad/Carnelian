@@ -1709,6 +1709,7 @@ void FileExpertSource::close() {
         else std::free(xstage_);
     }
     xstage_ = nullptr;
+    xstage_dev_ = nullptr;
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
@@ -4959,6 +4960,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
+        xstage_dev_ = nullptr;
         xstage_cap_ = 0;
     }
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {

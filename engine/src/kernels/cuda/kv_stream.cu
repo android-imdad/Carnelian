@@ -110,7 +110,9 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int idx = atomicAdd(&s_nmiss, 1);
+                if (idx < (int) m.n_slots) m.miss_block[idx] = b;
+                else m.page_table[b] = -1;
             }
         }
     }
@@ -118,7 +120,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int n = (int) m.n_slots;
+    const int need = s_nmiss < n ? s_nmiss : n;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -159,7 +162,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
+        if (placed < s_nmiss) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
@@ -344,7 +347,9 @@ __device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoc
             m.slot_ref[sl] = 1;
         }
     } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-        m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+        const int idx = atomicAdd(&s_nmiss, 1);
+        if (idx < (int) m.n_slots) m.miss_block[idx] = b;
+        else m.page_table[b] = -1;
     }
 }
 
@@ -480,7 +485,8 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         total_lookups = v;
     }
 
-    const int need = s_nmiss;
+    const int n = (int) m.n_slots;
+    const int need = s_nmiss < n ? s_nmiss : n;
     if (need == 0) {
         if (threadIdx.x == 0) {
             m.ctl[0] = epoch;
@@ -494,7 +500,6 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
     // Fence warp 0's read of warp_sums[0..31] above before warps 1..31 overwrite warp_sums in block_scan.
     __syncthreads();
 
-    const int n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         int j = hand + (int) threadIdx.x;
@@ -537,7 +542,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
+        if (placed < s_nmiss) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) total_lookups;

@@ -1463,7 +1463,7 @@ constexpr int NW_LB = STRATA_W_LB;
 #else
 constexpr int NW_LB = 8;
 #endif
-constexpr bool nw_capped(int wt) {
+__host__ __device__ constexpr bool nw_capped(int wt) {
 #if defined(STRATA_W_LB) || !defined(__clang_major__) || __clang_major__ < 22
     (void) wt;
     return true;
@@ -2257,7 +2257,7 @@ __device__ __forceinline__ void nh_put_fast(const uint32_t (&w)[raw_words(T)], c
 }
 
 __host__ __device__ constexpr int nh_wpe(int t, bool gu) {
-    return STRATA_NH_WPE && !gu && t == T_Q2_0 ? 6 : 1;
+    return STRATA_NH_WPE && !gu && t == T_Q2_0 && nw_capped(t) ? 6 : 1;
 }
 
 template <int WT, bool GU, bool D16 = false>

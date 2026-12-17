@@ -145,9 +145,9 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
     for (int r = 0; r < RW; ++r) {
         const int row = (rg * WV + wv) * RW + r;
         act[r] = row < LR || (row < PR && m.a[0].w_inject != nullptr);
-        const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
-        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
         if (act[r]) {
+            const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
+            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
 #pragma unroll
             for (int q = 0; q < HQ; ++q) wv4[r][q] = ntload(w4 + lane + 32 * q);
         }

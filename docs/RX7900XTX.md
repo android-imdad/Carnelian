@@ -713,3 +713,9 @@ Why this is a fork rather than an upstream pull request, and thanks to Strata: s
   shapes or bit widths fall back to slower kernels. Its CPU path needs AVX-512 (VNNI, VBMI).
 - Part 4 needs AVX-512 (VNNI) on the CPU and was checked only for this model's formats. Its replica follows the GPU
   kernels' order as built here; a change to those kernels needs the `expert_replica` check again.
+- **Linux RX 7900 XTX `sq_intr type 1/2` + `device lost` troubleshooting (Issue #16):** some AIB VBIOS tables ship an
+  overly aggressive factory auto-boost ceiling (`OD_SCLK 1` near `2935 MHz`, letting short compute bursts hit `3100+ MHz`
+  under the 327 W TDP cap) that causes `SQ_INTERRUPT_ERROR_TYPE_ILLEGAL_INST` / `MEMVIOL` GPU resets even on cold runs.
+  Check `freq1_input` and `pp_od_clk_voltage` (`OD_SCLK`), and cap `OD_SCLK` to ~`2500 MHz` (`s 1 2500` + `c`) or test
+  `dpm=profile_peak` before blaming kernels or PSU. Under heavy host RAM pressure / kernel compaction during arena loads,
+  you can also opt into `STRATA_KFD_QUIET=1` on discrete Linux `gfx11` (off by default).

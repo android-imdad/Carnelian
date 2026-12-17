@@ -4168,8 +4168,10 @@ int main(int argc, char** argv) {
     // source of a copy (the check's vectors at load, the lent refill's blobs without a registered arena) becomes a userptr the
     // kernel can move under a running dispatch.  A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
     {
-        const bool cls = strata::core::kfd_quiet::nodes_in_class(strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes"));
-        if (const char* v = strata::core::kfd_quiet::xfer_value(cls, std::getenv("STRATA_KFD_QUIET"), std::getenv("STRATA_KFD_QUIET_XFER"),
+        const char* kq_env = std::getenv("STRATA_KFD_QUIET");
+        const bool kq_force = kq_env != nullptr && kq_env[0] == '1';
+        const bool cls = kq_force || strata::core::kfd_quiet::nodes_in_class(strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes"));
+        if (const char* v = strata::core::kfd_quiet::xfer_value(cls, kq_env, std::getenv("STRATA_KFD_QUIET_XFER"),
                                                                std::getenv("GPU_PINNED_MIN_XFER_SIZE"))) {
             setenv("GPU_PINNED_MIN_XFER_SIZE", v, 0);
             if (std::getenv("STRATA_TRACE") != nullptr)
@@ -4887,11 +4889,18 @@ int main(int argc, char** argv) {
             if (strata::core::igpu_arena_no_thp_default(ad.gcnArchName, all_igpu, win_host))
                 strata::core::arena_no_thp_flag().store(true);
             // and before READY it waits until its own KFD eviction counter has been quiet for 2 s (kfd_settle.hpp)
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host))
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+            const char* kq_env_init = std::getenv("STRATA_KFD_QUIET");
+            const bool kq_force_init = kq_env_init != nullptr && kq_env_init[0] == '1';
+#else
+            constexpr bool kq_force_init = false;
+#endif
+            const bool kq_class_init = strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host) || kq_force_init;
+            if (kq_class_init)
                 strata::core::kfd_settle_flag().store(true);
 #if defined(STRATA_USE_HIP) && defined(__linux__)
-            // and the KFD is not provoked while our queues are busy (kfd_quiet.hpp): the same device class, HIP under Linux only
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host)) {
+            // and the KFD is not provoked while our queues are busy (kfd_quiet.hpp): integrated gfx11 by default, or opt-in via STRATA_KFD_QUIET=1
+            if (kq_class_init) {
                 strata::core::kfd_quiet::class_flag().store(true);
                 // NOREG: the expert arena takes the unregistered path above (UMA mode) by default on the Radeon 780M class only (every
                 // GPU node gfx1103, kfd_quiet.hpp nodes_in_noreg_class), without mlock: with the arena registered, the first request reset
@@ -4921,7 +4930,7 @@ int main(int argc, char** argv) {
 #endif
             // and the file cache of the model files is given back while the expert arena is read and after it (page_cache_drop.hpp):
             // the little free memory left beside the arena, the GPU's buffers and that cache is what makes the kernel's proactive compaction run
-            if (strata::core::igpu_cache_drop_default(ad.gcnArchName, all_igpu, win_host))
+            if (strata::core::igpu_cache_drop_default(ad.gcnArchName, all_igpu, win_host) || kq_force_init)
                 strata::core::arena_cache_drop_flag().store(true);
             // gfx1151 on Windows (#1630 capped a bare `--prefill auto` at 6144 for a 7900 XTX's commit charge): the Strix Halo has its
             // 8192 chunk back.  IQ3_S, 8K prompt: 691 -> 787 tok/s (one chunk streams 1,785 experts instead of 2,782), 64K 713 -> 748;

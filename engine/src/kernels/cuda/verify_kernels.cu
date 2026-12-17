@@ -1639,18 +1639,23 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 }
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
-                                   uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
+                                   uint4* __restrict__ dst, long long per, int cap,
+                                   const unsigned long long* __restrict__ dst2) {
+    const int32_t raw_n = *n;
+    const long long cnt = raw_n <= 0 ? 0 : (raw_n < cap ? (long long) raw_n : (long long) cap);
+    const long long total = cnt * per;
     long long kd = -1;
+    const uint4* s = nullptr;
     uint4* d = nullptr;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
         const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
+        if (k != kd) {   // the blob's source & target, read once per blob a thread visits
             kd = k;
+            s = (const uint4*) src[k];
             d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
         }
-        d[off] = ((const uint4*) src[k])[off];
+        if (s != nullptr) d[off] = s[off];
     }
 }
 
@@ -1763,7 +1768,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), cap, dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
@@ -4972,13 +4977,21 @@ __global__ void wait_copy_rows_kernel(const volatile uint32_t* flag, uint32_t va
 }
 __global__ void wait_fetch_blobs_kernel(const volatile uint32_t* flag, uint32_t value,
                                         const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
-                                        uint4* __restrict__ dst, long long per) {
+                                        uint4* __restrict__ dst, long long per, int cap) {
     block_wait_flag_ge(flag, value);
-    const long long total = (long long) *n * per;   // fetch_blobs_kernel from here on
+    const int32_t raw_n = *n;
+    const long long cnt = raw_n <= 0 ? 0 : (raw_n < cap ? (long long) raw_n : (long long) cap);
+    const long long total = cnt * per;   // fetch_blobs_kernel from here on
+    long long kd = -1;
+    const uint4* s = nullptr;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
         const long long k = i / per, off = i - k * per;
-        dst[i] = ((const uint4*) src[k])[off];
+        if (k != kd) {
+            kd = k;
+            s = (const uint4*) src[k];
+        }
+        if (s != nullptr) dst[i] = s[off];
     }
 }
 }  // namespace
@@ -5008,7 +5021,7 @@ void wait_fetch_blobs(const uint32_t* flag, uint32_t value, const unsigned long 
     if (cap <= 0) { wait_flag_ge(flag, value, stream); return; }
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "wait_fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
     wait_fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(flag, value, src, n, (uint4*) dst,
-                                                                      (long long) (blob_bytes / 16));
+                                                                      (long long) (blob_bytes / 16), cap);
     check("wait_fetch_blobs");
 }
 
