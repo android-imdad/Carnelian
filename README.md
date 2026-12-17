@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/carnelian-hero-v0.2.32.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.32" width="100%" />
+  <img src="docs/assets/carnelian-hero-v0.2.32.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.33" width="100%" />
 </p>
 
 <p align="center">
@@ -12,10 +12,15 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.4`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.32` / engine `0.1.82`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.5`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.33` / engine `0.1.83`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.4</b> — UD-IQ4_XS NaN fix, upstream bit-exact parity &amp; kernel/LoRA hardening</summary>
+<summary><b>What's New in Carnelian 2026.12.5</b> — Upstream Strata v0.2.33 sync, Issue #16 fixes &amp; adversarial hardening</summary>
+
+- **`2026.12.5` (17 Dec 2026) — Sync to upstream Strata `v0.2.33` (engine `0.1.83`), Issue #16 fixes & adversarial hardening:**
+  - **Upstream `v0.2.33` merge (`3496df802`):** synced `4f07a6b18` (engine `0.1.83`), bringing upstream AMD one-engine main route (`QWEN4_HIP_MAIN_CLASSES`), per-class AMD DFlash2 support (`--spec 5` managed default on `gfx11`; custom `--spec 6` preserved via `user_args`), `--kv-grow`, and server/control improvements.
+  - **Issue #16 static-audit fixes & discrete `KFD_QUIET` (`5b98708e0`):** fixed `moe_fused_iq.cu` `nw_capped` host/device `nh_wpe` guard, `qsa_prompt_attn.cu` `S.alpha` / `prow` / `!GATE` UB, `verify_kernels.cu` blob fetch `cap` & null-guard clamping, `rdna_gr.cu` null-guarded `w4` loads, `prefill.cpp` `p1a_input` cleanup + `cudaStreamSynchronize` + `fz_staged` `rows_local`, `expert_source.cpp` `xstage_dev_` reset, `kv_stream.cu` miss-buffer bounds checks, opt-in Linux discrete `gfx11` `STRATA_KFD_QUIET=1`, and an RX 7900 XTX `OD_SCLK` / `sq_intr` troubleshooting note in `docs/RX7900XTX.md`.
+  - **Challenger hardening (`e1f097235`) & Issue #12 closure:** hardened `kv_stream.cu` (`atomicExch`), `generate.cpp` (CLI `q4s_wmma_share_auto_off` & multi-GPU `kfdq_exit` drain), `verify.cpp` (`WAIT_FUSE` `device_plan_` deadlock guard), `qsa_prompt_attn.cu` (`halo_kv`), `prefill.cpp` (RAII `FusedTlsGuard` & `lm_prepare` Loop guard), `moe_fused_iq.cu` (`STRATA_NH_Q4K=0` bisect switch), `rdna_mmvq.cu` (`aligned(2)` `ld32u`), and Qwen4 Control/Serve (`archs` / saved `strata_tier` propagation & CLI `--lora-scale` vs `user_args`). Live `UD-IQ4_XS` frozen-routing verification confirmed zero kernel error (`L39 rel_rms = 8.90e-3`). ([Details](docs/RX7900XTX.md#carnelian-2026125--sync-to-upstream-v0233-issue-16-fixes--hardening-17-december-2026))
 
 - **`2026.12.4` (16 Dec 2026) — Issue #12 `UD-IQ4_XS` NaN fix, upstream parity & adversarial hardening:**
   - **Issue #12 fixes (`56484b7ac`):** fixed `rdna_gr.cu` `q8_il` interleave write corruption causing `NaN` logits on `UD-IQ4_XS` / K-quants under `STRATA_HC_Q8=0` with `-DSTRATA_HIP_MMVQ_IL` (`0` differing words across `54.8M` verify entries, **0% speed impact**), made `STRATA_GFX11_DEFAULTS=0` & `STRATA_GFX11_WMMA_DEFAULTS=0` strictly match upstream `0.1.82` (**`max|Δ|=0.0000000`**), fixed `STRATA_PF_PIECE=8192` `kFF2`/`kFF` strides on `q4_lite`, and kept discrete RDNA3 `Q4_K` `down` out of lossy INT8 `native_expert_i8`.
@@ -133,7 +138,7 @@ All core `gfx1100` kernel flags are **on by default**. Point `"exe"` in your `st
 | **Flash-Next 125B** · DFlash2 *(best decode)* | `--kv int8 --kv-resident 32768 --vram-reserve-mib 768 --draft dflash2 --draft-model flash-next-dflash2-q4-q4sel.pack --draft-tap output --draft-fallback none --spec 6 --draft-cap 6 --spec-min-p 0 --draft-conf 0.50 --lookup-chain 3 --mtp-draft-vocab draft_vocab_en_agent.bin` | `STRATA_CPU_PARITY=1` *(parity build)*, `STRATA_PCIE_USAGE=1`, `STRATA_PCIE_KEEP=96` |
 | **Flash-Next 125B** · MTP *(best prefill)* | `--kv int8 --kv-resident 32768 --mtp rt --mtp-draft-vocab draft_vocab_en_agent.bin --spec 5 --spec-min-p 0.5 --lookup-chain 3` | Same + `STRATA_SPEC_CUM=0.5` |
 
-> **Guardrails:** Never set `STRATA_COPY_HIP_PRIO=1` or `STRATA_FUSE_HEAD_GR=1` (breaks perplexity). Keep `STRATA_SH_STREAM` and `STRATA_SIDE_MIXER` **off** on partial-residency Flash-Next (deadlocks doorbell spin graphs `#267`). Avoid `--kv q4_0` on Qwen4-35B `IQ3_S` (`-12.9%` decode; full 262K `int8` KV already fits with `5.2 GiB` free).
+> **Guardrails:** Never set `STRATA_COPY_HIP_PRIO=1` or `STRATA_FUSE_HEAD_GR=1` (breaks perplexity). Keep `STRATA_SH_STREAM` and `STRATA_SIDE_MIXER` **off** on partial-residency Flash-Next (deadlocks doorbell spin graphs `#267`). Avoid `--kv q4_0` on Qwen4-35B `IQ3_S` (`-12.9%` decode; full 262K `int8` KV already fits with `5.2 GiB` free). Upstream `v0.2.33` caps managed `gfx11` DFlash2 configs to `--spec 5` automatically; keep explicit `--spec 6 --draft-cap 6` in `"user_args"` if you prefer the wider manual window. For intermittent RX 7900 XTX `sq_intr` / KFD resets under heavy load, see the `OD_SCLK` & opt-in `STRATA_KFD_QUIET=1` note in [docs/RX7900XTX.md](docs/RX7900XTX.md).
 
 <details>
 <summary><b>Full Flash-Next env block, strict non-WMMA exact mode &amp; opt-in prefill</b></summary>
