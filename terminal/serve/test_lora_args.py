@@ -36,6 +36,37 @@ class LoraArgsTest(unittest.TestCase):
             server.lora_args({"lora": "/a", "lora_scale": 0.5}, ["--lora-scale", "0.8"]),
             ["--lora", "/a"],
         )
+        self.assertEqual(
+            server.lora_args({"lora": "/a", "lora_scale": 0.5}, ["--lora-scale=0.8"]),
+            ["--lora", "/a"],
+        )
+
+    def test_strip_lora_scale_args_handles_both_forms_and_user_args_override(self):
+        self.assertEqual(
+            server._strip_lora_scale_args(["--ctx", "4096", "--lora-scale", "0.5", "--kv", "int8"]),
+            ["--ctx", "4096", "--kv", "int8"],
+        )
+        self.assertEqual(
+            server._strip_lora_scale_args(["--ctx", "4096", "--lora-scale=0.5", "--kv", "int8"]),
+            ["--ctx", "4096", "--kv", "int8"],
+        )
+        self.assertEqual(
+            server._strip_lora_scale_args(["--lora-scale", "--kv", "int8"]),
+            ["--kv", "int8"],
+        )
+        cfg = {
+            "args": ["--ctx", "4096", "--lora-scale", "0.3"],
+            "user_args": ["--lora-scale=0.5", "--spec", "4"],
+            "lora": "/abs/a.gguf",
+        }
+        for key in ("args", "user_args"):
+            cfg[key] = server._strip_lora_scale_args(cfg[key])
+        cfg["lora_scale"] = 1.25
+        merged = server.user_args.merge(cfg["args"], server.user_args.capture(cfg))
+        merged += server.lora_args(cfg, merged)
+        self.assertEqual(merged.count("--lora-scale"), 1)
+        self.assertEqual(merged[merged.index("--lora-scale") + 1], "1.25")
+        self.assertIn("--spec", merged)
 
     def test_invalid_inputs_raise_value_error(self):
         with self.assertRaises(ValueError):

@@ -225,7 +225,7 @@ def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, mod
     return be in MAIN_DEFAULT_BACKENDS
 
 
-def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None, archs=None) -> bool:
     """Is the Qwen4 `.strata`-on-main-`strata` route active for this tier on this backend?  On a backend without a `strata-q4-lite` (everything but AMD: has_q4lite) always: STRATA_QWEN4_ON_MAIN=0 cannot
     send a tier to a program that is not there.  On AMD STRATA_QWEN4_ON_MAIN says it when it is set (1/true/on/yes: yes, 0/false/off/no: no), unset the rule main_route_default decides (False: `strata-q4-lite`).
     ONE exception, on a backend without q4-lite: a SAVED run config that still names `strata-q4-lite` (saved_route_env marks it, SAVED_Q4LITE_ENV) keeps running there as saved until the move to the main route
@@ -235,10 +235,10 @@ def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=Non
     forced = qwen4_on_main_forced(env)
     if forced is not None:
         return forced
-    return main_route_default(build, backend, env=env, components=components)
+    return main_route_default(build, backend, env=env, components=components, archs=archs)
 
 
-def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None, archs=None) -> bool:
     """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  True for every tier on CUDA and SYCL (one engine, owner decision
     2026-12-14: those packages hold no `strata-q4-lite`; the several-requests choice reaches the main route's batch slots there, or is withheld on Intel).  On AMD (hip) the switch STRATA_QWEN4_ON_MAIN=1 puts a tier on the main
     route, otherwise `strata-q4-lite` keeps it; a run of several requests stays on `strata-q4-lite` there (not measured on the main route).  A Mac is not here: uses_metal_converter.
@@ -255,13 +255,13 @@ def uses_main_converter(build=None, backend=None, *, env: dict | None = None, co
             par = 1
         if par > 1 and be not in MAIN_PARALLEL_BACKENDS:
             return False
-    return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be)
+    return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be, archs=archs)
 
 
-def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> str:
+def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None, archs=None) -> str:
     """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`).  The route rule's inputs (vram_gib, ctx, model_bytes, ram_gib) are
     uses_main_converter's."""
-    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures):
+    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures, archs=archs):
         return GGUF_PROGRAM
     if build in BUILDS and saved_q4lite(env) and str(backend or "cuda").strip().lower() in MAIN_BACKENDS:
         return STRATA_PROGRAM                                  # a saved config that still names strata-q4-lite (not moved yet): the program it was written for
@@ -398,9 +398,9 @@ def default_build_for(backend=None, components=None) -> str:
     return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
 
 
-def uses_standalone_host(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
+def uses_standalone_host(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, archs=None) -> bool:
     """Does this build run on the standalone `strata-q4-lite` (a .strata tier on AMD, the only backend that still has it: Q4LITE_BACKENDS)?  False for the GGUF build, for every build on cuda / sycl / metal, and for tiers running on main `strata`."""
-    return program_for(build, backend, env=env, components=components, parallel=parallel) == STRATA_PROGRAM
+    return program_for(build, backend, env=env, components=components, parallel=parallel, archs=archs) == STRATA_PROGRAM
 
 
 def uses_metal_converter(build=None, backend=None) -> bool:
@@ -755,7 +755,8 @@ def halo_q4_env_on(env: dict | None = None) -> bool:
 def _hip_archs_detected(archs=None) -> list[str]:
     """HIP GPU architectures visible on this PC (normalized to base `gfxNNNN`). Never raises."""
     if archs is not None:
-        return [str(a).strip().lower().split(":", 1)[0] for a in archs if str(a).strip()]
+        items = [archs] if isinstance(archs, str) else archs
+        return [str(a).strip().lower().split(":", 1)[0] for a in items if str(a).strip()]
     try:
         from strata_control import engine_component as ec
         found = ec.hip_archs_present()
@@ -1314,7 +1315,7 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
         return False
     from strata_control import drafting, engine_component as ec, shape_engine
     be = str(backend or "cuda").strip().lower()
-    program = program_for(build, be, components=components)
+    program = program_for(build, be, components=components, archs=archs)
     is_strata = program == STRATA_PROGRAM
     if not drafting.qwen4_arch_ok(be, archs, strata_tier=is_strata):
         return False

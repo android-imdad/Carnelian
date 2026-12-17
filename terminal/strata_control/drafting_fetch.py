@@ -70,12 +70,12 @@ def offline_files_note(data_dir: str | Path | None, *, tuned: bool = False, vari
 
 
 def plan(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, model_name: str | None = None, backend: str | None = None, archs=None,
-         args: list | None = None, vram_mib: float | None = None) -> dict:
+         args: list | None = None, vram_mib: float | None = None, strata_tier: bool | None = None) -> dict:
     """What fetching would do, in numbers and words. ``gb`` is 0 when the drafter is already here. ``engine``: the installed engine program (None: not known); ``vram_gb`` is
     the graphics memory DFlash2 alone takes on this computer (0.72 with the Q4_0 selector, which the engine reads and setup makes, else 0.89) and ``selq4`` says which.
     For a set with a tuned drafter (drafting.SET_DEFAULTS) the download is that 0.34 GB file, and it counts as missing until it is here."""
     if drafting.is_qwen4_model(model_name, args=args):
-        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend, archs=archs) if strata_tier is None else strata_tier
         ready = drafting.qwen4_pack_ready(data_dir, engine, strata_tier=tier)
         gb = 0.0 if ready else drafting.QWEN4_DOWNLOAD_GB
         vram = drafting.qwen4_vram_gb(data_dir, engine, strata_tier=tier)
@@ -508,13 +508,13 @@ def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, canc
 
 def ensure_for(data_dir: str | Path, *, model_name: str | None, backend: str | None, progress: Progress | None = None,
                cancel: threading.Event | None = None, feed: str | None = None, throttle: bool = False, archs=None, args: list | None = None,
-               vram_mib: float | None = None) -> Path | None:
+               vram_mib: float | None = None, strata_tier: bool | None = None) -> Path | None:
     """The drafter a set should start with, fetched if needed: the tuned pack where the set has one (drafting.SET_DEFAULTS), else, or when the tuned one cannot be had, the
     stock drafter (ensure). For such a set: None when nothing could be fetched because the network did not answer (the MTP runs: silent for the caller); DraftingError for a
     real fault (a safety check that failed, an interrupted download). A set with no tuned entry gets ensure() unchanged."""
     if drafting.is_qwen4_model(model_name, args=args):
-        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
-        exe = drafting.installed_qwen4_engine_exe(model_name, backend)
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend, archs=archs) if strata_tier is None else strata_tier
+        exe = drafting.installed_qwen4_engine_exe(model_name, backend, archs=archs, strata_tier=tier)
         return ensure_qwen4(data_dir, progress=progress, cancel=cancel, engine=exe, strata_tier=tier)
     if drafting.tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib):
         tuned_error: DraftingError | None = None

@@ -3361,6 +3361,13 @@ inline bool nh_iqd_enabled() {
     }();
     return on;
 }
+inline bool nh_q4k_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NH_Q4K");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
 bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
@@ -3369,7 +3376,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
-    if (t == T_Q4_K && D_ROWS_K % 256 == 0) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): Q4_K down when n_ff % 256 == 0 (q4_lite)
+    if (t == T_Q4_K && D_ROWS_K % 256 == 0) return nh_q4k_enabled() && d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): Q4_K down when n_ff % 256 == 0 (q4_lite; STRATA_NH_Q4K=0 disables)
     if ((iq_down_format(t) || t == T_IQ4_XS) && D_ROWS_K % 256 == 0) return nh_iqd_enabled() && d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2, STRATA_NH_IQD=1): IQ2/IQ3/IQ4_XS down when n_ff % 256 == 0 (GSQ-RCO q4_lite)
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
 #else
@@ -3873,7 +3880,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                      ((d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K ||
+                      (((d_type == T_Q4_K && nh_q4k_enabled()) || d_type == T_Q5_K || d_type == T_Q6_K ||
                         ((iq_down_format(d_type) || d_type == T_IQ4_XS) && nh_iqd_enabled())) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else

@@ -230,18 +230,19 @@ def _inputs(a) -> dict:
         slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel)   # the drafter is fetched before the start
     is_q4 = drafting.is_qwen4_model(model_name, a.family, args=args, cfg=cfg)
     if is_q4:
-        tier = drafting.is_qwen4_strata_tier(model_name, args=args, cfg=cfg, backend=backend)
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, cfg=cfg, backend=backend, archs=archs)
         mtp_here = True if cfg.get("qwen4_mtp") else (False if cfg else None)
         blocked = (drafting.request_count(args, parallel) > 1) if tier else drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend)
-        eng = drafting.installed_qwen4_engine_exe(model_name, backend)
+        eng = drafting.installed_qwen4_engine_exe(model_name, backend, archs=archs, strata_tier=tier)
     else:
+        tier = None
         mtp_here = drafting.mtp_ready(args) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts)
         eng = None
     return {"mode": mode, "klass": drafting.card_class(archs), "model_name": model_name, "family": a.family, "data_dir": data,
             "backend": backend, "archs": archs, "mtp_here": mtp_here,
             "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
-            "blocked": blocked, "engine": eng,
+            "blocked": blocked, "engine": eng, "strata_tier": tier,
             "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
             "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
                                                                           len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
@@ -437,15 +438,15 @@ def run(a) -> int:
     if a.drafting_command == "plan":
         decision = drafting.decide(**want, **sig)
         if is_q4:
-            support = drafting.qwen4_hardware_support(want["backend"], want["archs"], want["model_name"], engine=want.get("engine"))
+            support = drafting.qwen4_hardware_support(want["backend"], want["archs"], want["model_name"], engine=want.get("engine"), strata_tier=want.get("strata_tier"))
             plan_exe = want.get("engine")
         else:
             support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
             plan_exe = drafting.installed_engine_exe(want["backend"])
         # serves: this computer's engine can run DFlash2 (the build has the code and the card is one it is made for); the app offers the choice only then
-        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb(a) if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
+        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], strata_tier=want.get("strata_tier"), **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb(a) if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
-                  "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
+                  "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), strata_tier=want.get("strata_tier"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
         if result["split"]:                                # the Terminal's words for the same plan (runner.drafting_plan_line)
             from strata_control import split_engine as SE
@@ -475,7 +476,7 @@ def run(a) -> int:
 
     try:
         out = drafting_fetch.ensure_for(folder, model_name=want["model_name"], backend=want["backend"], progress=show, archs=want["archs"],
-                                        throttle=bool(getattr(a, "throttle", False)), **sig)
+                                        throttle=bool(getattr(a, "throttle", False)), strata_tier=want.get("strata_tier"), **sig)
         if out is None and getattr(a, "throttle", False):    # a load the person did not ask the drafter for: the feed was not reachable (or asked a short while ago): the model starts as it is, nothing is said
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "event": "result", "pack": None, "skipped": True}, ensure_ascii=False))

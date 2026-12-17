@@ -2622,11 +2622,14 @@ class Runner:
         if str(backend or "").lower() == "cuda" and drafting.request_count(args, int(self.s.parallel or 0)) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
             sig = self.drafting_signals(cfg, {"backend": backend, "archs": archs})
             slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig["vram_mib"], args=sig["args"], slots=int(self.s.parallel or 0), split=split)   # the drafter is fetched before the start (ensure_drafter)
+        is_q4 = drafting.is_qwen4_model(name, self.s.family, args=args, cfg=cfg)
+        q4_tier = drafting.is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend, archs=archs) if is_q4 else None
         return {"mode": mode, "klass": drafting.card_class(archs), "model_name": name, "family": self.s.family,
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
+                "strata_tier": q4_tier,
                 "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
                 "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
 
@@ -2688,9 +2691,9 @@ class Runner:
                 self.emit("model", f"{step} {done / 1e9:.2f} of {total / 1e9:.2f} GB" if total > 1 and done < total else step,
                           100.0 * done / total if total > 0 else None)
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
-                                            archs=want["archs"], **sig)
+                                            archs=want["archs"], strata_tier=want.get("strata_tier"), **sig)
             ready_now = (
-                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=want.get("strata_tier") if want.get("strata_tier") is not None else drafting.is_qwen4_strata_tier(want["model_name"], args=sig.get("args"), cfg=cfg, backend=want["backend"], archs=want["archs"]))
                 if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
             )
             if ready_now:

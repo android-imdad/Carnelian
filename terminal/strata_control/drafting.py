@@ -954,7 +954,7 @@ def is_qwen4_model(model_name: str | None = None, family: str | None = None, *,
 
 
 def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | None = None,
-                         cfg: dict[str, Any] | None = None, backend: str | None = None) -> bool:
+                         cfg: dict[str, Any] | None = None, backend: str | None = None, archs: Any = None) -> bool:
     """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on AMD, or a saved NVIDIA / Intel config that still names it and is not moved yet)?"""
     try:
         from strata_control import qwen4_family
@@ -968,7 +968,14 @@ def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | Non
         build = qwen4_family.build_of_model_name(model_name or (cfg or {}).get("model_name"))
         if not build and args:
             build = qwen4_family.build_of_file(_flag_value(args, "--model") or _flag_value(args, "--native"))
-        return bool(build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, be, **({"env": qwen4_family.saved_route_env(cfg, args)} if isinstance(cfg, dict) and qwen4_family.saved_route_env(cfg, args) else {})))
+        kw: dict[str, Any] = {}
+        if isinstance(cfg, dict):
+            saved_env = qwen4_family.saved_route_env(cfg, args)
+            if saved_env:
+                kw["env"] = saved_env
+        if archs is not None:
+            kw["archs"] = archs
+        return bool(build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, be, **kw))
     except Exception:                                    # noqa: BLE001
         return False
 
@@ -1100,13 +1107,19 @@ def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None, *, strata_tie
 
 
 def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | None = None,
-                               components: str | Path | None = None) -> Path | None:
+                               components: str | Path | None = None, *, archs: Any = None,
+                               strata_tier: bool | None = None) -> Path | None:
     """The installed Qwen4 engine binary (`strata-q4-lite` for .strata tiers on CUDA/HIP, `strata` for GGUF builds), or None."""
     try:
         from strata_control import engine_component as ec, qwen4_family, shape_engine
         be = str(backend or detect_hardware()[0] or "cuda").strip().lower()
         build = qwen4_family.build_of_model_name(model_name) or qwen4_family.default_build_for(be, components)
-        program = qwen4_family.program_for(build, be)
+        if strata_tier is True:
+            program = qwen4_family.STRATA_PROGRAM
+        elif strata_tier is False:
+            program = qwen4_family.GGUF_PROGRAM
+        else:
+            program = qwen4_family.program_for(build, be, **({"archs": archs} if archs is not None else {}))
         have = shape_engine.installed(qwen4_family.SHAPE, components)
         if have:
             cand = ec.program_path(have[-1].exe, program)
@@ -1136,10 +1149,10 @@ QWEN4_METAL_CONF = 0.35
 def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
                            engine: str | os.PathLike[str] | None = None, strata_tier: bool | None = None) -> Support:
     """Can this computer run Qwen4 DFlash2, and what was measured on this card? NVIDIA CUDA sm_75+, Intel Arc SYCL, or AMD HIP (GGUF) with a capable engine."""
-    tier = is_qwen4_strata_tier(model_name, backend=backend) if strata_tier is None else strata_tier
+    tier = is_qwen4_strata_tier(model_name, backend=backend, archs=archs) if strata_tier is None else strata_tier
     if not qwen4_arch_ok(backend, archs, strata_tier=tier):
         return Support(False, "none", "")
-    exe = installed_qwen4_engine_exe(model_name, backend) if engine is None else engine
+    exe = installed_qwen4_engine_exe(model_name, backend, archs=archs, strata_tier=tier) if engine is None else engine
     if exe is not None and not engine_reads_qwen4_dflash2(exe, strata_tier=tier):
         return Support(False, "none", "")
     if str(backend or "").strip().lower() == "metal":
@@ -2191,7 +2204,8 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
 
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
-              pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> str:
+              pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None,
+              strata_tier: bool | None = None) -> str:
     """The drafter the choice means for this model on this computer, before anything is looked up on disk: ``dflash2``, ``mtp`` or ``off``. Auto is DFlash2 wherever
     the engine has it (DFLASH2_BACKENDS) and the model is one it was made for, the MTP everywhere else and for a set whose entry in SET_DEFAULTS says MTP; DFlash2 asked for by name
     where it cannot run is MTP. Auto is also the MTP on a canonical pack (#7090; ``canonical`` says so for a pack that is not built yet, None reads ``--pack`` in ``args``):
@@ -2206,7 +2220,7 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     if pack is None and is_qwen4_model(model_name, family, args=args):
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
-        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend, archs=archs) if strata_tier is None else strata_tier
         if sycl_tier_df2_unflagged(backend, engine, tier):
             return "off" if qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"      # Intel Arc tier whose engine has no DFlash2-alone flags: what Auto starts (QWEN4_SYCL_TIER_DF2)
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs, strata_tier=tier)
@@ -2232,7 +2246,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
 def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
            backend: str | None = None, archs: Any = None, mtp_here: bool | None = None, blocked: bool = False, vocab_here: bool = True,
            args: list[Any] | None = None, vram_mib: float | None = None, slots_none: bool = False, pack: str | Path | None = None,
-           mtp_dropped: bool = False, tap: str | None = None, engine: str | os.PathLike[str] | None = None) -> Decision:
+           mtp_dropped: bool = False, tap: str | None = None, engine: str | os.PathLike[str] | None = None,
+           strata_tier: bool | None = None) -> Decision:
     """The drafter a start uses. Never raises. ``slots_none`` (slots_draft_nothing of the start's arguments and request count; False when the caller cannot know it): the reason for a
     DFlash2 that is not available here is NONE_IN_SLOTS instead of NOT_HERE, so the plan says what the server says. One drafter, never two. A choice that cannot be applied becomes the other drafter when that one is on this computer,
     else none, with a note in plain words. ``mtp_here`` says whether the MTP layer is on disk (None: not known, taken as there), ``blocked`` that this start is a layer
@@ -2251,7 +2266,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
-        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend, archs=archs) if strata_tier is None else strata_tier
         if sycl_tier_df2_unflagged(backend, engine, tier):
             if qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", QWEN4_SYCL_TIER_DF2_PLAIN)
@@ -2310,23 +2325,24 @@ MTP_OFFLINE_NOTE = "There is no internet connection, so the draft layer can't be
 
 def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
                       archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None, pack: str | Path | None = None,
-                      **_ignored: Any) -> bool:
+                      strata_tier: bool | None = None, **_ignored: Any) -> bool:
     """The choice means DFlash2 on this model and computer (named, or Auto where the engine has it; ``pack``: or the run config names its own drafter file): the model
     then starts with one request at a time, because the engine's request slots (``--batch``, which Strata fills in by itself on a card with room) are not filled in
     beside it. A number of requests the person chose stays as they chose it: with DFlash2 named the start runs DFlash2 with that many (a drafter per request), with Auto
     it loads the MTP and says so; the callers check that."""
-    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack) == "dflash2"
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack, strata_tier=strata_tier) == "dflash2"
 
 
 def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
                      backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
-                     pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None, **_ignored: Any) -> bool:
+                     pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None,
+                     strata_tier: bool | None = None, **_ignored: Any) -> bool:
     """Would this choice use DFlash2, is the Q4_0 pack here, and is the converted pack (Q4_0 selector) not made yet? (Then setup / Load makes it, locally, once.)
     False for a run config that names its own pack: the conversion is the pinned pack's, and a custom file is used as it is."""
     if pack is not None:
         return False
     if is_qwen4_model(model_name, family, args=args):
-        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine) == "dflash2"
+        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine, strata_tier=strata_tier) == "dflash2"
                 and bool(data_dir) and qwen4_pack_ok(data_dir) and not qwen4_converted_ok(data_dir))
     return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and bool(data_dir) and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
@@ -2334,14 +2350,15 @@ def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None 
 
 def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
-               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None, **_ignored: Any) -> bool:
+               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None,
+               strata_tier: bool | None = None, **_ignored: Any) -> bool:
     """Would this choice use the DFlash2 drafter if its file were here, and is it not here yet? (Then it is fetched before the start, once.)  Never for a run config
     that names its own pack: the person supplies that file, nothing is fetched for it (a missing one is said by the start's own line, not downloaded over)."""
     if pack is not None:
         return False
     if is_qwen4_model(model_name, family, args=args):
-        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
-        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine) == "dflash2"
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend, archs=archs) if strata_tier is None else strata_tier
+        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine, strata_tier=tier) == "dflash2"
                 and not qwen4_pack_ready(data_dir, engine, strata_tier=tier))
     return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and not drafter_ready(data_dir, model_name, backend)
 
@@ -2559,7 +2576,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
         if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
-            tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend)
+            tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend, archs=archs)
             if sycl_tier_df2_unflagged(backend, engine, tier):          # Intel Arc: no --draft-fallback / --mtp-draft-vocab in this engine: what Auto starts, and the person is told
                 cfg["args"] = strip_draft_flags(args)
                 if qwen4_auto_plain(backend, name, vram_mib):
@@ -2579,7 +2596,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
             decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
-                              args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
+                              args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine,
+                              strata_tier=tier)
             if decision.drafter == "dflash2" and data is not None:
                 pack = qwen4_pack_path(data, engine, strata_tier=tier)
                 base = strip_mtp_flags(clean_args)

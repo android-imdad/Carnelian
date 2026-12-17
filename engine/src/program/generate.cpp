@@ -527,7 +527,7 @@ static bool q4s_pack_has_sk(const std::string& pack) {
 }
 static void q4s_wmma_share_auto_off(const std::string& pack) {
     const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
-    if (sh == nullptr || std::strcmp(sh, "auto") != 0) return;
+    if (sh != nullptr && sh[0] != '\0' && std::strcmp(sh, "auto") != 0) return;
     const char* wm = std::getenv("STRATA_Q4S_WMMA");
     const char* ex = std::getenv("STRATA_Q4S_EXACT");
     if ((wm != nullptr && wm[0] == '0') || (ex != nullptr && ex[0] != '\0' && ex[0] != '0')) return;
@@ -651,8 +651,16 @@ void handler(int sig) {
         struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
         auto sh = std::make_shared<Shared>();
         std::thread([sh] {   // may never return on a GPU that hangs: the wait below is bounded, the process ends anyway
-            (void) cudaSetDevice(g_dev);
-            const bool ok = cudaDeviceSynchronize() == cudaSuccess;
+            int ndev = 0;
+            bool ok = true;
+            if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 1) {
+                for (int d = 0; d < ndev; ++d) {
+                    if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) ok = false;
+                }
+            } else {
+                (void) cudaSetDevice(g_dev);
+                ok = cudaDeviceSynchronize() == cudaSuccess;
+            }
             std::lock_guard<std::mutex> lk(sh->mu);
             sh->done = true;
             sh->ok = ok;

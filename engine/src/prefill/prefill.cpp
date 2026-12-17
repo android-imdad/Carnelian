@@ -7464,6 +7464,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                        struct FusedTlsGuard {
+                            bool clear_rot, clear_p1a;
+                            ~FusedTlsGuard() {
+                                if (clear_rot) fused::set_down_rotation(false, nullptr);
+                                if (clear_p1a) fused::p1a_input(nullptr, 0);
+                            }
+                        } fused_tls_guard{fused_nat && had_d, fused_nat && !fp4_nat && !fp8_nat};
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
@@ -7577,8 +7584,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 give_back(consumed);
                             }
                         }
-                        if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(nullptr, 0);
+                        if (fused_nat && had_d) { fused::set_down_rotation(false, nullptr); fused_tls_guard.clear_rot = false; }
+                        if (fused_nat && !fp4_nat && !fp8_nat) { fused::p1a_input(nullptr, 0); fused_tls_guard.clear_p1a = false; }
                         if (fused_nat && fused::p1a_wanted()) p1a_report(lay.fmt, (size_t) l, p1a_layer);
                     } else {
                         // group the (token, k) pairs by expert on the host
@@ -11032,6 +11039,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
     if (kva_config().on) { why = "STRATA_KVA is on"; return 0; }
     if (strata::kernels::lora_adapter().loaded()) { why = "a LoRA adapter is loaded"; return 0; }
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) { why = "a Loop adapter is loaded"; return 0; }
+#endif
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
     if (force_chunk_ > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }   // (left set for run_impl)
 #if STRATA_EXPERT_NIBBLE_BUILT   // the 4-bit expert slots (STRATA_EXPERT_NIBBLE) are gathered for MMQ only by run_impl

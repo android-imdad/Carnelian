@@ -112,7 +112,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 const int idx = atomicAdd(&s_nmiss, 1);
                 if (idx < (int) m.n_slots) m.miss_block[idx] = b;
-                else m.page_table[b] = -1;
+                else atomicExch(&m.page_table[b], -1);
             }
         }
     }
@@ -349,7 +349,7 @@ __device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoc
     } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
         const int idx = atomicAdd(&s_nmiss, 1);
         if (idx < (int) m.n_slots) m.miss_block[idx] = b;
-        else m.page_table[b] = -1;
+        else atomicExch(&m.page_table[b], -1);
     }
 }
 

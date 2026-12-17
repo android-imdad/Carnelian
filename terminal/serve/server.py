@@ -4040,9 +4040,25 @@ def lora_args(cfg: dict, existing_args: list[str]) -> list[str]:
     if lscale is not None:
         if isinstance(lscale, bool) or not isinstance(lscale, (int, float)) or not math.isfinite(lscale):
             raise ValueError(f'"lora_scale" must be a finite number, not {lscale!r}')
-        if "--lora-scale" not in existing_args:
+        has_scale = any(a == "--lora-scale" or (isinstance(a, str) and a.startswith("--lora-scale=")) for a in existing_args)
+        if not has_scale:
             out.extend(["--lora-scale", f"{float(lscale):g}"])
     return out
+
+
+def _strip_lora_scale_args(raw_args: list) -> list:
+    cleaned = []
+    i_arg = 0
+    while i_arg < len(raw_args):
+        if raw_args[i_arg] == "--lora-scale":
+            i_arg += 2 if i_arg + 1 < len(raw_args) and not str(raw_args[i_arg + 1]).startswith("--") else 1
+            continue
+        if isinstance(raw_args[i_arg], str) and raw_args[i_arg].startswith("--lora-scale="):
+            i_arg += 1
+            continue
+        cleaned.append(raw_args[i_arg])
+        i_arg += 1
+    return cleaned
 
 
 def apply_ready_timeout(cfg: dict) -> None:
@@ -10194,21 +10210,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.lora_scale is not None:
         if not math.isfinite(a.lora_scale):
             ap.error("--lora-scale must be a finite number")
-        # Override any --lora-scale already present in saved engine args so CLI --lora-scale always takes effect.
-        if isinstance(cfg.get("args"), list):
-            cleaned_args = []
-            i_arg = 0
-            raw_args = cfg["args"]
-            while i_arg < len(raw_args):
-                if raw_args[i_arg] == "--lora-scale":
-                    i_arg += 2
-                    continue
-                if isinstance(raw_args[i_arg], str) and raw_args[i_arg].startswith("--lora-scale="):
-                    i_arg += 1
-                    continue
-                cleaned_args.append(raw_args[i_arg])
-                i_arg += 1
-            cfg["args"] = cleaned_args
+        # Override any --lora-scale already present in saved engine args or user_args so CLI --lora-scale always takes effect.
+        for key in ("args", "user_args"):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _strip_lora_scale_args(cfg[key])
         cfg["lora_scale"] = a.lora_scale
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):

@@ -4578,7 +4578,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (g_wait_fuse() && !device_plan_ && p_dst2 == nullptr)
                     wait_fetch_blobs(m_flagB_, ring, p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
                 else {
-                    if (g_wait_fuse()) wait_flag_ge(m_flagB_, ring, cs);
+                    if (g_wait_fuse() && !pcie_fork && !device_plan_ && m_bal_ == nullptr) wait_flag_ge(m_flagB_, ring, cs);
                     fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
                 }
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);

@@ -65,7 +65,8 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
-    return *reinterpret_cast<const uint32_t*>(p);
+    typedef uint32_t u32a __attribute__((aligned(2)));
+    return *reinterpret_cast<const u32a*>(p);
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {

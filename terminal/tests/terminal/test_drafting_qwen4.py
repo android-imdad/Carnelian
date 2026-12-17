@@ -142,6 +142,20 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                     self.assertFalse(qwen4_family.dflash2_ready("Compact", "hip", [arch], components=root / "none"), arch)
                 with mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: "1"}):
                     self.assertTrue(qwen4_family.dflash2_ready("Compact", "hip", [arch], components=root / "none"), arch)
+                # Explicit archs must drive hip_main_default even when local hardware detection finds none or mixed cards
+                from strata_control import engine_component as ec
+                with (
+                    mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: ""}, clear=False),
+                    mock.patch.object(ec, "hip_archs_present", return_value=[]),
+                    mock.patch.object(ec, "hip_archs_from_pci", return_value=[]),
+                ):
+                    self.assertTrue(qwen4_family.dflash2_ready("Compact", "hip", [arch], components=root / "none"), arch)
+                    self.assertTrue(qwen4_family.dflash2_ready("Compact", "hip", arch, components=root / "none"), arch)
+                with (
+                    mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: ""}, clear=False),
+                    mock.patch.object(ec, "hip_archs_present", return_value=["gfx906", arch]),
+                ):
+                    self.assertTrue(qwen4_family.dflash2_ready("Compact", "hip", [arch], components=root / "none"), arch)
                 sup_hip = drafting.qwen4_hardware_support("hip", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
                 self.assertTrue(sup_hip.can_run, arch)
                 self.assertEqual(sup_hip.level, "tested", arch)
@@ -494,6 +508,94 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertNotIn("--draft-model", argv_s)
             self.assertIn("--mtp", argv_s)
             self.assertEqual(argv_s[argv_s.index("--mtp") + 1], str(mtp_s))
+
+            # 4. Saved HIP standalone strata-q4-lite config keeps strata_tier=True (refuses DFlash2 even on gfx1100),
+            #    while saved HIP main-route config keeps strata_tier=False (allows DFlash2 even when STRATA_QWEN4_ON_MAIN=0)
+            q4_hip_df2 = _write_fake_q4lite_exe(root / "hip_q4_df2", with_dflash2=True)
+            cfg_saved_q4lite = {
+                "exe": "component:strata-q4-lite/strata-q4-lite",
+                "arch": qwen4_family.ARCH,
+                "backend": "hip",
+                "model_name": "qwen4-35b-a3b-compact",
+                "args": ["--model", str(model_s), "--ple-gguf", str(ple_s), "--max-ctx", "131072", "--kv", "int8"],
+                "qwen4_mtp": str(mtp_s),
+                "drafting": "dflash2",
+            }
+            with mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: ""}, clear=False):
+                dec_q4 = drafting.apply(
+                    dict(cfg_saved_q4lite),
+                    data_dir=data_dir,
+                    backend="hip",
+                    archs=["gfx1100"],
+                    engine=q4_hip_df2,
+                )
+            self.assertEqual(dec_q4.drafter, "mtp")
+            self.assertEqual(dec_q4.note, drafting.NOT_THIS_CARD)
+
+            main_dir = m_dir / qwen4_family.MAIN_SUBDIR / "compact"
+            main_dir.mkdir(parents=True, exist_ok=True)
+            main_gguf = main_dir / "Qwen4-35B-A3B-Compact.gguf"
+            main_gguf.write_bytes(b"stub")
+            cfg_saved_main = {
+                "exe": "component:strata-q4-lite",
+                "arch": qwen4_family.ARCH,
+                "backend": "hip",
+                "model_name": "qwen4-35b-a3b-compact",
+                "args": ["--pack", str(pack_dir), "--native", str(main_gguf), "--ple-gguf", str(ple_s), "--max-ctx", "131072", "--kv", "int8"],
+                "qwen4_mtp": str(mtp_rt),
+                "drafting": "dflash2",
+            }
+            with mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: "0"}, clear=False):
+                dec_main = drafting.apply(
+                    dict(cfg_saved_main),
+                    data_dir=data_dir,
+                    backend="hip",
+                    archs=["gfx1100"],
+                    engine=gguf_exe,
+                )
+            self.assertEqual(dec_main.drafter, "dflash2")
+            self.assertEqual(dec_main.note, "")
+
+            # drafting_cmd plan propagates saved-config strata_tier too
+            cfg_q4_file = root / "saved-hip-q4lite.json"
+            cfg_q4_file.write_text(json.dumps(cfg_saved_q4lite), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: ""}, clear=False),
+                mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1100"])),
+                mock.patch.object(drafting, "installed_qwen4_engine_exe", return_value=q4_hip_df2),
+                mock.patch("sys.stdout.write") as out_q4,
+            ):
+                buf_q4: list[str] = []
+                out_q4.side_effect = buf_q4.append
+                rc_q4 = drafting_cmd.run(SimpleNamespace(
+                    drafting_command="plan", data_dir=str(data_dir), config=str(cfg_q4_file),
+                    family=None, model=None, mode="dflash2", no_split=False, engines_unloading=False, output="json",
+                ))
+                self.assertEqual(rc_q4, 0)
+                parsed_q4 = json.loads("".join(buf_q4))
+                self.assertFalse(parsed_q4["serves"])
+                self.assertEqual(parsed_q4["drafter"], "mtp")
+                self.assertEqual(parsed_q4["note"], drafting.NOT_THIS_CARD)
+
+            cfg_main_file = root / "saved-hip-main.json"
+            cfg_main_file.write_text(json.dumps(cfg_saved_main), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {qwen4_family.QWEN4_ON_MAIN_ENV: "0"}, clear=False),
+                mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1100"])),
+                mock.patch.object(drafting, "installed_qwen4_engine_exe", return_value=gguf_exe),
+                mock.patch("sys.stdout.write") as out_main,
+            ):
+                buf_main: list[str] = []
+                out_main.side_effect = buf_main.append
+                rc_main = drafting_cmd.run(SimpleNamespace(
+                    drafting_command="plan", data_dir=str(data_dir), config=str(cfg_main_file),
+                    family=None, model=None, mode="dflash2", no_split=False, engines_unloading=False, output="json",
+                ))
+                self.assertEqual(rc_main, 0)
+                parsed_main = json.loads("".join(buf_main))
+                self.assertTrue(parsed_main["serves"])
+                self.assertEqual(parsed_main["drafter"], "dflash2")
+                self.assertEqual(parsed_main["note"], "")
 
 
 class Qwen4Dflash2ReasonTests(unittest.TestCase):

@@ -5638,7 +5638,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -5838,10 +5838,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
                     const int cb = ks * 16;
+                    const int prow = col < G ? col : 0;
                     wh8 ah, al;
 #pragma unroll
                     for (int i = 0; i < 16; ++i) {
-                        const float pv = (col < G ? S.p[col][cb + i] : 0.0f) * kPup;
+                        const float pv = (col < G ? S.p[prow][cb + i] : 0.0f) * kPup;
                         const _Float16 hi = (_Float16) pv;
                         ah[i] = hi;
                         al[i] = (_Float16) (pv - (float) hi);
@@ -5872,11 +5873,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
                     const int cb = ks * 16;
 #pragma unroll 1
                     for (int hb = 0; hb < 2; ++hb) {
+                        const int prow = col < G ? col : 0;
                         wh8 ah;
                         wh8 al;
 #pragma unroll
                         for (int i = 0; i < 16; ++i) {
-                            const float pv = (col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][hb][cb + i] * vup);
+                            const float pv = (col < G ? S.p[prow][cb + i] : 0.0f) * (S.vs[warp][hb][cb + i] * vup);
                             const _Float16 hi = (_Float16) pv;
                             ah[i] = hi;
                             if constexpr (SPLIT) al[i] = (_Float16) (pv - (float) hi);
