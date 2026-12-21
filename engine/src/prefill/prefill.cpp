@@ -5782,6 +5782,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             int mmq_dt = 42;
             bool no_peer = false;
             bool fused_only = false;
+            bool nvfp4_lora_block = false;
             bool fp8_supported = false;
             bool fused_nat = false;
             bool fused_l = false;
@@ -5816,10 +5817,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const bool fold_ok = r.had_block == 128 && ((r.mmq_gt == 145 && r.mmq_dt == 146) || (r.mmq_gt == 144 && r.mmq_dt == 144)) &&
                                  (!r.had_gu || m.Xr != nullptr);
             constexpr int kTypeNvfp4Pre = (int) strata::quant::Type::NVFP4;
-            const bool nvfp4_lora_block = has_md_lora && r.mmq_gt == kTypeNvfp4Pre && r.mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
+            r.nvfp4_lora_block = has_md_lora && r.mmq_gt == kTypeNvfp4Pre && r.mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
             r.fp8_supported = !has_md_lora && lay_arg.native && !r.had_gu && !r.had_d && !lay_arg.fmt[(size_t) l_arg].tail_off &&
                               fp8_mxf_prefill_wanted(r.mmq_gt, r.mmq_dt);
-            r.fused_nat = (r.use_mmq || r.fused_only) && stream_all && r.no_peer && lay_arg.native && !nvfp4_lora_block &&
+            r.fused_nat = (r.use_mmq || r.fused_only) && stream_all && r.no_peer && lay_arg.native && !r.nvfp4_lora_block &&
                           ((((!r.had_gu && !r.had_d) || fold_ok) && fused::native_supported(r.mmq_gt, r.mmq_dt)) || r.fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
             r.fused_l = ((r.use_mmq || r.fused_only) && stream_all && r.no_peer && !lay_arg.native && !has_md_lora && fused::enabled()) || r.fused_nat;
@@ -7448,6 +7449,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int mmq_dt = fused_plan.mmq_dt;
                     const bool no_peer = fused_plan.no_peer;
                     const bool fused_only = fused_plan.fused_only;
+                    const bool nvfp4_lora_block = fused_plan.nvfp4_lora_block;
                     const bool fp8_supported = fused_plan.fp8_supported;
                     const bool fused_nat = fused_plan.fused_nat;
                     const bool fused_l = fused_plan.fused_l;
