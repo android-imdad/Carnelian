@@ -40,6 +40,7 @@ static void clear_all_gfx11_vars() {
     for (const auto& kv : strata::core::gfx11_discrete_exact_env("gfx1100", false, true)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_wmma_env("gfx1100", false)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_parallel_env("gfx1100", 4, false)) unset_var(kv.first.c_str());
+    unset_var("STRATA_SPEC_COST");
     unset_var("STRATA_GFX11_DEFAULTS");
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
     unset_var("STRATA_DEFAULTS");

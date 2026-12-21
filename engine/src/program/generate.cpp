@@ -12201,8 +12201,28 @@ int main(int argc, char** argv) {
                     if (phys > 0 && mem->limit >= phys / 10 * 9) avail = mem->mem_available;
                 }
                 uint64_t budget = avail > keep ? avail - keep : 0;
-                if (const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
+                const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB");
+                if (cap != nullptr && cap[0] != '\0')
                     budget = std::min<uint64_t>(budget, (uint64_t) std::max(0LL, std::atoll(cap)) << 20);
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+                else {
+                    // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+                    // Cap the auto page-locked tier to 85% of that limit (mirrors upstream ncx_main.cu cc50e5915) so hipHostMalloc
+                    // does not hit the TTM ceiling or stall GTT on Linux AMD hosts.
+                    if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+                        unsigned long long pages = 0;
+                        if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0 && pages < (1ull << 48)) {
+                            const uint64_t ttm_cap = (uint64_t) (0.85 * (double) pages * 4096.0);
+                            if (budget > ttm_cap) {
+                                std::fprintf(stderr, "strata generate: Linux HIP TTM pages_limit: capping Q4S page-locked tier %.2f -> %.2f GiB\n",
+                                             (double) budget / 1073741824.0, (double) ttm_cap / 1073741824.0);
+                                budget = ttm_cap;
+                            }
+                        }
+                        std::fclose(tf);
+                    }
+                }
+#endif
                 std::vector<std::pair<int32_t, int32_t>> rest(profile.begin() + (ptrdiff_t) want, profile.end());
                 // then the coldest experts WITH a slot, about as many bytes as the prompt path will borrow (it lends the last
                 // slots, the profile's coldest): during a prompt their copies come from here by DMA, not from the mapped file
