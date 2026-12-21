@@ -532,6 +532,8 @@ private:
     float* bm_dummy_inj_ = nullptr;
     float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
     int64_t bm_attn_cap_ = 0;
+    int32_t* bm_ident_ = nullptr;        // dedicated batch-MTP attention id buffer (never clobbers solo ident_)
+    int64_t bm_ident_cap_ = 0;
     uint8_t* bm_xq_ = nullptr;           // batch-sized Q8_1 staging for M > 8 (R9700 fused batch MTP)
     // Opt-in STRATA_KQP_PARALLEL=1: Q8_0 copies of MTP's 3 HC weight pairs (~21 MiB) so draft_slots runs
     // single-pass fused_gr_q8_wide instead of 32 serial 8-token BF16 gr_down_v3 launches (100% lossless drafter).

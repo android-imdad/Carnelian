@@ -645,7 +645,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
     assert.equal(qwen4GgufBuildOf(name), b, name);
   }
   for (const name of ['Compact', 'Ultra', 'UD-Q5_K_M', 'Q8_0', '', null, 'ud-iq4_xs-x', 'qwen4-35b-a3b-iq4_xs']) assert.equal(isQwen4GgufBuild(name), false, String(name));
-  // the run config of each quant: its build, Loop ready on CUDA and Metal (not HIP yet), the draft layer, pictures and the int8 default
+  // the run config of each quant: its build, Loop ready on CUDA, HIP and Metal, the draft layer, pictures and the int8 default
   for (const b of pyBuilds) {
     const cfg = { ...q4Cfg, model_name: `qwen4-35b-a3b-${b.toLowerCase()}`, args: ['--native', b === 'UD-Q4_K_XL' ? '/m/trunk40.gguf' : `/m/trunk40-${b}.gguf`, '--ple-gguf', '/m/shard2.gguf'] };
     assert.equal(qwen4BuildOfConfig(cfg), b, b);
@@ -654,7 +654,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
       if (lib.src) assert.equal(lib.src(b), 'gguf', b);
       assert.equal(lib.ready(b, 'cuda'), true, `${b} Loop (2 steps) on CUDA`);
       assert.equal(lib.ready(b, 'metal'), true, `${b} Loop (2 steps) on Metal`);
-      assert.equal(lib.ready(b, 'hip'), false, `${b} Loop on HIP is coming`);
+      assert.equal(lib.ready(b, 'hip'), true, `${b} Loop (2 steps) on HIP`);
       assert.equal(lib.mtp(b, undefined, 'cuda'), true, b);
       assert.equal(lib.vision(b, undefined, 'cuda'), true, b);
       assert.equal(lib.kvd(b), 'int8', `${b}: int8 K/V by default`);

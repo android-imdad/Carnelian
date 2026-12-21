@@ -729,10 +729,24 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
+    bool head_bitplane_used_[2][strata::kernels::kVerifyLongT + 1] = {};       ///< per-(sel_long, T): exec_ ran vhead_bitplane_argmax into m_out_
+    bool head_split_used_[2][strata::kernels::kVerifyLongT + 1] = {};          ///< per-(sel_long, T): exec_ ran head_->run_verify_split()
+    bool head_nr_bitplane_used_[2][strata::kernels::kVerifyLongT + 1] = {};    ///< per-(sel_long, T): exec_nr_ ran vhead_bitplane_argmax
+    bool head_nr_split_used_[2][strata::kernels::kVerifyLongT + 1] = {};       ///< per-(sel_long, T): exec_nr_ ran head_->run_verify_split()
+    bool head_tree_bitplane_used_[2][strata::spec::TreePlan16::kMaxT + 1] = {};    ///< per-(sel_long, T): exec_tree_ ran vhead_bitplane_argmax
+    bool head_tree_split_used_[2][strata::spec::TreePlan16::kMaxT + 1] = {};       ///< per-(sel_long, T): exec_tree_ ran head_->run_verify_split()
+    bool head_tree_nr_bitplane_used_[2][strata::spec::TreePlan16::kMaxT + 1] = {}; ///< per-(sel_long, T): exec_tree_nr_ ran vhead_bitplane_argmax
+    bool head_tree_nr_split_used_[2][strata::spec::TreePlan16::kMaxT + 1] = {};    ///< per-(sel_long, T): exec_tree_nr_ ran head_->run_verify_split()
+    std::map<std::vector<int>, bool> batch_head_bitplane_used_;         ///< per-bkey (batch window): captured graph ran vhead_bitplane_argmax
+    std::map<std::vector<int>, bool> batch_head_split_used_;            ///< per-bkey (batch window): captured graph ran head_->run_verify_split()
+    std::vector<int> last_batch_key_;                                   ///< bkey of the last staged/launched batch window
+    bool last_head_bitplane_used_ = false;                              ///< latched from the exact graph launched for the current window
+    bool last_head_split_used_ = false;                                 ///< latched from the exact graph launched for the current window
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
+    int last_rec_split_ = -1;                                           ///< transient capture result from record_window(): -1 no head, 0 non-split, 1 split
     mutable bool bitplane_logits_materialized_ = false;                 ///< current window's head_logits_ already materialized from head_mixed_
-    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_[T]
+    void latch_batch_head_flags(const std::vector<int>& key);           ///< latch last_head_*_used_ from batch_head_*_used_[key]
+    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when bitplane was captured
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned* gr_sync_ = nullptr;          ///< STRATA_GR_FUSE: the window HC read's four counters (zeroed once)
@@ -766,6 +780,10 @@ private:
         cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
         bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool head_bitplane_used[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool head_split_used[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool head_nr_bitplane_used[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool head_nr_split_used[2][strata::kernels::kVerifyLongT + 1] = {};
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;

@@ -335,6 +335,38 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
                 self.assertNotIn("--draft", auto, build)
                 self.assertIn("--mtp", auto, build)
 
+    def test_explicit_dflash2_on_hip_preserves_flags_and_rejects_other_backends(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, pack_df2, mtp_rt, trunk, shard2, prof, pack_dir = self._seed(root)
+            exe = _write_fake_gguf_exe(root / "hip-engine", with_qwen4_df2=True)
+            base_args = qwen4_family.gguf_engine_args(
+                trunk, shard2, pack=pack_dir, profile=prof, ctx=32768, kv="int8", backend="hip"
+            )
+            cfg_hip = {
+                "exe": str(exe),
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s",
+                "backend": "hip",
+                "args": [*base_args, "--draft", "dflash2", "--draft-model", str(pack_df2)],
+                "qwen4_mtp": str(mtp_rt),
+                "qwen4_mtp_mode": "auto",
+                "drafting": "dflash2",
+            }
+            for be in ("hip", "HIP"):
+                c = dict(cfg_hip, backend=be, args=list(cfg_hip["args"]))
+                dec = drafting.apply(c, data_dir=data_dir, backend=be, engine=exe)
+                self.assertEqual((dec.asked, dec.drafter), ("dflash2", "dflash2"), be)
+                self.assertIn("--draft", c["args"], be)
+                self.assertEqual(c["args"][c["args"].index("--draft-model") + 1], str(pack_df2), be)
+            for be in ("metal", "sycl"):
+                c = dict(cfg_hip, backend=be, args=list(cfg_hip["args"]))
+                dec = drafting.apply(c, data_dir=data_dir, backend=be, engine=exe)
+                self.assertEqual((dec.asked, dec.drafter), ("dflash2", "mtp"), be)
+                self.assertEqual(dec.note, drafting.NOT_THIS_CARD, be)
+                self.assertNotIn("--draft", c["args"], be)
+                self.assertNotIn("--draft-model", c["args"], be)
+
 
 if __name__ == "__main__":
     unittest.main()

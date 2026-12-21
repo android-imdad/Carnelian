@@ -4946,9 +4946,9 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
         launch_router_plan(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), st,
                    logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
-    } else if (strata::core::r9700_q4_active()) {
+    } else if (strata::core::r9700_q4_active() && n_tok <= 64) {
         static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
-        if (vsort_mode > 0 && n_tok <= 64) {
+        if (vsort_mode > 0) {
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, vsort_mode);
         } else {

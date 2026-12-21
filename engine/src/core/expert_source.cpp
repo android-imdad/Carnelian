@@ -5907,7 +5907,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_PCIE_KEEP: this layer's fetches take the ring's next run of slots (from slot 0 again when it would
         // pass the end); fetch_dma copies to `staging` at the ring's stride
         unsigned long long stride = bb;
-        if (P.pcie_mode == 0 && P.ring_cap > 0 && fetches > 0) {
+        if (P.pcie_mode == 0 && P.ring_cap > 0 && fetches > 0 && fetches <= P.ring_cap) {
             int32_t base = P.ring_cur;
             if (base + fetches > P.ring_cap) base = 0;
             P.ring_cur = base + fetches;

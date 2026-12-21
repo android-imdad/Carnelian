@@ -9389,6 +9389,11 @@ int main(int argc, char** argv) {
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     const bool batch_mtp_off_explicit = batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] == '0';
     bool kqp_ring_batch_mtp = false;
+    static const bool batch_mtp_fused = [] {
+        const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        return strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch();
+    }();
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
     if (!batch_mtp_off_explicit && !batch_df2_wanted &&
         strata::core::kqp_parallel_or_amd_batch() && strata::core::kqp_parallel_spec_batch() &&
@@ -9558,6 +9563,12 @@ int main(int argc, char** argv) {
                                      "slots\n", o.batch, cap, n);
                 o.batch = n;
             }
+        }
+        if (o.batch > (int) strata::kernels::kBatchMaxSlots) {
+            std::fprintf(stderr, "strata generate: WARNING: --batch %d: at most %d slots are supported, so %d "
+                                 "slots\n", o.batch, (int) strata::kernels::kBatchMaxSlots,
+                         (int) strata::kernels::kBatchMaxSlots);
+            o.batch = (int) strata::kernels::kBatchMaxSlots;
         }
     }
     // --batch-groups auto: the pipeline needs one group per GPU stage to keep every card busy (4 x R9700, 8 clients:
@@ -10126,7 +10137,10 @@ int main(int argc, char** argv) {
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
         const int mtp_t = (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::kqp_parallel_or_amd_batch())
-                              ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kQsaAttnMaxSlots)
+                              ? std::min(std::max(o.batch, o.spec),
+                                         std::min({(int) strata::kernels::kQsaAttnMaxSlots,
+                                                   (int) strata::kernels::kFusedGrWideT,
+                                                   (int) strata::kernels::kVerifyMaxT}))
                               : (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::r9700_q4_active())
                               ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kVerifyNarrowT)
                               : (o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT));
@@ -10289,7 +10303,8 @@ int main(int argc, char** argv) {
         }
 #endif
         if (batch_mtp && !batch_df2_wanted) {
-            const bool kqp_slim_mtp = strata::core::kqp_parallel_or_amd_batch() && !piped_mtp && stages.empty() && !multi_gpu;
+            const bool kqp_slim_mtp = strata::core::kqp_parallel_or_amd_batch() && kqp_ring_batch_mtp && batch_mtp_fused &&
+                                      !piped_mtp && stages.empty() && !multi_gpu;
             const int64_t slot_mtp_win = kqp_slim_mtp && strata::core::kqp_parallel_mtp_ring() > 0
                                              ? strata::core::kqp_parallel_mtp_ring()
                                              : o.mtp_window;
@@ -10303,6 +10318,7 @@ int main(int argc, char** argv) {
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
                 if (piped_mtp) d->set_force_capture(true);
                 if (kqp_slim_mtp) d->set_kv_only_slot(true);
+                else if (strata::core::kqp_parallel_or_amd_batch()) d->enable_cell_floor(true);
                 d->set_hnorm_per_stream(o.mtp_hnorm_stream);
                 d->set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
@@ -21032,6 +21048,7 @@ int main(int argc, char** argv) {
                     if (!mtp.idle(e)) return false;
                     strata::core::qsa_state_zero(slot_mtp[(size_t) b]->kv_state_rw(), draft_geometry, mtp.stream());
                     slot_mtp[(size_t) b]->set_prompt_len(upto);
+                    slot_mtp[(size_t) b]->set_cell_floor(upto);
                 } else {
                     // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
                     // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
@@ -21044,6 +21061,7 @@ int main(int argc, char** argv) {
                         cudaDeviceSynchronize() != cudaSuccess)
                         return false;
                     slot_mtp[(size_t) b]->set_prompt_len(upto);
+                    slot_mtp[(size_t) b]->set_cell_floor(mtp.cell_floor_enabled() ? mtp.cell_floor() : 0);
                 }
             }
             return true;
@@ -21861,9 +21879,9 @@ int main(int argc, char** argv) {
                 if (nrow[a] != uniform_nrow) uniform_rows = false;
             if (!fixed && allow_fixed && bucket_graph && (!batch_mtp || kqp_ring_batch_mtp) && !batch_df2 &&
                 uniform_rows && S == A * uniform_nrow && !ss.shared_kv && !in_prompt_read) {
-                const int max_b = std::min<int>((int) bs.size(), win_cap / std::max(1, uniform_nrow));
+                const int max_b = std::min<int>({(int) bs.size(), (int) strata::kernels::kBatchMaxSlots, win_cap / std::max(1, uniform_nrow)});
                 int target_b = 0;
-                for (int cand : {8, 16, 32, 64, 128}) {
+                for (int cand : {8, 16, 32, 64}) {
                     if (cand >= A && cand <= max_b) { target_b = cand; break; }
                 }
                 if (target_b > A) {
@@ -21886,10 +21904,9 @@ int main(int argc, char** argv) {
                         if (pad_ok) {
                             int32_t saved_tok[strata::kernels::kVerifyMaxT];
                             int64_t saved_pos[strata::kernels::kVerifyMaxT];
-                            int slot_to_a[64];
-                            for (int i = 0; i < 64; ++i) slot_to_a[i] = -1;
+                            std::vector<int> slot_to_a(bs.size(), -1);
                             for (int a = 0; a < A; ++a)
-                                if (active[a] >= 0 && active[a] < 64) slot_to_a[active[a]] = a;
+                                if (active[a] >= 0 && active[a] < (int) slot_to_a.size()) slot_to_a[(size_t) active[a]] = a;
                             for (int i = 0; i < S; ++i) { saved_tok[i] = tok[i]; saved_pos[i] = pos[i]; }
                             std::vector<int> combined;
                             combined.reserve((size_t) target_b);
@@ -21899,7 +21916,7 @@ int main(int argc, char** argv) {
                             int out_s = 0;
                             for (int i = 0; i < target_b; ++i) {
                                 const int b = combined[(size_t) i];
-                                const int a = (b >= 0 && b < 64) ? slot_to_a[b] : -1;
+                                const int a = (b >= 0 && b < (int) slot_to_a.size()) ? slot_to_a[(size_t) b] : -1;
                                 if (a >= 0) {
                                     const int f0 = first[a];
                                     first[a] = out_s;
@@ -22190,13 +22207,8 @@ int main(int argc, char** argv) {
                 ++kqp_spec_backoff_wins;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
-            // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
-            // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
-            static const bool batch_mtp_fused = [] {
-                const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
-                if (v != nullptr && v[0] != '\0') return v[0] != '0';
-                return strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch();
-            }();
+            // STRATA_BATCH_MTP_FUSED=1 (hoisted above for kqp_slim_mtp gating): batch all active slots' MTP drafting
+            // into one multi-slot forward pass on solo `mtp`.
             const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
             struct PendingSlotMtp {
                 int b = -1;
@@ -22417,43 +22429,68 @@ int main(int argc, char** argv) {
                         const std::vector<PendingSlotMtp>& mtp_targets = run_full_for_graph ? pending_mtp : need_mtp;
                         if (!mtp_targets.empty()) {
                             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                            std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(mtp_targets.size());
-                            for (size_t i = 0; i < mtp_targets.size(); ++i) {
-                                const PendingSlotMtp& pm = mtp_targets[i];
+                            std::vector<PendingSlotMtp> fused_targets;
+                            std::vector<strata::core::MtpDrafter::BatchSlotDraft> items;
+                            fused_targets.reserve(mtp_targets.size());
+                            items.reserve(mtp_targets.size());
+                            for (const PendingSlotMtp& pm : mtp_targets) {
                                 BSlot& sl = bs[(size_t) pm.b];
-                                items[i].slot = slot_mtp[(size_t) pm.b].get();
-                                items[i].R_rows = ver.final_R_all() + (size_t) pm.first * stride;
-                                items[i].tokens = outb + pm.first;
-                                items[i].pos0 = pos[pm.first];
-                                items[i].keep = pm.keep;
-                                items[i].out_drafts = sl.draft.data();
-                                items[i].out_prob = sl.dprob.data();
+                                strata::core::MtpDrafter* sm = slot_mtp[(size_t) pm.b].get();
+                                const int64_t room = sm->kv_state().max_cells - (pos[pm.first] + (pm.keep - 1)) - 1;
+                                if (room < next_extra) {
+                                    sl.n_drafts = 0;
+                                    sl.draft_ready = false;
+                                    continue;
+                                }
+                                strata::core::MtpDrafter::BatchSlotDraft it{};
+                                it.slot = sm;
+                                it.R_rows = ver.final_R_all() + (size_t) pm.first * stride;
+                                it.tokens = outb + pm.first;
+                                it.pos0 = pos[pm.first];
+                                it.keep = pm.keep;
+                                it.out_drafts = sl.draft.data();
+                                it.out_prob = sl.dprob.data();
+                                fused_targets.push_back(pm);
+                                items.push_back(it);
                             }
-                            if ((kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
-                                mtp.can_draft_slots(items.data(), (int) items.size(), next_extra)) {
-                                if (!mtp.draft_slots(items.data(), (int) items.size(), err, next_extra)) {
-                                    std::printf("ERR batch MTP fused: %s\n", err.c_str());
-                                    return false;
-                                }
-                                for (const PendingSlotMtp& pm : mtp_targets) {
-                                    bs[(size_t) pm.b].n_drafts = next_extra;
-                                    bs[(size_t) pm.b].draft_ready = true;
-                                }
-                            } else {
-                                for (const PendingSlotMtp& pm : mtp_targets) {
-                                    BSlot& sl = bs[(size_t) pm.b];
-                                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
-                                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
-                                                        ver.final_R_all() + (size_t) pm.first * stride,
-                                                        pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                                        slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
-                                        !slot_mtp[(size_t) pm.b]->draft(pm.nrow, outb + pm.first, pos[pm.first], pm.keep - 1,
-                                                                        sl.draft.data(), err)) {
-                                        std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                            if (!fused_targets.empty()) {
+                                if ((kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
+                                    mtp.can_draft_slots(items.data(), (int) items.size(), next_extra)) {
+                                    for (const auto& it : items) {
+                                        if (!it.slot->kv_only_slot() && !it.slot->idle(err)) {
+                                            std::printf("ERR batch MTP fused sync: %s\n", err.c_str());
+                                            return false;
+                                        }
+                                    }
+                                    if (!mtp.draft_slots(items.data(), (int) items.size(), err, next_extra)) {
+                                        std::printf("ERR batch MTP fused: %s\n", err.c_str());
                                         return false;
                                     }
-                                    sl.n_drafts = 1;
-                                    sl.draft_ready = true;
+                                    for (const PendingSlotMtp& pm : fused_targets) {
+                                        bs[(size_t) pm.b].n_drafts = next_extra;
+                                        bs[(size_t) pm.b].draft_ready = true;
+                                    }
+                                } else {
+                                    for (const PendingSlotMtp& pm : fused_targets) {
+                                        BSlot& sl = bs[(size_t) pm.b];
+                                        if (slot_mtp[(size_t) pm.b]->kv_only_slot()) {
+                                            sl.n_drafts = 0;
+                                            sl.draft_ready = false;
+                                            continue;
+                                        }
+                                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
+                                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
+                                                            ver.final_R_all() + (size_t) pm.first * stride,
+                                                            pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                            slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
+                                            !slot_mtp[(size_t) pm.b]->draft(pm.nrow, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                                                            sl.draft.data(), err)) {
+                                            std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                            return false;
+                                        }
+                                        sl.n_drafts = 1;
+                                        sl.draft_ready = true;
+                                    }
                                 }
                             }
                         }
@@ -28099,8 +28136,10 @@ int main(int argc, char** argv) {
                                                           ? (raw_init >= 4 ? 3 : (raw_init >= 2 ? 1 : 0))
                                                           : 1);
                             const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
+                            std::vector<int> init_targets;
                             std::vector<strata::core::MtpDrafter::BatchSlotDraft> init_items;
                             std::vector<int32_t> init_toks(admitted_idx.size());
+                            init_targets.reserve(admitted_idx.size());
                             init_items.reserve(admitted_idx.size());
                             for (size_t k_i = 0; k_i < admitted_idx.size(); ++k_i) {
                                 const int idx = admitted_idx[k_i];
@@ -28109,8 +28148,12 @@ int main(int argc, char** argv) {
                                 strata::core::MtpDrafter* sm = slot_mtp[(size_t) b].get();
                                 sm->set_prompt_len(sl.p);
                                 sm->set_cell_floor(sl.p - 1);
-                                strata::core::qsa_state_zero(sm->kv_state_rw(), draft_geometry,
-                                                             sm->kv_only_slot() ? mtp.stream() : sm->stream());
+                                const int64_t room = sm->kv_state().max_cells - (sl.p - 1) - 1;
+                                if (init_extra <= 0 || room < init_extra) {
+                                    sl.n_drafts = 0;
+                                    sl.draft_ready = false;
+                                    continue;
+                                }
                                 init_toks[k_i] = sl.x;
                                 strata::core::MtpDrafter::BatchSlotDraft it{};
                                 it.slot = sm;
@@ -28120,38 +28163,57 @@ int main(int argc, char** argv) {
                                 it.keep = 1;
                                 it.out_drafts = sl.draft.data();
                                 it.out_prob = sl.dprob.data();
+                                init_targets.push_back(idx);
                                 init_items.push_back(it);
                             }
-                            if (init_extra <= 0) {
-                                for (const int idx : admitted_idx) {
-                                    BSlot& sl = bs[(size_t) cohort[(size_t) idx].slot];
-                                    sl.n_drafts = 0;
-                                    sl.draft_ready = false;
-                                }
-                            } else if ((kqp_ring_batch_mtp ? init_items.size() >= 1 : init_items.size() >= 2) &&
-                                       mtp.can_draft_slots(init_items.data(), (int) init_items.size(), init_extra)) {
-                                if (!mtp.draft_slots(init_items.data(), (int) init_items.size(), err, init_extra)) {
-                                    std::printf("ERR batch MTP coalesce init: %s\n", err.c_str());
+                            const bool use_fused_init = batch_mtp_fused && !init_targets.empty() &&
+                                                        (kqp_ring_batch_mtp ? init_items.size() >= 1 : init_items.size() >= 2) &&
+                                                        mtp.can_draft_slots(init_items.data(), (int) init_items.size(), init_extra);
+                            std::vector<uint8_t> in_fused_init(cohort.size(), 0);
+                            if (use_fused_init) {
+                                for (const int idx : init_targets) in_fused_init[(size_t) idx] = 1;
+                            }
+                            for (const int idx : admitted_idx) {
+                                strata::core::MtpDrafter* sm = slot_mtp[(size_t) cohort[(size_t) idx].slot].get();
+                                const bool slot_on_mtp_stream = (use_fused_init && in_fused_init[(size_t) idx] != 0) || sm->kv_only_slot();
+                                if (slot_on_mtp_stream && !sm->kv_only_slot() && !sm->idle(err)) {
+                                    std::printf("ERR batch MTP coalesce init sync: %s\n", err.c_str());
                                     std::fflush(stdout);
                                     return 1;
                                 }
-                                for (const int idx : admitted_idx) {
-                                    BSlot& sl = bs[(size_t) cohort[(size_t) idx].slot];
-                                    sl.n_drafts = init_extra;
-                                    sl.draft_ready = true;
-                                }
-                            } else {
-                                for (const int idx : admitted_idx) {
-                                    const int b = cohort[(size_t) idx].slot;
-                                    BSlot& sl = bs[(size_t) b];
-                                    if (!slot_mtp[(size_t) b]->draft_first(1, ver.final_R_all() + (size_t) idx * r_stride,
-                                                                           sl.x, sl.p - 1, sl.draft.data(), err)) {
-                                        std::printf("ERR batch MTP coalesce init slot %d: %s\n", b, err.c_str());
+                                strata::core::qsa_state_zero(sm->kv_state_rw(), draft_geometry,
+                                                             slot_on_mtp_stream ? mtp.stream() : sm->stream());
+                            }
+                            if (!init_targets.empty()) {
+                                if (use_fused_init) {
+                                    if (!mtp.draft_slots(init_items.data(), (int) init_items.size(), err, init_extra)) {
+                                        std::printf("ERR batch MTP coalesce init: %s\n", err.c_str());
                                         std::fflush(stdout);
                                         return 1;
                                     }
-                                    sl.n_drafts = 1;
-                                    sl.draft_ready = true;
+                                    for (const int idx : init_targets) {
+                                        BSlot& sl = bs[(size_t) cohort[(size_t) idx].slot];
+                                        sl.n_drafts = init_extra;
+                                        sl.draft_ready = true;
+                                    }
+                                } else {
+                                    for (const int idx : init_targets) {
+                                        const int b = cohort[(size_t) idx].slot;
+                                        BSlot& sl = bs[(size_t) b];
+                                        if (slot_mtp[(size_t) b]->kv_only_slot()) {
+                                            sl.n_drafts = 0;
+                                            sl.draft_ready = false;
+                                            continue;
+                                        }
+                                        if (!slot_mtp[(size_t) b]->draft_first(1, ver.final_R_all() + (size_t) idx * r_stride,
+                                                                               sl.x, sl.p - 1, sl.draft.data(), err)) {
+                                            std::printf("ERR batch MTP coalesce init slot %d: %s\n", b, err.c_str());
+                                            std::fflush(stdout);
+                                            return 1;
+                                        }
+                                        sl.n_drafts = 1;
+                                        sl.draft_ready = true;
+                                    }
                                 }
                             }
                         }
@@ -28363,7 +28425,7 @@ int main(int argc, char** argv) {
                     for (size_t ui = 0; ui < used.size(); ++ui) {
                         const CoReq* c = used[ui];
                         park_slot(c->slot);
-                        if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce, &used)) { prep_ok = false; break; }
+                        if (!ensure_slot_gdn(c->slot, ce, &used) || !ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce, &used)) { prep_ok = false; break; }
                         bs[(size_t) c->slot] = BSlot{};
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -31763,28 +31825,30 @@ int main(int argc, char** argv) {
                         if (slot_mtp[(size_t) admit_slot]->kv_only_slot()) {
                             int active_after = 0;
                             for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == admit_slot) ++active_after;
-                            const int init_extra = std::clamp(batch_max_t() / std::max(active_after, 1) - 1, 0, 3);
                             strata::core::MtpDrafter* sm = slot_mtp[(size_t) admit_slot].get();
+                            const int64_t room = std::max<int64_t>(0, sm->kv_state().max_cells - (sl.p - 1) - 1);
+                            const int init_extra = (int) std::min<int64_t>(
+                                std::clamp(batch_max_t() / std::max(active_after, 1) - 1, 0, 3), room);
                             sm->set_prompt_len(sl.p);
                             sm->set_cell_floor(sl.p - 1);
-                            if (init_extra <= 0) {
+                            int32_t tok_one = sl.x;
+                            strata::core::MtpDrafter::BatchSlotDraft one{};
+                            one.slot = sm;
+                            one.R_rows = ver.final_R_all();
+                            one.tokens = &tok_one;
+                            one.pos0 = sl.p - 1;
+                            one.keep = 1;
+                            one.out_drafts = sl.draft.data();
+                            one.out_prob = sl.dprob.data();
+                            if (init_extra <= 0 || !mtp.can_draft_slots(&one, 1, init_extra)) {
+                                sl.n_drafts = 0;
+                                sl.draft_ready = false;
+                            } else if (!mtp.draft_slots(&one, 1, err, init_extra)) {
+                                std::fprintf(stderr, "strata batch: WARNING: MTP ring admission for slot %d skipped: %s\n",
+                                             admit_slot, err.c_str());
                                 sl.n_drafts = 0;
                                 sl.draft_ready = false;
                             } else {
-                                int32_t tok_one = sl.x;
-                                strata::core::MtpDrafter::BatchSlotDraft one{};
-                                one.slot = sm;
-                                one.R_rows = ver.final_R_all();
-                                one.tokens = &tok_one;
-                                one.pos0 = sl.p - 1;
-                                one.keep = 1;
-                                one.out_drafts = sl.draft.data();
-                                one.out_prob = sl.dprob.data();
-                                if (!mtp.draft_slots(&one, 1, err, init_extra)) {
-                                    std::fprintf(stderr, "strata batch: MTP ring admission for slot %d failed: %s\n",
-                                                 admit_slot, err.c_str());
-                                    return 1;
-                                }
                                 sl.n_drafts = init_extra;
                                 sl.draft_ready = true;
                             }

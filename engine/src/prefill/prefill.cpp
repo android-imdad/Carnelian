@@ -241,6 +241,10 @@ bool p1a_used() { return false; }
 bool p1a_takes_pair(int, int) { return false; }
 bool h11p_wanted() { return false; }
 bool h11p_takes_pair(int, int) { return false; }
+#if defined(STRATA_HIP_GFX1150)
+inline bool pp890_moe_active() { return false; }
+inline bool pp890_log_on() { return false; }
+#endif
 void hadamard128_rows(float*, int64_t, int64_t, const float*, void*) {}
 }  // namespace strata::prefill::fused
 namespace strata::prefill::fp4_tc {
@@ -5767,32 +5771,104 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              routed_stream::held_off(issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe));
             }
         }
-        // STRATA_PF_LEAN_ISSUE: which copies end a fused batch (the fused walk's batches, formed as below), per layer
+        // Single source of truth for per-layer fused expert routing (shared by STRATA_PF_LEAN_ISSUE planner and layer loop).
+        struct FusedLayerPlan {
+            bool q4s_l = false;
+            bool had_gu = false;
+            bool had_d = false;
+            int had_block = 0;
+            bool use_mmq = false;
+            int mmq_gt = 42;
+            int mmq_dt = 42;
+            bool no_peer = false;
+            bool fused_only = false;
+            bool fp8_supported = false;
+            bool fused_nat = false;
+            bool fused_l = false;
+            bool fp4_nat = false;
+            bool fp8_nat = false;
+            bool wide = false;
+            int per_launch = fused::kMaxBatch;
+        };
+        auto plan_fused_layer = [&](const strata::kernels::cpu::ExpertLayout& lay_arg, int64_t l_arg,
+                                    bool has_md_lora) -> FusedLayerPlan {
+            FusedLayerPlan r;
+            const auto& mp = mmq_plan();
+#if defined(STRATA_HAVE_Q4S)
+            r.q4s_l = layer_is_q4s(lay_arg, l_arg);
+            r.use_mmq = !r.q4s_l && mp.any && mp.layer[(size_t) l_arg];
+#else
+            r.use_mmq = mp.any && mp.layer[(size_t) l_arg];
+#endif
+            r.had_gu = lay_arg.native && lay_arg.fmt[(size_t) l_arg].had_gu;
+            r.had_d = lay_arg.native && lay_arg.fmt[(size_t) l_arg].had_d;
+            r.had_block = lay_arg.native ? lay_arg.fmt[(size_t) l_arg].had_block : 0;
+            r.mmq_gt = lay_arg.native ? lay_arg.fmt[(size_t) l_arg].gu_type : 42;
+            r.mmq_dt = lay_arg.native ? lay_arg.fmt[(size_t) l_arg].d_type : 42;
+            // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
+            // fused_ring() chose MMQ's buffer layout.  Without MMQ the share is always declined: the
+            // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
+            r.no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+            r.fused_only = mp.any && mp.fo[(size_t) l_arg];
+            // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
+            // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
+            // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
+            const bool fold_ok = r.had_block == 128 && ((r.mmq_gt == 145 && r.mmq_dt == 146) || (r.mmq_gt == 144 && r.mmq_dt == 144)) &&
+                                 (!r.had_gu || m.Xr != nullptr);
+            constexpr int kTypeNvfp4Pre = (int) strata::quant::Type::NVFP4;
+            const bool nvfp4_lora_block = has_md_lora && r.mmq_gt == kTypeNvfp4Pre && r.mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
+            r.fp8_supported = !has_md_lora && lay_arg.native && !r.had_gu && !r.had_d && !lay_arg.fmt[(size_t) l_arg].tail_off &&
+                              fp8_mxf_prefill_wanted(r.mmq_gt, r.mmq_dt);
+            r.fused_nat = (r.use_mmq || r.fused_only) && stream_all && r.no_peer && lay_arg.native && !nvfp4_lora_block &&
+                          ((((!r.had_gu && !r.had_d) || fold_ok) && fused::native_supported(r.mmq_gt, r.mmq_dt)) || r.fp8_supported);
+#if defined(STRATA_PF_OWN_ONLY)
+            r.fused_l = ((r.use_mmq || r.fused_only) && stream_all && r.no_peer && !lay_arg.native && !has_md_lora && fused::enabled()) || r.fused_nat;
+#else
+            r.fused_l = (r.use_mmq && stream_all && r.no_peer && !lay_arg.native && !has_md_lora && fused::enabled()) || r.fused_nat;
+#endif
+            r.fp4_nat = !has_md_lora && r.fused_nat && !r.had_gu && !r.had_d && r.mmq_gt == kTypeNvfp4Pre &&
+                        r.mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
+            r.fp8_nat = !has_md_lora && !r.fp4_nat && r.fused_nat && r.fp8_supported;
+            // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
+            // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
+            // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
+            // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
+            static const int pf_batch = [] {
+                const char* v = std::getenv("STRATA_PF_BATCH");
+                const int n = v ? std::atoi(v) : 0;
+                return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
+            }();
+            r.wide = r.fused_nat && !r.fp4_nat && !r.fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+            r.per_launch = r.wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+            return r;
+        };
+        // STRATA_PF_LEAN_ISSUE: which copies end a fused batch (the fused walk's batches, formed as below), per layer/step
         const bool lean = lean_issue() && stream_all && issuer_on && !rs_on && copy_event_every <= 1;
         std::vector<uint8_t> rec_copied;   // 1: record the slot's `copied` event after this copy
         std::vector<char> lean_fused;      // the layers the fused walk takes (checked against the layer loop's choice)
         if (lean) {
             rec_copied.assign(seq.size(), 1);
             lean_fused.assign((size_t) g.n_layers, 0);
-            const strata::kernels::cpu::ExpertLayout& layp = strata::kernels::cpu::expert_layout();
-            const bool no_peer_p = !core::peer_portable();
             const size_t per_p = (size_t) std::max(1, m.ring / 3);
+#ifdef STRATA_WITH_LOOP
+            for (size_t si = 0; si < loop_plan.size(); ++si) {
+                const int64_t l = loop_plan[si].layer;
+                const size_t kbeg = seq_start[si], kend = seq_start[si + 1];
+#else
             for (int64_t l = LB; l < LE; ++l) {
-                const bool use_mmq_p = mmq_plan().any && mmq_plan().layer[(size_t) l];
-                const bool fused_only_p = mmq_plan().any && mmq_plan().fo[(size_t) l];
-                const int gt = layp.native ? layp.fmt[(size_t) l].gu_type : 42;
-                const int dt = layp.native ? layp.fmt[(size_t) l].d_type : 42;
-                const bool nat_p = (use_mmq_p || fused_only_p) && no_peer_p && layp.native && fused::native_supported(gt, dt);
-                const bool has_md_p = lora_on && strata::kernels::lora_adapter().has_moe_down(l);
-                if (!((use_mmq_p && no_peer_p && !layp.native && !has_md_p && fused::enabled()) || nat_p)) continue;
-                lean_fused[(size_t) l] = 1;
                 const size_t kbeg = seq_start[(size_t) l], kend = seq_start[(size_t) l + 1];
+#endif
+                const bool has_md_p = lora_on && lora_pf.has_moe_down(l);
+                const FusedLayerPlan fp = plan_fused_layer(lay0, l, has_md_p);
+                if (!fp.fused_l) continue;
+                lean_fused[(size_t) l] = 1;
+                if (kbeg == kend) continue;
                 for (size_t i = kbeg; i < kend; ++i) rec_copied[i] = 0;
                 size_t k = kbeg;
                 for (int32_t e = 0; e < m.g->n_expert;) {   // the fused walk's batch loop, slot bookkeeping only
                     const int32_t e0 = e;
                     const size_t k0 = k;
-                    for (; e < m.g->n_expert && e - e0 < fused::kMaxBatch; ++e)
+                    for (; e < m.g->n_expert && e - e0 < fp.per_launch; ++e)
                         if (k < kend && seq[k].e == e) {
                             if (k - k0 == per_p) break;
                             ++k;
@@ -6359,11 +6435,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     !loop_on &&
 #endif
-                    stream_all && !m.pp && lay0.native && !lay0.fmt[(size_t) l].had_gu && !lay0.fmt[(size_t) l].had_d &&
-                    (mmq_plan().any && (mmq_plan().layer[(size_t) l] || mmq_plan().fo[(size_t) l])) &&
-                    fused::h11p_wanted() && fused::h11p_takes_pair(lay0.fmt[(size_t) l].gu_type, lay0.fmt[(size_t) l].d_type) &&
-                    fused::native_supported(lay0.fmt[(size_t) l].gu_type, lay0.fmt[(size_t) l].d_type)) {
-                    need_mixed_f32 = false;
+                    m.mixed_h != nullptr && (size_t) (T * K) * (size_t) g.n_ff * 2 <= m.H_bytes) {
+                    const FusedLayerPlan fp_mix = plan_fused_layer(lay0, l, lora_on && lora_pf.has_moe_down(l));
+                    if (fp_mix.fused_nat && !fp_mix.fp4_nat && !fp_mix.fp8_nat && !fp_mix.had_gu && !fp_mix.had_d &&
+                        fused::h11p_wanted() && fused::h11p_takes_pair(fp_mix.mmq_gt, fp_mix.mmq_dt)) {
+                        need_mixed_f32 = false;
+                    }
                 }
                 if (half == 0 && strata::core::r9700_pf_fast() && r97_skip_dead_mix && !m.f16_io && !m.mixed_bf_lo && m.mixed_bf != nullptr) {
                     if (!core::is_qsa_layer(g, l)) {
@@ -7351,47 +7428,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // APR (prism.hadamard): folded gate/up take H (s * x), folded down H (s * h), on the FP16 and MMQ
                     // paths and on the multi-GPU prompt paths (the peer, the layer split's helper: MMQ); the fused
                     // kernels do not rotate (and have no trellis types), so a folded layer takes MMQ instead
+                    const FusedLayerPlan fused_plan = plan_fused_layer(lay, l, has_moe_down_lora);
 #if defined(STRATA_HAVE_Q4S)
-                    const bool q4s_l = layer_is_q4s(lay, l);
-                    const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
-                    const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
-                    const bool use_mmq = !q4s_l && mmq_plan().any && mmq_plan().layer[(size_t) l];
-#else
-                    const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
-                    const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
-                    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+                    const bool q4s_l = fused_plan.q4s_l;
 #endif
+                    const bool had_gu = fused_plan.had_gu;
+                    const bool had_d = fused_plan.had_d;
+                    const bool use_mmq = fused_plan.use_mmq;
                     // STRATA_EXPERT_NIBBLE=1: a layer whose gate/up experts are 4-bit codes in their slots is gathered
                     // for MMQ as the GGUF blocks rebuilt from them (core::nibble::gather_gguf); every other expert path
                     // reads GGUF blocks in the slot, so it stops there instead (never a wrong answer)
 #if STRATA_EXPERT_NIBBLE_BUILT   // every guard of this switch is compiled out of the other builds
                     const core::nibble::LayerVram& nib_l = core::nibble::layer(l);
 #endif
-                    const int had_block = lay.native ? lay.fmt[(size_t) l].had_block : 0;
+                    const int had_block = fused_plan.had_block;
                     const float* had_sx = had_gu ? m.had_sx[(size_t) l] : nullptr;   // resolved in init
                     const float* had_sh = had_d ? m.had_sh[(size_t) l] : nullptr;
-                    const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
-                    const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-                    // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
-                    // fused_ring() chose MMQ's buffer layout.  Without MMQ the share is always declined: the
-                    // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
-                    const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
-                    const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
-                    // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
-                    // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
-                    // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
-                    const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
-                                         (!had_gu || m.Xr != nullptr);
-                    constexpr int kTypeNvfp4Pre = (int) strata::quant::Type::NVFP4;
-                    const bool nvfp4_lora_block = has_moe_down_lora && mmq_gt == kTypeNvfp4Pre && mmq_dt == kTypeNvfp4Pre && fp4_tc::wanted();
-                    const bool fp8_supported = !has_moe_down_lora && lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
-                    const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !nvfp4_lora_block &&
-                                           ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
-#if defined(STRATA_PF_OWN_ONLY)
-                    const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && !has_moe_down_lora && fused::enabled()) || fused_nat;
-#else
-                    const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && !has_moe_down_lora && fused::enabled()) || fused_nat;
-#endif
+                    const int mmq_gt = fused_plan.mmq_gt;
+                    const int mmq_dt = fused_plan.mmq_dt;
+                    const bool no_peer = fused_plan.no_peer;
+                    const bool fused_only = fused_plan.fused_only;
+                    const bool fp8_supported = fused_plan.fp8_supported;
+                    const bool fused_nat = fused_plan.fused_nat;
+                    const bool fused_l = fused_plan.fused_l;
 #if defined(STRATA_HIP_GFX1150)
                     if (fused::pp890_moe_active() && fused::pp890_log_on()) {   // STRATA_PP890_MOE: once a layer, what decides whether its experts take the fused path (stderr)
                         static std::atomic<uint64_t> pp890_said{0};
@@ -7444,10 +7503,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
 #endif
                     if (fused_l) {
-                        constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
-                        const bool fp4_nat = !has_moe_down_lora && fused_nat && !had_gu && !had_d && mmq_gt == kTypeNvfp4 &&
-                                             mmq_dt == kTypeNvfp4 && fp4_tc::wanted();
-                        const bool fp8_nat = !has_moe_down_lora && !fp4_nat && fused_nat && fp8_supported;
+                        const bool fp4_nat = fused_plan.fp4_nat;
+                        const bool fp8_nat = fused_plan.fp8_nat;
                         if (fp4_nat) {
                             if (static bool said_fp4 = false; !said_fp4) {
                                 said_fp4 = true;
@@ -7474,7 +7531,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                         } else if (fused_nat) {
                             // When native_h12p/h11p (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
-                            if (!((strata::core::r9700_pf_active() || (strata::core::kqp_amd_pf() && m.mixed_h != nullptr)) && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                            const bool h11p_will_run = (strata::core::r9700_pf_active() || strata::core::kqp_amd_pf()) &&
+                                                       m.mixed_h != nullptr &&
+                                                       (size_t) (T * K) * (size_t) kFF * 2 <= m.H_bytes &&
+                                                       !had_gu && !had_d &&
+                                                       fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt);
+                            if (!h11p_will_run)
                                 fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
@@ -7502,17 +7564,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
 #endif
-                        // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
-                        // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
-                        // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
-                        // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
-                        static const int pf_batch = [] {
-                            const char* v = std::getenv("STRATA_PF_BATCH");
-                            const int n = v ? std::atoi(v) : 0;
-                            return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
-                        }();
-                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
-                        const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+                        const bool wide = fused_plan.wide;
+                        const int per_launch = fused_plan.per_launch;
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
