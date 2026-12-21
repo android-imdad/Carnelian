@@ -364,8 +364,16 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     }
 #else
     if (hip_use_i8) {
+        static const bool is_rdna3 = []() {
+            int dev = 0; cudaGetDevice(&dev);
+            cudaDeviceProp p{};
+            return cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx110", 6) == 0;
+        }();
         static const int gpc_env = std::getenv("NCX_HIP_GPC") ? std::atoi(std::getenv("NCX_HIP_GPC")) : 0;
-        static const int bkt_env = std::getenv("NCX_HIP_BUCKET") ? std::atoi(std::getenv("NCX_HIP_BUCKET")) : 1;
+        static const int bkt_env = std::getenv("NCX_HIP_BUCKET") ? std::atoi(std::getenv("NCX_HIP_BUCKET")) : (is_rdna3 ? 0 : 1);
+        static const int act_skip = std::getenv("NCX_HIP_ACT_SKIP") ? std::atoi(std::getenv("NCX_HIP_ACT_SKIP")) : 1;
+        static const int w1_rpt = std::getenv("NCX_HIP_W1_RPT") ? std::atoi(std::getenv("NCX_HIP_W1_RPT")) : (is_rdna3 ? 8 : 1);
+        static const int w2_rpt = std::getenv("NCX_HIP_W2_RPT") ? std::atoi(std::getenv("NCX_HIP_W2_RPT")) : 1;
         if (gpc_env == 0 && bkt_env != 0) {
             const int stride = gs.cap2;
             int* b_e = gs.wl;
@@ -375,14 +383,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             const int g0 = std::min(512, np);
             const int g1 = std::min(512, np / 17 + 1);
             const int g2 = np / 33 + 1;
-            k_expert_w1_i8w<1><<<dim3(4096 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.z, e8p, K10, sc.h);
-            if (np > 16) k_expert_w1_i8w<2><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.z, e8p, K10, sc.h);
-            if (np > 32) k_expert_w1_i8w<4><<<dim3(4096 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h);
+            k_expert_w1_i8w<1, 1><<<dim3(4096 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.z, e8p, K10, sc.h);
+            if (np > 16) k_expert_w1_i8w<2, 1><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.z, e8p, K10, sc.h);
+            if (np > 32) k_expert_w1_i8w<4, 1><<<dim3(4096 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h);
             if (g_probe) g_probe("x_w1");
-            k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-            k_expert_w2_i8w<1><<<dim3(768 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.aq, sc.as, e8p, sc.y);
-            if (np > 16) k_expert_w2_i8w<2><<<dim3(768 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.aq, sc.as, e8p, sc.y);
-            if (np > 32) k_expert_w2_i8w<4><<<dim3(768 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.aq, sc.as, e8p, sc.y);
+            if (act_skip) k_expert_act_q8_hip<true><<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            else k_expert_act_q8_hip<false><<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            k_expert_w2_i8w<1, 1><<<dim3(768 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.aq, sc.as, e8p, sc.y);
+            if (np > 16) k_expert_w2_i8w<2, 1><<<dim3(768 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.aq, sc.as, e8p, sc.y);
+            if (np > 32) k_expert_w2_i8w<4, 1><<<dim3(768 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.aq, sc.as, e8p, sc.y);
             if (g_probe) g_probe("x_w2");
             return true;
         }
@@ -391,10 +400,16 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         const int need2_m = 512 + (np + gpc - 1) / gpc;
 #define NCX_HIP_I8_GO(NTM)                                                                                                                                      \
     k_group_pairs_t<16 * (NTM)><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);                     \
-    k_expert_w1_i8w<NTM><<<dim3(4096 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);                              \
+    if (w1_rpt >= 16) k_expert_w1_i8w<NTM, 16><<<dim3(4096 / 2048, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);       \
+    else if (w1_rpt >= 8) k_expert_w1_i8w<NTM, 8><<<dim3(4096 / 1024, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);    \
+    else if (w1_rpt >= 4) k_expert_w1_i8w<NTM, 4><<<dim3(4096 / 512, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);     \
+    else if (w1_rpt >= 2) k_expert_w1_i8w<NTM, 2><<<dim3(4096 / 256, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);     \
+    else k_expert_w1_i8w<NTM, 1><<<dim3(4096 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);                      \
     if (g_probe) g_probe("x_w1");                                                                                                                               \
-    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);                                           \
-    k_expert_w2_i8w<NTM><<<dim3(768 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
+    if (act_skip) k_expert_act_q8_hip<true><<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);                       \
+    else k_expert_act_q8_hip<false><<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);                               \
+    if (w2_rpt >= 2) k_expert_w2_i8w<NTM, 2><<<dim3(768 / 256, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);        \
+    else k_expert_w2_i8w<NTM, 1><<<dim3(768 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
         if (nt_m >= 4) { NCX_HIP_I8_GO(4) }
         else if (nt_m >= 2) { NCX_HIP_I8_GO(2) }
         else { NCX_HIP_I8_GO(1) }

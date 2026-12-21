@@ -274,7 +274,8 @@ bool Engine::load_dmtp(const std::string& path) {
     // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
     if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
     else m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
-    m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
+    if (const char* md = std::getenv("NCX_MTP_DUAL")) m.mtp_dual_stream = (st2 != nullptr) && (std::atoi(md) != 0);
+    else m.mtp_dual_stream = (st2 != nullptr) && (arch.cls == ncx::ArchClass::RDNA3);
 #else
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);

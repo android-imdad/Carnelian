@@ -1502,6 +1502,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                                    && (double)arch.vram_bytes >= 7.5 * 1073741824.0;
             if (!std::getenv("NCX_PP_CHUNK") && hip_pp_ok) pp_max = 4096;
             if (!std::getenv("NCX_PP_DEFER") && hip_pp_ok) pp_defer = true;
+            if (!std::getenv("NCX_EARLY") && arch.cls == ncx::ArchClass::RDNA3) early_on = true;
 #endif
             ncx::set_grouped_dp4a(arch.sm >= 61 ? acfg.grouped_dp4a : 0);
             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts); ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
@@ -2711,7 +2712,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t hot_base = tier.slot_off[0];
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
-    const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
+    const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : (arch.cls == ncx::ArchClass::RDNA3 ? 128 : 64);
     const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(std::max(pp_max, tmax), n_tokens);
@@ -4664,6 +4665,53 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+#if defined(STRATA_USE_HIP)
+    if (vram_cap <= 0) {
+        ncx::ArchInfo ai_cap;
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai_cap) &&
+            ai_cap.cls == ncx::ArchClass::RDNA3 && !ai_cap.integrated) {
+            bool set_from_sysfs = false;
+#if defined(__linux__)
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+                char want_pci[32];
+                std::snprintf(want_pci, sizeof(want_pci), "PCI_SLOT_NAME=%04x:%02x:%02x.0",
+                              prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+                std::error_code ec;
+                for (const auto& ent : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+                    const std::string nm = ent.path().filename().string();
+                    if (nm.rfind("card", 0) != 0 || nm.find('-') != std::string::npos) continue;
+                    std::ifstream uev(ent.path() / "device/uevent");
+                    std::string line;
+                    bool match = false;
+                    while (std::getline(uev, line)) {
+                        if (line == want_pci) { match = true; break; }
+                    }
+                    if (!match) continue;
+                    uint64_t used_b = 0, tot_b = 0;
+                    std::ifstream fu(ent.path() / "device/mem_info_vram_used");
+                    std::ifstream ft(ent.path() / "device/mem_info_vram_total");
+                    if ((fu >> used_b) && (ft >> tot_b) && tot_b > 0) {
+                        const double tot_g = tot_b / 1073741824.0;
+                        const double used_g = used_b / 1073741824.0;
+                        const double free_g = tot_b > used_b ? (tot_b - used_b) / 1073741824.0 : 0.0;
+                        const double cap_g = std::floor(std::max(1.0, free_g) * 100.0) / 100.0;
+                        vram_cap = cap_g;
+                        set_from_sysfs = true;
+                        std::fprintf(stderr, "[ncx] auto VRAM cap from sysfs (%s): free %.2f GiB (used %.2f / total %.2f GiB) -> --vram-gib %.2f\n",
+                                     nm.c_str(), free_g, used_g, tot_g, vram_cap);
+                    }
+                    break;
+                }
+            }
+#endif
+            if (!set_from_sysfs) {
+                const double total_gib = ai_cap.vram_bytes / 1073741824.0;
+                if (total_gib >= 23.5 && total_gib < 25.0) vram_cap = 23.5;
+            }
+        }
+    }
+#endif
     if (cmd == "plan") {
         Engine pe;
         std::string err;

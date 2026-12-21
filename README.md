@@ -3,7 +3,12 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/rx7900xtx-nemochonk-ultra-card.svg" alt="NemoChonk-Nano-95B-A7B-Ultra on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact quality card" width="100%" />
+</p>
+
+<p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#nemochonk-nano-95b-a7b-ultra">NemoChonk 95B</a> ·
   <a href="#where-the-time-goes">Bottlenecks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#recommended-settings">Settings</a> ·
@@ -12,7 +17,7 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.5`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.33` / engine `0.1.83`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.5`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.33` / engine `0.1.83`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs free-VRAM auto-cap), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
 <summary><b>What's New in Carnelian 2026.12.5</b> — Upstream Strata v0.2.33 sync, Issue #16 fixes &amp; adversarial hardening</summary>
@@ -62,6 +67,45 @@
 **Quality gates** (vs untouched `v0.2.29` baseline):
 - **Qwen4-35B:** bit-identical first-token logits on all 12 Phase C prompts vs pre-sync `v0.2.29` · PPL `3.780 → 3.764` (`-0.42%`, 97.1% top-1) · 64K needle `6,286 pf / 387.7 dec` & 250K `int8` KV needle `5,592 pf / 322.0 dec` (both 2/2 PASS).
 - **Flash-Next 125B:** `12/12` (100%) full-vocab top-1 match · short mean KLD `0.00010` · PPL `3.825 → 3.837` (`+0.31%`, 95% CI `[-1.22%, +1.87%]`) · **48/48 bit-exact** `STRATA_CPU_PARITY=1` placement parity (`8000` vs `2000` slots) on both `IQ3_S` and `EXL3 2.68` · 64K KV-streaming needle `3,587 pf / 116.8 dec` (2/2 PASS).
+
+---
+
+## NemoChonk-Nano-95B-A7B-Ultra
+
+*RX 7900 XTX (`gfx1100`, 24 GiB) · Ryzen 7 9800X3D · 62 GiB DDR5 · `NemoChonk-Nano-95B-A7B-Ultra.strata` (`47.22 GiB`, `42.20 GiB` routed experts) + `NemoChonk-Nano-95B-A7B-DMTP5.strata` (`1.09 GiB` VRAM loaded) · `build-nc-hip/strata-nemochonk` (`--ctx 32768 --ram-gib 26.0`, `NCX_PAGEABLE_RAM_GIB=4`, `MemoryMax=40G MemorySwapMax=0`).*
+
+| Profile | VRAM Cap | `spec2` Plain / DMTP-5 (`8/8` id) | Cold Prefill (`4K` / `16K`) | Decode `200` (`ssd` reads) | Peak Card VRAM / GTT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Stock baseline** *(paired)* | `22.5 GiB` | `66.2` / `87.5 tok/s` *(`n=10`, `85.3–89.5`)* | `1,589.2` / `1,769.7 tok/s` *(`n=3`)* | `69.28 tok/s` *(`1,336`)* | `22.84–22.87G` / — |
+| **Stock baseline** *(`23.5G`)* | `23.5 GiB` | `67.9` / `93.3 tok/s` *(`n=2`)* | `1,609.0` / `1,782.1 tok/s` *(`n=2`)* | `69.87 tok/s` *(`1,092`)* | `23.78–23.79G` / `0.22–0.23G` |
+| **Built-in bit-exact defaults** *(zero perf env)* | `22.5 GiB` | **`69.2` / `95.6 tok/s`** *(`+9.3%`, `n=1`)* | **`1,829.8`** *(`+15.1%`)* / **`2,032.9`** *(`+14.9%`)* | **`70.58 tok/s`** *(`861`, `-35.6%`)* | `22.80–22.85G` / `0.21G` |
+| **Built-in bit-exact defaults** *(zero perf env)* | `23.5 GiB` | **`68.3` / `100.5 tok/s`** *(`+7.7%`, `n=1`)* | **`1,868.2`** *(`+16.1%`)* / **`2,050.5`** *(`+15.1%`)* | **`71.67 tok/s`** *(`692`)* | `23.75–23.79G` / `0.22–0.23G` |
+| **Built-in bit-exact defaults** *(sysfs auto cap)* | `auto` (`23.45`) | `61.0` / `82.4 tok/s` *(cold load `28.1s`, `n=1`)* | **`1,875.2`** / **`2,050.6 tok/s`** | **`71.25 tok/s`** *(`693`)* | `23.74–23.77G` / `0.22–0.23G` |
+| *Opt-in non-bit-exact* (`MX_U4=3`, decode-only) | `23.5 GiB` | `70.8` / `99.8` *(`n=3`*, pk `103.1`) · `PG=0`: **`71.8` / `103.4`** *(`n=1`)* | `1,611.8` / `1,781.8 tok/s` *(`n=2`)* | `71.61 tok/s` *(`783`)* | `23.75–23.84G` / `0.22–0.23G` |
+| *Opt-in non-bit-exact* (full prefill + decode) | `22.5 GiB` | `70.0` / `97.1 tok/s` *(recheck, `n=1`)* | **`2,300.1`** *(`+44.7%`)* / **`2,865.7`** *(`+61.9%`, `n=3`)* | `70.34 tok/s` *(`1,011`)* | `22.95–22.98G` / — |
+| *Opt-in non-bit-exact* (`STAGE=192`, `n=1`) | `22.5 GiB` | — | **`2,427.6`** *(`+52.8%`)* / `2,845.3 tok/s` *(`+60.8%`)* | `69.90 tok/s` *(`1,019`)* | `22.95G` / — |
+| *Opt-in non-bit-exact* (full prefill + decode) | `23.0 GiB` | `70.5` / `98.2 tok/s` *(recheck, `n=1`)* | **`2,336.2`** *(`+47.0%`)* / **`2,881.2`** *(`+62.8%`, `n=1`)* | `71.37 tok/s` *(`885`)* | `23.37G` / — |
+
+- **Built-in bit-exact defaults** (discrete RDNA3 `gfx110*`; `NCX_HIP_ACT_SKIP=1` on all HIP; `0.0` `max_dv` / `max_dl` across `12,666` `golden` positions, `8/8` `gen` exact match, env overrides preserved): `NCX_EARLY=1`, `NCX_HIP_DEDUP=0`, `NCX_HIP_ACT_SKIP=1`, `NCX_HIP_BUCKET=0`, `NCX_HIP_W1_RPT=8`, `NCX_PP_STAGE=128` *(borrows from hot pool, 0 extra VRAM)*, and `NCX_MTP_DUAL=1` *(`draft 0.97 → 0.82 ms`, `8/8` greedy identical)*.
+- **Automatic VRAM cap (Linux discrete `gfx110*`):** When `--vram-gib` is omitted, `strata-nemochonk` matches `PCI_SLOT_NAME` in `/sys/class/drm/card*/device/mem_info_vram_{used,total}` (since `hipMemGetInfo` ignores desktop VRAM on `amdgpu`) and caps to real free VRAM (falling back to `23.5 GiB` on 24 GiB cards if sysfs is unavailable). Explicit `--vram-gib` always overrides.
+- **Opt-in non-bit-exact flags** (off by default — alter logits): `NCX_HIP_MX_U4=3` *(128-bit `uint4` MXFP4 `int32` dp4a, `top1_mis=1`, `max_dv=1.039`)*, `NCX_PP_CHUNK=8192` *(`top1_mis=183`)*, `NCX_HIP_GDP_WY=1 NCX_HIP_GDP_WY_CH=64 NCX_HIP_WY_FUSE=1` *(Wave32 BF16 WMMA chunked WY, `+56.6 MiB` lazy workspace, `top1_mis=296`)*, and `NCX_HIP_MQA_WMMA=1` *(Wave32 BF16 WMMA 4-warp MQA, `top1_mis=291`)*. At `23.5 GiB` with a desktop open, pass `NCX_HIP_GDP_WY_CH=32` (`+28.3 MiB`) or `--vram-gib 23.0`.
+
+<details>
+<summary><b>NemoChonk-Nano-95B-A7B-Ultra run notes, memory safety &amp; caveats</b></summary>
+
+- **Run with a systemd memory cap on 62 GiB hosts** (prevents zram thrash / desktop OOM; keep host RAM + GTT ≤ ~45 GiB):
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=4 systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Ultra.strata \
+    --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+- **Variance & outliers:** `spec2` (`prompts_chat8.json`) and `bench` (`prompts_bench.json`) are local Tekken v15 prompt suites; occasional host/NVMe stalls occur on this 62 GiB machine (included in `n=3` `v235_best_pg4` median `99.8`, which has a `53.2 / 70.9` outlier, and the `61.0 / 82.4` cold-load `auto` run). Wait ~2 s between back-to-back runs so `amdgpu` finishes freeing VRAM before the next sysfs auto-cap probe.
+- **Desktop launcher note:** Strata's model catalog enables `NemoChonk-Nano-95B-A7B-Ultra` + `DMTP-5` on Linux HIP `gfx1100`, but the launcher resolves the signed `component:strata-nemochonk` binary and passes `--vram-gib` = `card_gib - 0.35` — invoke your local `build-nc-hip/strata-nemochonk` directly until these changes are packaged.
+- **Full architecture & CUDA/multi-GPU reference:** [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
+
+</details>
 
 ---
 

@@ -387,8 +387,14 @@ inline bool try_launch_dedup(
     const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
     // Hardware A/B: wins in FULL/direct mode (pl==nullptr, e.g. Strix Halo Ultra 42.3 -> 43.2 tok/s) where all T*10 pairs
     // arrive in one call; in POOL mode (pl!=nullptr, partial subsets) per-group launch overhead regresses R9700 & 7900 XT.
-    // Default (-1): auto-enable for pl==nullptr only; NCX_HIP_DEDUP=1 forces on, NCX_HIP_DEDUP=0 forces off.
-    static const int env_on = std::getenv("NCX_HIP_DEDUP") ? std::atoi(std::getenv("NCX_HIP_DEDUP")) : -1;
+    // Default: 0 on discrete RDNA3 (gfx110x, where k_w1q_dedup/k_w2q_dedup run ~2.8x slower at T=2), -1 (pl==nullptr only) elsewhere.
+    static const int default_on = []() {
+        int dev = 0; cudaGetDevice(&dev);
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx110", 6) == 0) return 0;
+        return -1;
+    }();
+    static const int env_on = std::getenv("NCX_HIP_DEDUP") ? std::atoi(std::getenv("NCX_HIP_DEDUP")) : default_on;
     if (env_on == 0 || (env_on < 0 && pl != nullptr)) return false;
     if (np < 2 || np > MAX_VP || !ensure_scratch()) return false;
     k_group_verify_hip<<<1, 32, 0, st>>>(ids, pl, np, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it);

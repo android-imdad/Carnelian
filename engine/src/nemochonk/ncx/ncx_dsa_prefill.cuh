@@ -593,6 +593,156 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
 }
 #endif  // !STRATA_USE_HIP
 
+#if defined(STRATA_USE_HIP)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+#define NCX_MQA_HAVE_BF16_WMMA 1
+typedef __bf16 mqa_bf16x16 __attribute__((ext_vector_type(16)));
+typedef float mqa_f32x8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ mqa_f32x8 mqa_wmma_bf16(const mqa_bf16x16& a, const mqa_bf16x16& b, const mqa_f32x8& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+#endif
+
+// Whole-Row 4-Warp D-Split Wave32 BF16 WMMA MQA Prefill for gfx1100 (opt-in via NCX_HIP_MQA_WMMA=1).
+// 1 CTA (128 threads = 4 warps) per token (all 16 Q heads, D=256). Each warp owns 64 output dims (4x 16x16 tiles).
+template <bool Sparse, bool ONE_PASS = false>
+__global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_hip(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    const int32_t* __restrict__ idx,
+    int top, __nv_bfloat16* __restrict__ o,
+    int pos, int H, int T) {
+#if defined(NCX_MQA_HAVE_BF16_WMMA)
+    constexpr int KSTR = 264;
+    constexpr int VSTR = 24;
+    __shared__ __align__(16) __nv_bfloat16 sm_k[16][KSTR];
+    __shared__ __align__(16) __nv_bfloat16 sm_v_t[256][VSTR];
+    __shared__ float sm_qk[4][16][16];
+    __shared__ float sm_scale[16];
+    __shared__ float sm_l[16];
+
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n = lane & 15;
+    const int hh = lane >> 4;
+    const int d_base = wid * 64;
+    const int q_base = tok * H;
+    const int kv_len = Sparse ? top : (pos + tok + 1);
+    const int32_t* sp_row = Sparse ? (idx + (size_t)tok * top) : nullptr;
+
+    mqa_bf16x16 qreg[4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        qreg[ks] = *reinterpret_cast<const mqa_bf16x16*>(q + (size_t)(q_base + n) * 256 + d_base + ks * 16);
+    }
+
+    mqa_f32x8 acc[4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) acc[ks] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_max = -3.402823466e+38f;
+    float l_sum = 0.0f;
+
+    for (int tile = 0; tile < kv_len; tile += 16) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int j = tid + it * 128;
+            const int row = j >> 5;
+            const int col8 = (j & 31) * 8;
+            const int i = tile + row;
+            const int p = (i < kv_len) ? (Sparse ? sp_row[i] : i) : -1;
+            const uint4 kv = (p >= 0) ? *reinterpret_cast<const uint4*>(k + (size_t)p * 256 + col8) : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm_k[row][col8]) = kv;
+            const uint4 vv = (p >= 0) ? *reinterpret_cast<const uint4*>(v + (size_t)p * 256 + col8) : make_uint4(0u, 0u, 0u, 0u);
+            const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) sm_v_t[col8 + e][row] = vp[e];
+        }
+        __syncthreads();
+
+        mqa_f32x8 zp = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const mqa_bf16x16 kb = *reinterpret_cast<const mqa_bf16x16*>(&sm_k[n][d_base + ks * 16]);
+            zp = mqa_wmma_bf16(qreg[ks], kb, zp);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sm_qk[wid][2 * i + hh][n] = zp[i];
+        __syncthreads();
+
+        float zv[8];
+        float mx = m_max;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col = 2 * i + hh;
+            const int p = tile + col;
+            const bool ok = Sparse ? (p < top && sp_row[p] >= 0) : (p < kv_len);
+            float val = sm_qk[0][n][col] + sm_qk[1][n][col] + sm_qk[2][n][col] + sm_qk[3][n][col];
+            val = ok ? (val * 0.0625f) : -3.402823466e+38f;
+            zv[i] = val;
+            mx = fmaxf(mx, val);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+        const float scale = (m_max <= -3.0e38f) ? 0.0f : (ONE_PASS ? exp2f((m_max - mx) * 1.44269504f) : expf(m_max - mx));
+        m_max = mx;
+        float px[8];
+        float den = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float ex = (zv[i] <= -3.0e38f) ? 0.0f : (ONE_PASS ? exp2f((zv[i] - mx) * 1.44269504f) : expf(zv[i] - mx));
+            px[i] = ex;
+            den += ex;
+        }
+        den += __shfl_xor_sync(0xffffffffu, den, 16);
+        l_sum = fmaf(l_sum, scale, den);
+        if (wid == 0 && hh == 0) sm_scale[n] = scale;
+
+        mqa_bf16x16 hi, lo;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, px[i], 16);
+            const float p0 = hh ? other : px[i];
+            const float p1 = hh ? px[i] : other;
+            hi[2 * i + 0] = (__bf16)p0;
+            hi[2 * i + 1] = (__bf16)p1;
+            if constexpr (!ONE_PASS) {
+                lo[2 * i + 0] = (__bf16)(p0 - (float)hi[2 * i + 0]);
+                lo[2 * i + 1] = (__bf16)(p1 - (float)hi[2 * i + 1]);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const mqa_bf16x16 vb = *reinterpret_cast<const mqa_bf16x16*>(&sm_v_t[d_base + ks * 16 + n][0]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ks][i] *= sm_scale[2 * i + hh];
+            acc[ks] = mqa_wmma_bf16(hi, vb, acc[ks]);
+            if constexpr (!ONE_PASS) acc[ks] = mqa_wmma_bf16(lo, vb, acc[ks]);
+        }
+        __syncthreads();
+    }
+
+    if (wid == 0 && hh == 0) sm_l[n] = l_sum;
+    __syncthreads();
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qh = 2 * i + hh;
+            const float inv_l = (sm_l[qh] > 0.0f) ? (1.0f / sm_l[qh]) : 0.0f;
+            o[(size_t)(q_base + qh) * 256 + d_base + ks * 16 + n] = __float2bfloat16_rn(acc[ks][i] * inv_l);
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
+#endif
+}
+#endif  // STRATA_USE_HIP
+
 // Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
 __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
     const __nv_bfloat16* __restrict__ q,
@@ -707,6 +857,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
     }
 #else
     (void)sm_ver;
+    static const int hip_mqa_wmma = std::getenv("NCX_HIP_MQA_WMMA") ? std::atoi(std::getenv("NCX_HIP_MQA_WMMA")) : 0;
+    if (hip_mqa_wmma >= 2) {
+        if (sparse_idx != nullptr) k_mqa_prefill_tc_w4_hip<true, true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+        else k_mqa_prefill_tc_w4_hip<false, true><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+        return true;
+    } else if (hip_mqa_wmma != 0) {
+        if (sparse_idx != nullptr) k_mqa_prefill_tc_w4_hip<true, false><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
+        else k_mqa_prefill_tc_w4_hip<false, false><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
+        return true;
+    }
 #endif
     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
     return true;

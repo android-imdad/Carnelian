@@ -198,7 +198,7 @@ __device__ __forceinline__ ncx_ifrag ncx_load_mx_ifrag(const uint8_t* wb, int co
 // 1. Native Wave32 INT8 WMMA Grouped Prefill W1: NT_M in {1, 2, 4} (16, 32, or 64 pairs per expert item)
 //    Grid: (4096 / 128, work_items), Block: 256 (8 warps x 16 weight rows).
 // ------------------------------------------------------------------------------------------------
-template <int NT_M>
+template <int NT_M, int RPT = 1>
 __global__ void __launch_bounds__(256) k_expert_w1_i8w(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
@@ -236,7 +236,9 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
     }
     __syncthreads();
 
-    const int r0 = blockIdx.x * 128 + warp * 16;
+    #pragma unroll 1
+    for (int rt = 0; rt < RPT; ++rt) {
+    const int r0 = (blockIdx.x * RPT + rt) * 128 + warp * 16;
     const int row = r0 + n;
     float facc[NT_M][8];
     #pragma unroll
@@ -355,19 +357,25 @@ __global__ void __launch_bounds__(256) k_expert_w1_i8w(
             if (m < cnt) h[(size_t)order[s0 + m] * ROWS + r0 + n] = facc[mi][i];
         }
     }
+    }  // rt
 #endif
 }
 
 // Fused activation + optional FWHT128 + symmetric int8 quantize for INT8 WMMA grouped W2:
 // reads float h[p][4096], writes int8 aq[p][4096] (stride 4096 or 8192 via aq_stride) + float asc[p][32].
 // Grid: (4096 / 1024 = 4, np), Block: 256 (8 warps x 128 elements). Zero shared memory.
+template <bool ACT_SKIP = false>
 __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const ExpDesc d = tab[ids[p]];
+    if constexpr (ACT_SKIP) {
+        if (d.base == nullptr) return;
+    }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ch = blockIdx.x * 8 + warp;  // 0..31
-    const bool fw = (tab[ids[p]].flags & 2) != 0;
+    const bool fw = (d.flags & 2) != 0;
     const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + ch * 128 + lane * 4);
     float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     if (fw) warp_fwht128(v, lane);
@@ -383,7 +391,7 @@ __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
 //    K = 4096 tiled in 8 stages of 512 bytes -> 16 KiB (NT_M=2) or 32 KiB (NT_M=4) XOR-swizzled LDS!
 //    Grid: (768 / 128 = 6, work_items), Block: 256 (8 warps x 16 weight rows).
 // ------------------------------------------------------------------------------------------------
-template <int NT_M>
+template <int NT_M, int RPT = 1>
 __global__ void __launch_bounds__(256) k_expert_w2_i8w(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
@@ -399,14 +407,15 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
     const ExpDesc d = tab[wl_e[it]];
     const uint8_t* base = d.base + d.w2off;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, n = lane & 15, hh = lane >> 4;
-    const int r0 = blockIdx.x * 128 + warp * 16;
-    const int row = r0 + n;
+    const int r0_base = blockIdx.x * (128 * RPT) + warp * 16;
 
-    float facc[NT_M][8];
+    float facc[RPT][NT_M][8];
     #pragma unroll
-    for (int mi = 0; mi < NT_M; ++mi)
+    for (int rt = 0; rt < RPT; ++rt)
         #pragma unroll
-        for (int i = 0; i < 8; ++i) facc[mi][i] = 0.f;
+        for (int mi = 0; mi < NT_M; ++mi)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) facc[rt][mi][i] = 0.f;
 
     #pragma unroll 1
     for (int kt = 0; kt < COLS / KT; ++kt) {
@@ -431,6 +440,9 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
         }
         __syncthreads();
 
+        #pragma unroll 1
+        for (int rt = 0; rt < RPT; ++rt) {
+        const int row = r0_base + rt * 128 + n;
         if (d.c2 == DC_MX) {
             const uint8_t* wb = base;
             const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
@@ -464,7 +476,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int q = mi * 16 + ncx_tok(i, hh);
-                        facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[mi][i]);
+                        facc[rt][mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[rt][mi][i]);
                     }
                 }
             }
@@ -527,20 +539,25 @@ __global__ void __launch_bounds__(256) k_expert_w2_i8w(
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int q = mi * 16 + ncx_tok(i, hh);
-                            facc[mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[mi][i]);
+                            facc[rt][mi][i] = fmaf((float)itile[mi][i], wsc * xsc[q * 4 + c4], facc[rt][mi][i]);
                         }
                     }
                 }
             }
         }
+        }  // rt
     }
 
     #pragma unroll
-    for (int mi = 0; mi < NT_M; ++mi) {
+    for (int rt = 0; rt < RPT; ++rt) {
+        const int r0 = r0_base + rt * 128;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int m = mi * 16 + ncx_tok(i, hh);
-            if (m < cnt) y[(size_t)order[s0 + m] * ROWS + r0 + n] = facc[mi][i];
+        for (int mi = 0; mi < NT_M; ++mi) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = mi * 16 + ncx_tok(i, hh);
+                if (m < cnt) y[(size_t)order[s0 + m] * ROWS + r0 + n] = facc[rt][mi][i];
+            }
         }
     }
 #endif
