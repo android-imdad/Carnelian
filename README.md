@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/carnelian-hero-v0.2.32.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.33" width="100%" />
+  <img src="docs/assets/carnelian-hero-v0.2.32.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.36.1" width="100%" />
 </p>
 
 <p align="center">
@@ -17,10 +17,15 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.5`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.33` / engine `0.1.83`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs free-VRAM auto-cap), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.6`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.36.1` / engine `0.1.88`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs free-VRAM auto-cap), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.5</b> — Upstream Strata v0.2.33 sync, Issue #16 fixes &amp; adversarial hardening</summary>
+<summary><b>What's New in Carnelian 2026.12.6</b> — Upstream Strata v0.2.36.1 sync &amp; NemoChonk-Nano-95B-A7B-Ultra RX 7900 XTX tuning</summary>
+
+- **`2026.12.6` (21 Dec 2026) — Upstream Strata `v0.2.36.1` sync (engine `0.1.88`) & `NemoChonk-Nano-95B-A7B-Ultra` RX 7900 XTX tuning:**
+  - **Upstream `v0.2.36.1` merge (`9c28ae3ee`), TTM cap & CVF hardening (`51c23bb91`, `d8e09bbbf`):** synced `69332f62e` (engine `0.1.88`), bringing native `strata-nemochonk` support and `pp-pool` staging fixes, capping Q4S page-locked tier to 85% of Linux TTM `pages_limit`, hardening `moe_fused_iq.cu` / `prefill.cpp` / `verify.cpp` / `mtp.cpp` / `generate.cpp`, and restoring AMD HIP explicit `--draft-model` Qwen4 pack support.
+  - **`NemoChonk-Nano-95B-A7B-Ultra` bit-exact `gfx1100` defaults & auto VRAM cap (`ffdc6b163`):** promoted `NCX_EARLY=1`, `NCX_HIP_DEDUP=0`, `NCX_HIP_ACT_SKIP=1` *(all HIP)*, `NCX_HIP_BUCKET=0`, `NCX_HIP_W1_RPT=8`, `NCX_PP_STAGE=128`, and `NCX_MTP_DUAL=1` (`0.0` `max_dv` / `max_dl` across `12,666` `golden` positions, `8/8` `gen` exact match), plus Linux sysfs free-VRAM auto-cap (falls back to `23.5 GiB` on 24 GiB cards) — reaching **`95.6 tok/s`** DMTP-5 / `1,829.8` / `2,032.9` prefill at `22.5G` (`+9.3% / +15.1% / +14.9%` vs stock) and **`100.5 tok/s`** DMTP-5 / `1,868.2` / `2,050.5` at `23.5G` (`auto` `23.45G` bench: `1,875.2` / `2,050.6` / `71.25 dec`).
+  - **Opt-in non-bit-exact `strata-nemochonk` kernels (`ffdc6b163`):** added `NCX_HIP_MX_U4=3` (128-bit `uint4` MXFP4 `int32` dp4a), `NCX_HIP_GDP_WY=1` + `NCX_HIP_WY_FUSE=1` (Wave32 BF16 WMMA chunked WY), and `NCX_HIP_MQA_WMMA=1` (Wave32 BF16 WMMA 4-warp MQA) — lifting `22.5G` `n=3` prefill to **`2,300.1 / 2,865.7 tok/s`** (`+44.7% / +61.9%`; `23.0G` `n=1`: `2,336.2 / 2,881.2`) and `23.5G` decode-only DMTP-5 peak to **`103.4 tok/s`** (`PG=0`, `n=1`). ([Section](#nemochonk-nano-95b-a7b-ultra))
 
 - **`2026.12.5` (17 Dec 2026) — Sync to upstream Strata `v0.2.33` (engine `0.1.83`), Issue #16 fixes & adversarial hardening:**
   - **Upstream `v0.2.33` merge (`3496df802`):** synced `4f07a6b18` (engine `0.1.83`), bringing upstream AMD one-engine main route (`QWEN4_HIP_MAIN_CLASSES`), per-class AMD DFlash2 support (`--spec 5` managed default on `gfx11`; custom `--spec 6` preserved via `user_args`), `--kv-grow`, and server/control improvements.
