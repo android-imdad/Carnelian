@@ -645,6 +645,36 @@ class VerifyPackage(unittest.TestCase):
         self.assertEqual(verify.check(folder, run=True, notes=notes), [], notes)
         self.assertTrue(any(n.startswith("--doctor: backend_mode=cuda") for n in notes), notes)
 
+    def test_verify_refuses_a_linux_library_bundled_without_its_dt_soname(self):
+        from tests.terminal.test_engine_deps_linux import make_elf
+        comgr = make_elf(["libc.so.6"], soname="libamd_comgr.so.3")
+        bid = "3f9a1c0b2d4e+rocm7.2-x86_64"
+        stage = self.root / "stage-soname"
+        stage.mkdir()
+        (stage / "strata-nemochonk").write_bytes(b"strata-nemochonk program bytes " * 50)
+        (stage / "BUILD.json").write_text(json.dumps({"version": VERSION, "shape": "nemochonk", "backend": "hip", "build_id": bid}), encoding="utf-8")
+        (stage / "licenses").mkdir()
+        (stage / "licenses" / "NOTICE-nemochonk.txt").write_text((NC / "NOTICE-nemochonk.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        (stage / "libamd_comgr.so.3").write_bytes(comgr)
+        out = self.root / "out-soname"
+        out.mkdir()
+        folder = package_engine.build(stage, "hip", VERSION, "linux-x86_64", out, entry="strata-nemochonk", archs=("gfx1100",),
+                                      build_id=bid, include=["licenses/*"], shape="nemochonk", variant="rx7900")
+        self.assertEqual(verify.check(folder, run=False), [])
+        self.assertEqual(package_engine.main(["--verify", str(folder)]), 0)
+        # Simulate a broken package carrying libamd_comgr.so instead of libamd_comgr.so.3: manifest updated so only the SONAME check fires
+        bad_lib = folder / "libamd_comgr.so"
+        (folder / "libamd_comgr.so.3").rename(bad_lib)
+        manifest = folder / ec.MANIFEST
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        for entry in data["files"]:
+            if entry["path"] == "libamd_comgr.so.3":
+                entry["path"] = "libamd_comgr.so"
+        manifest.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        problems = verify.check(folder, run=False)
+        self.assertTrue(any("libamd_comgr.so.3" in p and "DT_SONAME" in p for p in problems), problems)
+        self.assertEqual(package_engine.main(["--verify", str(folder)]), 1)
+
 
 class FeedRoundTrip(unittest.TestCase):
     def test_the_shape_package_goes_into_the_signed_feed_and_the_control_reads_it(self):

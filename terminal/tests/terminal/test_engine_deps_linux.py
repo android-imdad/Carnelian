@@ -163,6 +163,70 @@ class Collect(unittest.TestCase):
         self.assertTrue(collect_libs.bundled_anyway("libfoo.so.2", ["libfoo.so*"]))
         self.assertTrue((ROOT.parent / "tools" / "packaging" / "notices" / "libatomic.txt").is_file())
 
+    def test_also_bundles_dlopened_library_under_its_dt_soname_without_readelf(self):
+        """Issue #20: --also 'libamd_comgr.so*' hits libamd_comgr.so first alphabetically; it must still bundle the real file under DT_SONAME (libamd_comgr.so.3), even without readelf or under a non-English locale, and pull its transitive deps."""
+        if os.name == "nt":
+            self.skipTest("POSIX symlinks")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rocm = root / "rocm" / "lib"
+            rocm.mkdir(parents=True)
+            llvm = rocm / "llvm" / "lib"
+            llvm.mkdir(parents=True)
+            real_comgr = rocm / "libamd_comgr.so.3.5.0"
+            real_comgr.write_bytes(make_elf(["libLLVM.so.24", "libc.so.6"], soname="libamd_comgr.so.3"))
+            os.symlink("libamd_comgr.so.3.5.0", rocm / "libamd_comgr.so.3")
+            os.symlink("libamd_comgr.so.3", rocm / "libamd_comgr.so")
+            real_llvm = llvm / "libLLVM.so.24"
+            real_llvm.write_bytes(make_elf(["libc.so.6"], soname="libLLVM.so.24"))
+            binary = root / "strata-nemochonk"
+            binary.write_bytes(make_elf(["libc.so.6"]))
+            out = root / "stage"
+
+            def deps(item, _search):
+                name = Path(item).name
+                if name == "libamd_comgr.so.3":
+                    return {"libLLVM.so.24": str(real_llvm), "libc.so.6": "/usr/lib/libc.so.6"}, []
+                return {"libc.so.6": "/usr/lib/libc.so.6"}, []
+
+            with mock.patch.object(collect_libs, "dependencies", deps), \
+                    mock.patch.object(collect_libs.subprocess, "run", side_effect=AssertionError("soname must not shell out to readelf")):
+                self.assertEqual(collect_libs.main([
+                    "--binary", str(binary), "--out", str(out),
+                    "--search", str(rocm), "--search", str(llvm),
+                    "--also", "libamd_comgr.so*",
+                ]), 0)
+            comgr = out / "libamd_comgr.so.3"
+            self.assertTrue(comgr.is_file() and not comgr.is_symlink())
+            self.assertEqual(comgr.read_bytes(), real_comgr.read_bytes())
+            self.assertFalse((out / "libamd_comgr.so").exists())
+            self.assertTrue((out / "libLLVM.so.24").is_file())
+
+    def test_also_still_bundles_soname_when_ldd_copied_unversioned_name(self):
+        """If ldd resolved an unversioned DT_NEEDED (libamd_comgr.so) to a file whose DT_SONAME is libamd_comgr.so.3, the SONAME file is bundled too."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rocm = root / "rocm" / "lib"
+            rocm.mkdir(parents=True)
+            real_comgr = rocm / "libamd_comgr.so"
+            real_comgr.write_bytes(make_elf(["libc.so.6"], soname="libamd_comgr.so.3"))
+            binary = root / "strata-nemochonk"
+            binary.write_bytes(make_elf(["libamd_comgr.so", "libc.so.6"]))
+            out = root / "stage"
+
+            def deps(item, _search):
+                if Path(item).name == "strata-nemochonk":
+                    return {"libamd_comgr.so": str(real_comgr), "libc.so.6": "/usr/lib/libc.so.6"}, []
+                return {"libc.so.6": "/usr/lib/libc.so.6"}, []
+
+            with mock.patch.object(collect_libs, "dependencies", deps):
+                self.assertEqual(collect_libs.main([
+                    "--binary", str(binary), "--out", str(out),
+                    "--search", str(rocm), "--also", "libamd_comgr.so*",
+                ]), 0)
+            self.assertTrue((out / "libamd_comgr.so.3").is_file())
+            self.assertEqual((out / "libamd_comgr.so.3").read_bytes(), real_comgr.read_bytes())
+
 
 @unittest.skipUnless(FINAL4.is_dir(), "the published 0.2.14 files are only on the owner PC (C:\\rc214\\FINAL4\\UPLOAD) or in STRATA_FINAL4_DIR")
 class PublishedPackages(unittest.TestCase):

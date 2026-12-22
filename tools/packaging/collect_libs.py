@@ -178,15 +178,24 @@ def is_elf(path: Path) -> bool:
 
 
 def soname(path: Path) -> str | None:
-    """The library's own name (DT_SONAME), which is the name its users ask the loader for."""
-    done = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True)
-    match = re.search(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", done.stdout)
-    return match.group(1) if match else None
+    """The library's own name (DT_SONAME), which is the name its users ask the loader for.
+
+    Read directly from the ELF dynamic section via elf_check (no readelf subprocess, immune to locale
+    translations of `Library soname: [...]` that previously fell back to unversioned `.so` names)."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import elf_check
+    try:
+        return elf_check.soname(Path(path).read_bytes())
+    except OSError:
+        return None
 
 
 def dependencies(binary: Path, search: list[str]) -> tuple[dict[str, str], list[str]]:
     """{soname: resolved path} and the sonames ldd could not find."""
     env = dict(os.environ)
+    env["LC_ALL"] = "C"
     env["LD_LIBRARY_PATH"] = ":".join(search + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
     done = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, env=env, timeout=120)
     found, missing = {}, []
@@ -218,58 +227,63 @@ def main(argv=None) -> int:
     system: set[str] = set()
     queue = [a.binary]
     seen = set()
-    while queue:
-        item = queue.pop()
-        if item in seen:
-            continue
-        seen.add(item)
-        found, missing = dependencies(item, a.search)
-        for name in missing:
-            if not is_driver(name):
-                print(f"WARNING: {item.name} needs {name}, which ldd cannot find", file=sys.stderr)
-        for name, path in found.items():
-            if is_driver(name):
+    soname_cache: dict[Path, str | None] = {}
+
+    def cached_soname(path: Path) -> str | None:
+        if path not in soname_cache:
+            soname_cache[path] = soname(path)
+        return soname_cache[path]
+
+    def drain() -> None:
+        while queue:
+            item = queue.pop()
+            if item in seen:
                 continue
-            if is_system(path) and not bundled_anyway(name, a.bundle_system):
-                system.add(name)
-                continue
-            if name in copied:
-                continue
-            real = Path(path).resolve()
-            _copy(real, a.out / name)                    # the real file under its soname (a package holds no symlinks)
-            copied[name] = str(real)
-            if is_system(path):
-                copy_notice(name, a.out, path)
-            queue.append(a.out / name)
+            seen.add(item)
+            found, missing = dependencies(item, a.search)
+            for name in missing:
+                if not is_driver(name):
+                    print(f"WARNING: {item.name} needs {name}, which ldd cannot find", file=sys.stderr)
+            for name, path in found.items():
+                if is_driver(name) or "/" in name or "\\" in name:
+                    continue
+                if is_system(path) and not bundled_anyway(name, a.bundle_system):
+                    system.add(name)
+                    continue
+                real = Path(path).resolve()
+                sn = cached_soname(real)
+                targets = [name]
+                if sn and "/" not in sn and "\\" not in sn and sn != name and not is_driver(sn):
+                    targets.append(sn)
+                for target in targets:
+                    if target in copied:
+                        continue
+                    _copy(real, a.out / target)          # the real file under its soname (a package holds no symlinks)
+                    copied[target] = str(real)
+                    if is_system(path):
+                        copy_notice(target, a.out, path)
+                    queue.append(a.out / target)
+
+    drain()
     for pattern in a.also:
         hits = [Path(d) / n for d in a.search if os.path.isdir(d) for n in sorted(os.listdir(d)) if fnmatch.fnmatch(n, pattern)]
         if not hits:
             print(f"WARNING: --also {pattern!r} matched nothing in {a.search}", file=sys.stderr)
         for hit in hits:
-            if not hit.is_file() or not is_elf(hit):
+            if not hit.is_file() or not is_elf(hit) or is_driver(hit.name):
                 continue
             real = hit.resolve()
-            if str(real) in copied.values():          # libX.so -> libX.so.1 -> libX.so.1.2.3: one file, one name (the soname)
+            sn = cached_soname(real)
+            bare_sn = sn if (sn and "/" not in sn and "\\" not in sn) else None
+            name = bare_sn or hit.name
+            if is_driver(name) or name in copied:
                 continue
-            name = soname(real) or hit.name
-            if name in copied:
+            if bare_sn is None and str(real) in copied.values():  # no DT_SONAME: one file, one name
                 continue
             _copy(real, a.out / name)
             copied[name] = str(real)
-            found, missing = dependencies(a.out / name, a.search)
-            for dep in missing:
-                if not is_driver(dep):
-                    print(f"WARNING: {name} needs {dep}, which ldd cannot find", file=sys.stderr)
-            for dep, path in found.items():
-                if is_driver(dep) or dep in copied:
-                    continue
-                if is_system(path) and not bundled_anyway(dep, a.bundle_system):
-                    system.add(dep)
-                else:
-                    _copy(Path(path).resolve(), a.out / dep)
-                    copied[dep] = str(Path(path).resolve())
-                    if is_system(path):
-                        copy_notice(dep, a.out, path)
+            queue.append(a.out / name)
+        drain()
     for spec in a.data:
         src, _, dest = spec.partition("=")
         if not dest:

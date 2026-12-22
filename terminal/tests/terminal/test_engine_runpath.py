@@ -42,6 +42,41 @@ class Elf(unittest.TestCase):
         self.assertEqual(elf_check.runpath_entries(b"not an elf" * 20), [])
         self.assertEqual(elf_check.runpath_entries(b"\x7fELF" + bytes(10)), [])                                                                                          # truncated: no entries, no crash
 
+    def test_soname_is_read_from_section_and_program_headers(self):
+        self.assertEqual(elf_check.soname(elf_with(["libamd_comgr.so.3"], tag=14)), "libamd_comgr.so.3")
+        self.assertEqual(elf_check.soname(elf_with(["libamd_comgr.so.3"], tag=14, big=True)), "libamd_comgr.so.3")
+        self.assertIsNone(elf_check.soname(elf_with(["$ORIGIN"])))
+        self.assertIsNone(elf_check.soname(b"not an elf" * 20))
+        # stripped section headers (shnum=0): fallback to PT_DYNAMIC + PT_LOAD
+        dynstr = b"\0libamd_comgr.so.3\0"
+        phoff, phentsize, phnum = 64, 56, 2
+        off_dynstr = phoff + phentsize * phnum
+        off_dyn = (off_dynstr + len(dynstr) + 7) // 8 * 8
+        dyn = struct.pack("<qQ", 5, 0x1000 + off_dynstr) + struct.pack("<qQ", 14, 1) + struct.pack("<qQ", 0, 0)
+        total = off_dyn + len(dyn)
+        header = (b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) +
+                  struct.pack("<HHIQQQIHHHHHH", 3, 0x3E, 1, 0, phoff, 0, 0, 64, phentsize, phnum, 0, 0, 0))
+        ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, total, total, 0x1000)
+        ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, off_dyn, 0x1000 + off_dyn, 0x1000 + off_dyn, len(dyn), len(dyn), 8)
+        raw = header + ph_load + ph_dyn + dynstr + bytes(off_dyn - off_dynstr - len(dynstr)) + dyn
+        self.assertEqual(elf_check.soname(raw), "libamd_comgr.so.3")
+        # malformed sh_link=0 and out-of-bounds DT_SONAME offset must return None instead of reading adjacent bytes
+        bad_shlink = bytearray(elf_with(["libamd_comgr.so.3"], tag=14))
+        shoff, = struct.unpack_from("<Q", bad_shlink, 0x28)
+        struct.pack_into("<I", bad_shlink, shoff + 64 + 40, 0)                      # .dynamic sh_link = 0 (SHT_NULL)
+        self.assertIsNone(elf_check.soname(bytes(bad_shlink)))
+        bad_off = bytearray(elf_with(["libamd_comgr.so.3"], tag=14))
+        dyn_off, = struct.unpack_from("<Q", bad_off, shoff + 64 + 24)
+        struct.pack_into("<Q", bad_off, dyn_off + 8, 999)                           # DT_SONAME past .dynstr sh_size
+        self.assertIsNone(elf_check.soname(bytes(bad_off)))
+        # ./ prefixed paths in explicit files list normalize cleanly
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            lib = elf_with(["libamd_comgr.so.3"], tag=14)
+            (p / "libamd_comgr.so").write_bytes(lib)
+            (p / "libamd_comgr.so.3").write_bytes(lib)
+            self.assertEqual(elf_check.soname_problems(p, ["./libamd_comgr.so", "./libamd_comgr.so.3"]), [])
+
 
 class Packaging(unittest.TestCase):
     def package(self, td, target, programs):
@@ -103,6 +138,16 @@ class Packaging(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 self.package(td, "linux-x86_64", {"strata": elf_with_phdr(0x1000, 0x100, 0x5000, 16)})
             self.assertIn(".dynstr", str(caught.exception))
+
+    def test_a_linux_library_bundled_without_its_dt_soname_is_refused(self):
+        lib = elf_with(["libamd_comgr.so.3"], tag=14)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            with self.assertRaises(SystemExit) as caught:
+                self.package(td, "linux-x86_64", {"strata": elf_with(["$ORIGIN"]), "libamd_comgr.so": lib})
+            self.assertIn("libamd_comgr.so.3", str(caught.exception))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            folder = self.package(td, "linux-x86_64", {"strata": elf_with(["$ORIGIN"]), "libamd_comgr.so.3": lib})
+            self.assertTrue((folder / "libamd_comgr.so.3").is_file())
 
 
 if __name__ == "__main__":

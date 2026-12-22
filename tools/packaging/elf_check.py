@@ -13,7 +13,7 @@ import struct
 import sys
 from pathlib import Path
 
-DT_STRTAB, DT_STRSZ, DT_RPATH, DT_RUNPATH = 5, 10, 15, 29
+DT_STRTAB, DT_STRSZ, DT_SONAME, DT_RPATH, DT_RUNPATH = 5, 10, 14, 15, 29
 PT_LOAD, PT_DYNAMIC = 1, 2
 
 
@@ -112,6 +112,137 @@ def runpath_entries(data: bytes) -> list[str]:
         return []
 
 
+def soname(data: bytes) -> str | None:
+    """The DT_SONAME string of an ELF image (bytes), or None when absent or not an ELF file.
+
+    Reads the dynamic section directly from the ELF bytes (no readelf subprocess, immune to locale
+    translations of `Library soname: [...]`), trying SHT_DYNAMIC first and falling back to PT_DYNAMIC + PT_LOAD."""
+    if not is_elf(data) or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return None
+    is64 = data[4] == 2
+    e = "<" if data[5] == 1 else ">"
+    step = 16 if is64 else 8
+    dyn_fmt = e + ("qQ" if is64 else "iI")
+    try:
+        if is64:
+            phoff, shoff = struct.unpack_from(e + "QQ", data, 0x20)
+            phentsize, phnum, shentsize, shnum = struct.unpack_from(e + "HHHH", data, 0x36)
+        else:
+            phoff, shoff = struct.unpack_from(e + "II", data, 0x1C)
+            phentsize, phnum, shentsize, shnum = struct.unpack_from(e + "HHHH", data, 0x2A)
+    except struct.error:
+        return None
+    if shnum > 0:
+        try:
+            sections = []
+            for i in range(shnum):
+                o = shoff + i * shentsize
+                fmt = "IIQQQQIIQQ" if is64 else "IIIIIIIIII"
+                _name, typ, _flags, _addr, off, size, link, _info, _align, _entsize = struct.unpack_from(e + fmt, data, o)
+                sections.append((typ, off, size, link))
+            saw_dynamic = False
+            for typ, off, size, link in sections:
+                if typ != 6:                                                # SHT_DYNAMIC
+                    continue
+                if not (0 < link < len(sections)) or sections[link][0] != 3:  # must link a valid SHT_STRTAB
+                    continue
+                stroff, strsz = sections[link][1], sections[link][2]
+                if stroff + strsz > len(data):
+                    continue
+                saw_dynamic = True
+                end_dyn = min(off + size - (size % step), len(data) - (len(data) - off) % step) if off <= len(data) else off
+                for p in range(off, end_dyn, step):
+                    tag, val = struct.unpack_from(dyn_fmt, data, p)
+                    if tag == 0:
+                        break
+                    if tag == DT_SONAME:
+                        if val >= strsz:
+                            return None
+                        end = data.index(b"\0", stroff + val, stroff + strsz)
+                        name = data[stroff + val:end].decode("utf-8", "replace")
+                        return name or None
+            if saw_dynamic:
+                return None
+        except (struct.error, ValueError, IndexError):
+            pass
+    if phnum > 0:
+        try:
+            loads: list[tuple[int, int, int]] = []
+            dyns: list[tuple[int, int]] = []
+            for i in range(phnum):
+                o = phoff + i * phentsize
+                if is64:
+                    ptyp, _flags, poff, pvaddr, _ppaddr, pfilesz, _pmemsz, _palign = struct.unpack_from(e + "IIQQQQQQ", data, o)
+                else:
+                    ptyp, poff, pvaddr, _ppaddr, pfilesz, _pmemsz, _flags, _palign = struct.unpack_from(e + "IIIIIIII", data, o)
+                if ptyp == PT_LOAD:
+                    loads.append((pvaddr, pfilesz, poff))
+                elif ptyp == PT_DYNAMIC:
+                    dyns.append((poff, pfilesz))
+            for off, size in dyns:
+                strtab: int | None = None
+                strsz: int | None = None
+                soname_off: int | None = None
+                end_dyn = min(off + size - (size % step), len(data) - (len(data) - off) % step) if off <= len(data) else off
+                for p in range(off, end_dyn, step):
+                    tag, val = struct.unpack_from(dyn_fmt, data, p)
+                    if tag == 0:
+                        break
+                    if tag == DT_STRTAB:
+                        strtab = val
+                    elif tag == DT_STRSZ:
+                        strsz = val
+                    elif tag == DT_SONAME:
+                        soname_off = val
+                if strtab is not None and soname_off is not None:
+                    if strsz is not None and soname_off >= strsz:
+                        return None
+                    for pvaddr, pfilesz, poff in loads:
+                        if pvaddr <= strtab and strtab + soname_off < pvaddr + pfilesz:
+                            s = poff + (strtab - pvaddr) + soname_off
+                            lim = min(poff + pfilesz, len(data))
+                            if strsz is not None:
+                                lim = min(lim, poff + (strtab - pvaddr) + strsz)
+                            if s >= lim:
+                                return None
+                            end = data.index(b"\0", s, lim)
+                            name = data[s:end].decode("utf-8", "replace")
+                            return name or None
+        except (struct.error, ValueError, IndexError):
+            return None
+    return None
+
+
+def soname_problems(folder: Path, files: list[str] | None = None) -> list[str]:
+    """One line per bundled ELF library whose DT_SONAME is not present as a regular file beside it (a package holds no
+    symlinks, so a dlopen/implib-gen lookup by SONAME fails if the file was bundled under an unversioned .so name)."""
+    folder = Path(folder)
+    rels = [Path(f).as_posix() for f in files] if files is not None else [p.relative_to(folder).as_posix() for p in sorted(folder.rglob("*")) if p.is_file() and not p.is_symlink()]
+    held = set(rels)
+    out: list[str] = []
+    for rel in rels:
+        p = folder / rel
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            if p.stat().st_size < 64:
+                continue
+            with p.open("rb") as fh:
+                if fh.read(4) != b"\x7fELF":
+                    continue
+            data = p.read_bytes()
+        except OSError:
+            continue
+        sn = soname(data)
+        if not sn or "/" in sn or "\\" in sn or Path(rel).name == sn:
+            continue
+        parent = Path(rel).parent.as_posix()
+        sibling = sn if parent == "." else f"{parent}/{sn}"
+        if sibling not in held:
+            out.append(f"{rel}: DT_SONAME is {sn!r}, which is not bundled beside it (dlopen / loader lookup by SONAME will fail)")
+    return out
+
+
 def bad_entries(data: bytes) -> list[str]:
     """The RUNPATH / RPATH entries of an ELF image that do not start with $ORIGIN (`\\$ORIGIN` / `${ORIGIN}` count as $ORIGIN)."""
     return [p for p in runpath_entries(data) if not p.startswith(("$ORIGIN", "${ORIGIN}"))]
@@ -167,6 +298,10 @@ def main(argv=None) -> int:
     for root in paths:
         for f in ([root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())):
             for line in problems(f):
+                print(line)
+                status = 1
+        if root.is_dir():
+            for line in soname_problems(root):
                 print(line)
                 status = 1
     return status

@@ -261,6 +261,10 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             if bad:
                 raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
                                  + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
+            bad_soname = elf_check.soname_problems(staging, [f["path"] for f in files])
+            if bad_soname:
+                raise SystemExit("refusing to package: a bundled library's filename does not match its DT_SONAME and the SONAME file is missing:\n  "
+                                 + "\n  ".join(bad_soname) + "\nBundle the library under its DT_SONAME (see tools/packaging/collect_libs.py).")
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -438,6 +442,12 @@ def main(argv: list[str] | None = None) -> int:
                 _refuse_too_new_for_mac(a.verify)
             except SystemExit as exc:
                 print(f"{a.verify}: REFUSED: {exc}")
+                return 1
+        if component.platform.startswith("linux"):
+            bad_sn = elf_check.soname_problems(a.verify, [rel for rel, _, _ in component.files])
+            if bad_sn:
+                for line in bad_sn:
+                    print(f"{a.verify}: REFUSED: {line}")
                 return 1
         bad = binary_deps.uncovered(a.verify)
         if bad:
