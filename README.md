@@ -17,10 +17,15 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.6`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.36.1` / engine `0.1.88`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs free-VRAM auto-cap), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.7`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.36.1` / engine `0.1.88`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs free-VRAM auto-cap), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.6</b> — Upstream Strata v0.2.36.1 sync &amp; NemoChonk-Nano-95B-A7B-Ultra RX 7900 XTX tuning</summary>
+<summary><b>What's New in Carnelian 2026.12.7</b> — HIP build, full-ninja link, and NemoChonk SONAME packaging fixes (#18, #19, #20)</summary>
+
+- **`2026.12.7` (22 Dec 2026) — HIP build, full-ninja link, and NemoChonk SONAME packaging fixes (`#18`, `#19`, `#20`):**
+  - **HIP prefill compile fix (`aacd0a043`, `#18`):** carried `nvfp4_lora_block` on `FusedLayerPlan` and unpacked it in the layer loop so HIP builds compile cleanly on `q4_lite` and `flash_next`.
+  - **Full ninja link fix (`e479dbcae`, `#19`):** linked `strata_kernels_cpu` on `strata_core` (`PRIVATE $<LINK_ONLY:strata_kernels_cpu>`) and `strata-device` so `strata-device` and sibling `strata_kernels` targets link cleanly in full ninja builds, and guarded `native_expert_down_ref_test` behind the `ggml-base` condition when `STRATA_BUILD_TESTS=OFF`.
+  - **Linux packaging `DT_SONAME` & `is_system()` fixes (`f26c68ded`, `8270aa80b`, `#20`):** read ELF `DT_SONAME` directly in Python (`elf_check.soname()`) instead of locale-sensitive `readelf -d` parsing, resolved `DT_SONAME` before deduplicating `--also` matches (bundling `libamd_comgr.so.3` instead of `libamd_comgr.so`), normalized `ldd` paths in `collect_libs.is_system()`, and enforced `elf_check.soname_problems()` in `package_engine.py` (`build` and `--verify`) and `nemochonk/verify_pkg.py`.
 
 - **`2026.12.6` (21 Dec 2026) — Upstream Strata `v0.2.36.1` sync (engine `0.1.88`) & `NemoChonk-Nano-95B-A7B-Ultra` RX 7900 XTX tuning:**
   - **Upstream `v0.2.36.1` merge (`9c28ae3ee`), TTM cap & CVF hardening (`51c23bb91`, `d8e09bbbf`):** synced `69332f62e` (engine `0.1.88`), bringing native `strata-nemochonk` support and `pp-pool` staging fixes, capping Q4S page-locked tier to 85% of Linux TTM `pages_limit`, hardening `moe_fused_iq.cu` / `prefill.cpp` / `verify.cpp` / `mtp.cpp` / `generate.cpp`, and restoring AMD HIP explicit `--draft-model` Qwen4 pack support.
