@@ -177,6 +177,7 @@ class CollectLibs(unittest.TestCase):
             self.assertTrue(collect_libs.is_elf(lib))
             self.assertFalse(collect_libs.is_elf(text))
         self.assertTrue(collect_libs.is_system("/lib/x86_64-linux-gnu/libc.so.6"))
+        self.assertTrue(collect_libs.is_system("/tmp/stage/../../lib/libc.so.6"))
         self.assertFalse(collect_libs.is_system("/usr/local/cuda/lib64/libcudart.so.13"))
         self.assertTrue(collect_libs.is_driver("libcuda.so.1"))
         self.assertFalse(collect_libs.is_driver("libcublas.so.13"))

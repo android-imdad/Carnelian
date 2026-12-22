@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -58,7 +59,7 @@ NOTICES = Path(__file__).resolve().parent / "notices"
 
 
 def is_system(path: str) -> bool:
-    return path.startswith(SYSTEM_DIRS)
+    return posixpath.normpath(path).startswith(SYSTEM_DIRS)
 
 
 def bundled_anyway(name: str, extra: list[str] | tuple[str, ...] = ()) -> bool:
