@@ -19,12 +19,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+  # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), and
+  # strata_kernels (src/kernels/cuda/lora_adapter.cu) calls kernels::cpu::hadamard_*(), both in strata_kernels_cpu.
+  # Link it as LINK_ONLY on strata_core so every target linking strata_core or strata_kernels resolves them without
+  # importing strata_kernels_cpu's compile definitions.
+  target_link_libraries(strata_core PRIVATE $<LINK_ONLY:strata_kernels_cpu>)
 
   add_executable(strata-device src/core/device_main.cpp)
-  target_link_libraries(strata-device PRIVATE strata_core)
+  target_link_libraries(strata-device PRIVATE strata_core strata_kernels_cpu)
 
   # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu:
-  # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
+  # the programs below also list it explicitly on the link line.
   add_executable(strata-load src/core/load_main.cpp)
   target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
 
@@ -1025,13 +1030,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(native_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
-  # native_expert_grouped (gate/up, SwiGLU, q8_1 of H, down) against ggml's own dequantization, for the IQ2_XXS / IQ2_XS / IQ2_S
-  # downs next to the down types that were already supported (GPU, synthetic, no model)
-  add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
-  target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
-  add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
-  set_tests_properties(native_expert_down_ref_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  if(STRATA_NATIVE_EXPERTS AND (STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT))
+    # native_expert_grouped (gate/up, SwiGLU, q8_1 of H, down) against ggml's own dequantization, for the IQ2_XXS / IQ2_XS / IQ2_S
+    # downs next to the down types that were already supported (GPU, synthetic, no model)
+    add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
+    target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+    add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
+    set_tests_properties(native_expert_down_ref_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
   add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
   target_include_directories(native_i8_parity PRIVATE ${_strata_gpu_include_directories})
