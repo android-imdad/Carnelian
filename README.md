@@ -7,8 +7,13 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — DFlash-2 decode, cold prefill, and VRAM summary card" width="100%" />
+</p>
+
+<p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#nemochonk-nano-95b-a7b-ultra">NemoChonk 95B</a> ·
+  <a href="#muse-glimmer-15-30b">Muse-Glimmer 30B</a> ·
   <a href="#where-the-time-goes">Bottlenecks</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#recommended-settings">Settings</a> ·
@@ -124,6 +129,23 @@
 - **Full architecture & CUDA/multi-GPU reference:** [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
 
 </details>
+
+---
+
+## Muse-Glimmer 1.5 30B
+
+*RX 7900 XTX (`gfx1100`, 24 GiB) · Ryzen 7 9800X3D · 62 GiB DDR5 · `build-glimmer-hip/strata-glimmer` (zero BLAS) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.74 GiB`) · `--ctx 32768 --temp 0` (`chat8` × 200 gen, `MemoryMax=40G MemorySwapMax=0`).*
+
+| Model | Mode | `chat8` Dec Med (Max) | `tau` | `pp4k` | `pp16k` | Peak Card VRAM / GTT | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `UD-Q4_K_XL` (`14.60 GiB`, pure `Q4_K`) | Plain (`T=1`) | `49.57` (`52.02`) tok/s | `1.078` | — | — | `16.69G` / `0.09G` | ref |
+| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `83.85` (`158.91`) tok/s | `3.563` | `1,204.9` | `1,149.7` | `18.74G` / `0.07G` | ref |
+| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.8** *(`uint4`)* | **`84.31`** (`159.40`) tok/s | `3.563` | — | — | `18.74G` / `0.07G` | **`8/8`** |
+| `GSQ-RCO-IQ3_S` (`12.51 GiB`, `+2.13G` repacked) | Plain (`T=1`) | `51.34` (`56.53`) tok/s | `1.065` | — | — | `15.54G` / `0.08G` | ref |
+| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `79.60` (`163.12`) tok/s | `3.419` | `1,284.9` | `1,235.2` | `17.86G` / `0.06G` | ref |
+| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.8** *(`uint4`/`uint2`)* | **`80.06`** (`163.72`) tok/s | `3.419` | — | — | `17.86G` / `0.06G` | **`8/8`** |
+
+- **Notes:** Both quantizations fit 100% in VRAM on a single 24 GiB RX 7900 XTX (`GLIMMER_IQ_REPACK=1` adds `+2.13 GiB` on `IQ3_S` but speeds up DFlash-2 verify vs `REPACK=0`). Prefill `pp4k` / `pp16k` numbers use repeating prose (`suffix 126/126`). `k_hip_wmma_q256` currently averages `478–565 GB/s` vs `974 GB/s` GDDR6 peak (room for further kernel tuning).
 
 ---
 
