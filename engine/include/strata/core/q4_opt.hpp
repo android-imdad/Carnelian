@@ -4,9 +4,10 @@
 // leaves it undefined and compiles the text it had before: the changes sit inside #ifdef STRATA_Q4_OPT, and `q4_opt_enabled()` is a constant false there.
 // In a q4_lite build STRATA_Q4_OPT=0 in the environment switches the changes off again (the unpatched engine's paths, for an A/B on the same binary).
 //
-// On HIP the paths are OFF at run time except on the cards that switch them on: the STRATA_RDNA23 cards (rdna23_active(), strata/core/rdna23_opt.hpp) and, in a build
-// with -DSTRATA_HALO_Q4_BUILD=ON (off by default), the Strix Halo with STRATA_HALO_Q4=1 (gfx1151, 40 CUs, integrated: strata/core/halo_q4.hpp).  A gfx1100 or any
-// other card running that binary takes the paths it took before.  STRATA_HALO_Q4_EXACT=1 keeps the bitwise parts only (the 256 x 8 router on the
+// On HIP the paths are OFF at run time except on the cards that switch them on: the STRATA_RDNA23 cards (rdna23_active(), strata/core/rdna23_opt.hpp), the
+// RX 7900 XTX with STRATA_XTX_Q4=1 (gfx1100, 96 CUs: strata/core/xtx_q4.hpp) and, in a build
+// with -DSTRATA_HALO_Q4_BUILD=ON (off by default), the Strix Halo with STRATA_HALO_Q4=1 (gfx1151, 40 CUs, integrated: strata/core/halo_q4.hpp).  Any other
+// card, and these cards without their switch, take the paths they took before.  STRATA_HALO_Q4_EXACT=1 keeps the bitwise parts only (the 256 x 8 router on the
 // logits rounds its weights differently from router_top10: q4_router_fast is false there).
 #pragma once
 
@@ -21,6 +22,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include <atomic>
 #include <cuda_runtime.h>
+#if defined(STRATA_Q4_OPT)
+#include "strata/core/xtx_q4.hpp"
+#endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
 #endif
@@ -56,7 +60,8 @@ inline bool q4_opt_discrete_rdna3() noexcept {
 
 inline bool q4_opt_explicit_preset_active() noexcept {
     if (strata::core::rdna23_active()) return true;
-    if (strata::core::r9700_q4_active()) return true;
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) return true;
+    if (strata::core::xtx_q4_active()) return true;
     if (strata::core::q4_arch_enabled()) return true;
 #if defined(STRATA_HALO_Q4_BUILD)
     if (strata::core::halo_q4_active()) return true;
@@ -78,6 +83,7 @@ inline bool q4_opt_enabled() {
     if (env == 1) return true;
     if (strata::core::rdna23_active()) return true;
     if (strata::core::r9700_q4_active()) return !strata::core::r9700_q4_exact();
+    if (strata::core::xtx_q4_active()) return true;
     if (strata::core::q4_arch_enabled()) return true;
 #if defined(STRATA_HALO_Q4_BUILD)
     if (strata::core::halo_q4_active()) return true;

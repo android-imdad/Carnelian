@@ -63,6 +63,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_ATTN_LANECELL", "0"},
 #endif
         {"STRATA_ATTN_MERGE_V2", "1"},
+        {"STRATA_ATTN_V3", "1"},
+        {"STRATA_SELECT_LONG", "1"},
         {"STRATA_EXPERT_V2", "1"},
         {"STRATA_EXPERT_V2K", "1"},
         {"STRATA_EXPDEC", "1"},

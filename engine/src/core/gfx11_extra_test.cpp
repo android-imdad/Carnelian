@@ -56,8 +56,8 @@ int main() {
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
 #if defined(STRATA_Q4_OPT)
-        CHECK(ex_lin.size() == 36);
-        CHECK(ex_win.size() == 36);
+        CHECK(ex_lin.size() == 38);
+        CHECK(ex_win.size() == 38);
         CHECK(wm.size() == 15);
         CHECK(has_kv(ex_lin, "STRATA_QFUSE_HC_LOCAL", "0"));
         CHECK(has_kv(ex_lin, "STRATA_GRUP_WIDE_G", "2"));
@@ -73,8 +73,8 @@ int main() {
         CHECK(!has_kv(ex_win, "STRATA_SIDE_MIXER", "2"));
         CHECK(!has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1"));
 #else
-        CHECK(ex_lin.size() == 25);
-        CHECK(ex_win.size() == 27);
+        CHECK(ex_lin.size() == 27);
+        CHECK(ex_win.size() == 29);
         CHECK(wm.size() == 15);
         CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "0"));
         CHECK(has_kv(ex_lin, "STRATA_QFUSE_HC_LOCAL", "0"));
@@ -85,6 +85,8 @@ int main() {
         CHECK(has_kv(wm, "STRATA_Q6_RDNA_WIDE", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_V3", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_SELECT_LONG", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_HEAD_MIX_MULTI", "1"));
@@ -94,6 +96,7 @@ int main() {
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
         CHECK(has_kv(wm, "STRATA_HIP_WMMA", "1"));
         CHECK(has_kv(wm, "STRATA_SELECT_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_PF_HCDOWN", "1"));
         CHECK(!has_kv(wm, "STRATA_GDN_CHUNKED", "1"));
         CHECK(has_kv(wm, "STRATA_PF_F16", "2"));
         CHECK(has_kv(wm, "STRATA_PF_P1A", "1"));
