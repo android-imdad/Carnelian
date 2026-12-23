@@ -416,35 +416,69 @@ struct WaveWeightBuf {
     uint32_t v[8][kTotalP];
 };
 
+template <>
+struct WaveWeightBuf<144> {
+    uint4 v[8];
+};
+
+template <>
+struct WaveWeightBuf<136> {
+    uint2 v0[8];
+    uint2 v1[8];
+};
+
 template <int BBYTES>
 __device__ __forceinline__ void prefetch_wave_weights(
     WaveWeightBuf<BBYTES>& buf,
     const uint8_t* const (&w_ptrs)[8],
     size_t blk_off, int lane) {
-    constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
-    constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
     const int w_col = lane & 15;
+    if constexpr (BBYTES == 144) {
+        if (w_col < 9) {
+            const size_t off = blk_off + static_cast<size_t>(w_col * 16);
 #pragma unroll
-    for (int fp = 0; fp < FULL_PASSES; ++fp) {
-        const size_t off = blk_off + static_cast<size_t>(fp * 64 + w_col * 4);
+            for (int p = 0; p < 8; ++p) {
+                buf.v[p] = __ldg(reinterpret_cast<const uint4*>(w_ptrs[p] + off));
+            }
+        }
+    } else if constexpr (BBYTES == 136) {
+        const size_t off0 = blk_off + static_cast<size_t>(w_col * 8);
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            buf.v[p][fp] = ld_g_u32_a2(w_ptrs[p] + off);
+            buf.v0[p] = __ldg(reinterpret_cast<const uint2*>(w_ptrs[p] + off0));
         }
-    }
-    if constexpr (REM_WORDS > 0) {
-        const int tail_off = FULL_PASSES * 64 + w_col * 4;
-        if (tail_off + 4 <= BBYTES) {
-            const size_t off = blk_off + static_cast<size_t>(tail_off);
+        if (w_col == 0) {
+            const size_t off1 = blk_off + 128u;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                buf.v[p][FULL_PASSES] = ld_g_u32_a2(w_ptrs[p] + off);
+                buf.v1[p] = __ldg(reinterpret_cast<const uint2*>(w_ptrs[p] + off1));
             }
-        } else if (tail_off + 2 <= BBYTES) {
-            const size_t off = blk_off + static_cast<size_t>(tail_off);
+        }
+    } else {
+        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
+        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
+#pragma unroll
+        for (int fp = 0; fp < FULL_PASSES; ++fp) {
+            const size_t off = blk_off + static_cast<size_t>(fp * 64 + w_col * 4);
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                buf.v[p][FULL_PASSES] = static_cast<uint32_t>(ld_g_u16(w_ptrs[p] + off));
+                buf.v[p][fp] = ld_g_u32_a2(w_ptrs[p] + off);
+            }
+        }
+        if constexpr (REM_WORDS > 0) {
+            const int tail_off = FULL_PASSES * 64 + w_col * 4;
+            if (tail_off + 4 <= BBYTES) {
+                const size_t off = blk_off + static_cast<size_t>(tail_off);
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    buf.v[p][FULL_PASSES] = ld_g_u32_a2(w_ptrs[p] + off);
+                }
+            } else if (tail_off + 2 <= BBYTES) {
+                const size_t off = blk_off + static_cast<size_t>(tail_off);
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    buf.v[p][FULL_PASSES] = static_cast<uint32_t>(ld_g_u16(w_ptrs[p] + off));
+                }
             }
         }
     }
@@ -454,20 +488,50 @@ template <int BBYTES, int W_STRIDE>
 __device__ __forceinline__ void commit_wave_weights(
     uint32_t (&s_w)[16][W_STRIDE],
     const WaveWeightBuf<BBYTES>& buf, int lane) {
-    constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
-    constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
     const int r_sub = lane >> 4;
     const int w_col = lane & 15;
+    if constexpr (BBYTES == 144) {
+        if (w_col < 9) {
+            const int base = w_col * 4;
 #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-        const int r_loc = p * 2 + r_sub;
-#pragma unroll
-        for (int fp = 0; fp < FULL_PASSES; ++fp) {
-            s_w[r_loc][fp * 16 + w_col] = buf.v[p][fp];
+            for (int p = 0; p < 8; ++p) {
+                const int r_loc = p * 2 + r_sub;
+                s_w[r_loc][base + 0] = buf.v[p].x;
+                s_w[r_loc][base + 1] = buf.v[p].y;
+                s_w[r_loc][base + 2] = buf.v[p].z;
+                s_w[r_loc][base + 3] = buf.v[p].w;
+            }
         }
-        if constexpr (REM_WORDS > 0) {
-            if (w_col < REM_WORDS) {
-                s_w[r_loc][FULL_PASSES * 16 + w_col] = buf.v[p][FULL_PASSES];
+    } else if constexpr (BBYTES == 136) {
+        const int base = w_col * 2;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int r_loc = p * 2 + r_sub;
+            s_w[r_loc][base + 0] = buf.v0[p].x;
+            s_w[r_loc][base + 1] = buf.v0[p].y;
+        }
+        if (w_col == 0) {
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int r_loc = p * 2 + r_sub;
+                s_w[r_loc][32] = buf.v1[p].x;
+                s_w[r_loc][33] = buf.v1[p].y;
+            }
+        }
+    } else {
+        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
+        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int r_loc = p * 2 + r_sub;
+#pragma unroll
+            for (int fp = 0; fp < FULL_PASSES; ++fp) {
+                s_w[r_loc][fp * 16 + w_col] = buf.v[p][fp];
+            }
+            if constexpr (REM_WORDS > 0) {
+                if (w_col < REM_WORDS) {
+                    s_w[r_loc][FULL_PASSES * 16 + w_col] = buf.v[p][FULL_PASSES];
+                }
             }
         }
     }
