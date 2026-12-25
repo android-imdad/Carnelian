@@ -893,6 +893,36 @@ struct GlimmerEngine::Impl {
         return (T <= 16) || (T <= 64 && (is_batched_decode || allow_tc16(w)));
     }
 
+    bool will_use_bf16_proj(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
+                            bool is_batched_decode) const noexcept {
+        if (mat.qtype == 30) return true;
+        if (is_float_qtype(mat.qtype)) return false;
+        if (!w.has_wmma) return false;
+        if (T <= 16 || (T <= 64 && (is_batched_decode || allow_tc16(w)))) return false;
+        return true;
+    }
+
+    bool layer_qkvg_uses_bf16(const DeviceWorkspace& w, const GlimmerLayerWeights& lw, int T,
+                              bool is_batched_decode) const noexcept {
+        if (!w.has_wmma || T <= 16) return false;
+        if (!will_use_bf16_proj(w, lw.wq, T, is_batched_decode) ||
+            !will_use_bf16_proj(w, lw.wgate, T, is_batched_decode)) {
+            return false;
+        }
+        const int kv_dim = model.cfg.n_kv * model.cfg.head_dim;
+        const bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim && lw.wkv.n_out <= 1024);
+        return kv_stacked ? will_use_bf16_proj(w, lw.wkv, T, is_batched_decode)
+                          : (will_use_bf16_proj(w, lw.wk, T, is_batched_decode) &&
+                             will_use_bf16_proj(w, lw.wv, T, is_batched_decode));
+    }
+
+    bool layer_ffn_in_uses_bf16(const DeviceWorkspace& w, const GlimmerLayerWeights& lw, int T,
+                                bool is_batched_decode) const noexcept {
+        if (!w.has_wmma || T <= 16 || lw.host_ffn.active()) return false;
+        return will_use_bf16_proj(w, lw.wffn_gate, T, is_batched_decode) &&
+               will_use_bf16_proj(w, lw.wffn_up, T, is_batched_decode);
+    }
+
     void wait_h_emb() {
         if (!h_emb_busy) return;
         GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
@@ -1424,15 +1454,20 @@ struct GlimmerEngine::Impl {
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
 
 
-            // Dynamic tile dequantization pool (32 MiB baseline; 128 MiB on >= 20 GiB RDNA3/4 GPUs for 4x fewer prefill tile launches)
+            // Dynamic tile dequantization panel (single-buffered on w.stream: dequant & GEMM are serialized).
+            // 256 MiB on >= 22 GiB discrete RDNA3/4 GPUs (when >= 2 GiB free) runs full 19968x6656 FFN in 1 launch!
+            size_t free_vram_now = 0, tot_vram_now = 0;
+            (void)cudaMemGetInfo(&free_vram_now, &tot_vram_now);
             const size_t hip_default_tile_pool =
-                (!w.is_uma && prop.totalGlobalMem >= (19ull << 30))
-                    ? (128ull << 20)
-                    : (2ull * DeviceWorkspace::kTileDeqPanelBytes);
+                (!w.is_uma && prop.totalGlobalMem >= (22ull << 30) && free_vram_now >= (2ull << 30))
+                    ? (256ull << 20)
+                    : ((!w.is_uma && prop.totalGlobalMem >= (19ull << 30))
+                           ? (128ull << 20)
+                           : (2ull * DeviceWorkspace::kTileDeqPanelBytes));
             w.tile_deq_pool_bytes = std::max<size_t>(
                 hip_default_tile_pool,
                 static_cast<size_t>(plan.tile_deq_pool_bytes));
-            w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
+            w.tile_deq_panel_bytes = w.tile_deq_pool_bytes;
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             w.d_amax_u32   = w.alloc<uint32_t>(1);
             w.d_act_scale  = w.alloc<float>(1);
@@ -2151,8 +2186,8 @@ struct GlimmerEngine::Impl {
             }
             // qt == 30 (BF16)
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
-                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(
-                    x_f32, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * K);
+                kernels::launch_f32_to_bf16(
+                    x_f32, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * K, w.stream);
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
@@ -2209,7 +2244,7 @@ struct GlimmerEngine::Impl {
         if (w.has_wmma) {
             auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
             if (w.x_f16_fmt != ActBufFormat::Bf16) {
-                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, x_bf16, T * K);
+                kernels::launch_f32_to_bf16(x_f32, x_bf16, T * K, w.stream);
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
@@ -2221,10 +2256,9 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));
             }
             const float alpha = nvfp4_s;
-            for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+            auto* panel = reinterpret_cast<__nv_bfloat16*>(w.tile_deq_buf);
+            for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
-                auto* panel = reinterpret_cast<__nv_bfloat16*>(
-                    w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
                 if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                     throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
                 }
@@ -2249,10 +2283,9 @@ struct GlimmerEngine::Impl {
             throw std::runtime_error("FP16 tile unpack pool too small for K=" + std::to_string(K));
         }
         const float alpha = nvfp4_s;
-        for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+        auto* panel = reinterpret_cast<__half*>(w.tile_deq_buf);
+        for (int row0 = 0; row0 < N; row0 += max_tile_rows) {
             const int tile_n = std::min(max_tile_rows, N - row0);
-            auto* panel = reinterpret_cast<__half*>(
-                w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
             if (!glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
             }
@@ -2353,21 +2386,29 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        const bool reuse_ffn_q8 = w.q8_1_valid;
+        const bool reuse_ffn_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
         static const bool fuse_q8_epi_ffn =
             (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
+        const bool can_fuse_dn_bf16 = !can_fuse_dn &&
+                                      will_use_bf16_proj(w, lw.wffn_down, T, is_batched_decode);
         bool reuse_dn = false;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
         if (can_fuse_dn) {
             kernels::launch_swiglu_quant_q8_1(
                 w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * ff_dim, false, w.stream);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            reuse_dn = true;
+        } else if (can_fuse_dn_bf16) {
+            kernels::launch_swiglu_to_bf16(
+                w.ffn_g, w.ffn_u, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * ff_dim, w.stream);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Bf16;
             reuse_dn = true;
         } else {
             kernels::k_swiglu_inplace<<<(((T * ff_dim + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
@@ -2380,7 +2421,7 @@ struct GlimmerEngine::Impl {
 
     void run_ffn_and_post_norm(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                                int T, const float* next_w, bool is_batched_decode,
-                               bool emit_next_q8 = false) {
+                               bool emit_next_q8 = false, bool emit_next_bf16 = false) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
 
@@ -2393,6 +2434,13 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (emit_next_bf16) {
+                kernels::launch_residual_rmsnorm_bf16(
+                    w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(w.x_f16),
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
@@ -2483,6 +2531,13 @@ struct GlimmerEngine::Impl {
                 T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
+        } else if (emit_next_bf16) {
+            kernels::launch_residual_rmsnorm_bf16(
+                w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, nullptr,
+                reinterpret_cast<__nv_bfloat16*>(w.x_f16),
+                T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Bf16;
         } else {
             kernels::launch_residual_rmsnorm(
                 w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
@@ -2840,6 +2895,12 @@ struct GlimmerEngine::Impl {
                 reinterpret_cast<kernels::Q81BlockRaw*>(ws[0].q8_1), T, H, cfg.rms_eps, ws[0].stream);
             ws[0].q8_1_valid = true;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
+        } else if (layer_qkvg_uses_bf16(ws[0], model.layers[0], T, false)) {
+            kernels::launch_rmsnorm_bf16(
+                ws[0].res, model.layers[0].attn_norm.d_ptr, nullptr,
+                reinterpret_cast<__nv_bfloat16*>(ws[0].x_f16), T, H, cfg.rms_eps, ws[0].stream);
+            ws[0].q8_1_valid = false;
+            ws[0].x_f16_fmt = ActBufFormat::Bf16;
         } else {
             kernels::launch_rmsnorm(
                 ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, T, H, cfg.rms_eps, ws[0].stream);
@@ -2876,6 +2937,12 @@ struct GlimmerEngine::Impl {
                         reinterpret_cast<kernels::Q81BlockRaw*>(ws[1].q8_1), T, H, cfg.rms_eps, ws[1].stream);
                     ws[1].q8_1_valid = true;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
+                } else if (layer_qkvg_uses_bf16(ws[1], lw, T, false)) {
+                    kernels::launch_rmsnorm_bf16(
+                        ws[1].res, lw.attn_norm.d_ptr, nullptr,
+                        reinterpret_cast<__nv_bfloat16*>(ws[1].x_f16), T, H, cfg.rms_eps, ws[1].stream);
+                    ws[1].q8_1_valid = false;
+                    ws[1].x_f16_fmt = ActBufFormat::Bf16;
                 } else {
                     kernels::launch_rmsnorm(
                         ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
@@ -2899,11 +2966,11 @@ struct GlimmerEngine::Impl {
                                       tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
             if (last_layer && !compute_logits && !is_tap_layer) {
-                const bool reuse_in_q8 = w.q8_1_valid;
+                const bool reuse_in_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, T, reuse_in_q8);
+                    project(w, lw.wkv, w.x_norm, w.k, T, reuse_in_act);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8);
+                    project(w, lw.wk, w.x_norm, w.k, T, reuse_in_act);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
                 }
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
@@ -2913,6 +2980,7 @@ struct GlimmerEngine::Impl {
             // Q, K+V (stacked Q8_0 or split), Gate projections.
             prof_op_cat = 0;
             const bool reuse_in_q8 = w.q8_1_valid;
+            const bool reuse_in_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
             if (false && allow_tc16(w) && T >= 4 && T <= 16) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
@@ -2949,11 +3017,11 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
                 }
             } else if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
+                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act);
                 project(w, lw.wkv, w.x_norm, w.k, T, true);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
             } else {
-                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
+                project(w, lw.wq, w.x_norm, w.q, T, reuse_in_act);
                 project(w, lw.wk, w.x_norm, w.k, T, true);
                 project(w, lw.wv, w.x_norm, w.v, T, true);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
@@ -2966,14 +3034,22 @@ struct GlimmerEngine::Impl {
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-                        const bool can_fuse_wo = fuse_q8_epi && ((q_dim & 31) == 0) &&
+            const bool can_fuse_wo = fuse_q8_epi && ((q_dim & 31) == 0) &&
                                      will_use_q8_1_proj(w, lw.wo, T, false);
+            const bool can_fuse_wo_bf16 = !can_fuse_wo &&
+                                          will_use_bf16_proj(w, lw.wo, T, false);
             bool reuse_wo = false;
             if (can_fuse_wo) {
                 kernels::launch_attn_gate_quant_q8_1(
                     w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * q_dim, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                reuse_wo = true;
+            } else if (can_fuse_wo_bf16) {
+                kernels::launch_attn_gate_to_bf16(
+                    w.attn_out, w.attn_gate, reinterpret_cast<__nv_bfloat16*>(w.x_f16), T * q_dim, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
                 reuse_wo = true;
             } else {
                 kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
@@ -2990,8 +3066,9 @@ struct GlimmerEngine::Impl {
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
 
-            // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
+            // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1 / BF16!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
+            const bool ffn_in_bf16 = !ffn_in_q8 && layer_ffn_in_uses_bf16(w, lw, T, false);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
@@ -2999,6 +3076,13 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (ffn_in_bf16) {
+                kernels::launch_residual_rmsnorm_bf16(
+                    w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(w.x_f16),
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
@@ -3007,14 +3091,17 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            // FFN (hybrid CPU+GPU overlap or fused SwiGLU GEMV or TC16/prefill) + post-FFN norm (1e-8f) + fused Q8_1!
+            // FFN (hybrid CPU+GPU overlap or fused SwiGLU GEMV or TC16/prefill) + post-FFN norm (1e-8f) + fused Q8_1 / BF16!
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last_layer ? model.output_norm.d_ptr
                                              : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
             const bool emit_next_q8 =
                 last_layer ? next_lm_wants_q8_1(w, T, logit_mode, false)
                            : (!cross && will_use_q8_1_proj(w, model.layers[l + 1].wq, T, false));
-            run_ffn_and_post_norm(w, l, lw, T, next_w, /*is_batched_decode=*/false, emit_next_q8);
+            const bool emit_next_bf16 =
+                !emit_next_q8 && !last_layer && !cross &&
+                layer_qkvg_uses_bf16(w, model.layers[l + 1], T, false);
+            run_ffn_and_post_norm(w, l, lw, T, next_w, /*is_batched_decode=*/false, emit_next_q8, emit_next_bf16);
 
             if (is_tap_layer) {
                 auto& tw = ws[model.draft_device];
@@ -3839,6 +3926,12 @@ struct GlimmerEngine::Impl {
                 reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B, H, cfg.rms_eps, w.stream);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
+        } else if (layer_qkvg_uses_bf16(w, model.layers[0], B, is_batched_decode)) {
+            kernels::launch_rmsnorm_bf16(
+                w.res, model.layers[0].attn_norm.d_ptr, nullptr,
+                reinterpret_cast<__nv_bfloat16*>(w.x_f16), B, H, cfg.rms_eps, w.stream);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Bf16;
         } else {
             kernels::launch_rmsnorm(
                 w.res, model.layers[0].attn_norm.d_ptr, w.x_norm, B, H, cfg.rms_eps, w.stream);
@@ -3864,12 +3957,12 @@ struct GlimmerEngine::Impl {
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
 
             if (last_layer && !compute_logits && !is_tap_layer) {
-                const bool reuse_in_q8 = w.q8_1_valid;
+                const bool reuse_in_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
                 const float* kv_buf = w.k;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
+                    project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_act, is_batched_decode);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
+                    project(w, lw.wk, w.x_norm, w.k, B, reuse_in_act, is_batched_decode);
                     project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
                     k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
@@ -3885,6 +3978,7 @@ struct GlimmerEngine::Impl {
 
             // Q, K+V, Gate projections.
             const bool reuse_in_q8 = w.q8_1_valid;
+            const bool reuse_in_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
             const float* kv_buf = w.k;
             if (kv_stacked && B >= 1 && B <= 3 &&
                 !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
@@ -3905,11 +3999,11 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
                 }
             } else if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
+                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode);
                 project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
             } else {
-                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
+                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_act, is_batched_decode);
                 project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode);
                 project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
@@ -3932,9 +4026,10 @@ struct GlimmerEngine::Impl {
                 B, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
 
-            // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
+            // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1 / BF16!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
+            const bool ffn_in_bf16 = !ffn_in_q8 && layer_ffn_in_uses_bf16(w, lw, B, is_batched_decode);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
@@ -3942,6 +4037,13 @@ struct GlimmerEngine::Impl {
                     B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (ffn_in_bf16) {
+                kernels::launch_residual_rmsnorm_bf16(
+                    w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, nullptr,
+                    reinterpret_cast<__nv_bfloat16*>(w.x_f16),
+                    B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
@@ -3950,12 +4052,15 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            // FFN + post-FFN residual norm (1e-8f) + fused Q8_1!
+            // FFN + post-FFN residual norm (1e-8f) + fused Q8_1 / BF16!
             const float* next_w = last_layer ? model.output_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr;
             const bool emit_next_q8 =
                 last_layer ? next_lm_wants_q8_1(w, B, logit_mode, is_batched_decode)
                            : will_use_q8_1_proj(w, model.layers[l + 1].wq, B, is_batched_decode);
-            run_ffn_and_post_norm(w, l, lw, B, next_w, is_batched_decode, emit_next_q8);
+            const bool emit_next_bf16 =
+                !emit_next_q8 && !last_layer &&
+                layer_qkvg_uses_bf16(w, model.layers[l + 1], B, is_batched_decode);
+            run_ffn_and_post_norm(w, l, lw, B, next_w, is_batched_decode, emit_next_q8, emit_next_bf16);
 
             if (is_tap_layer) {
                 GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(

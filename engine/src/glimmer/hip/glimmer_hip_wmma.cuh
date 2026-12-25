@@ -1739,8 +1739,263 @@ __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
 
 // ============================================================================
 // 3. Cleanroom Dense GEMM/GEMV Kernels (BF16, FP16, F32) for ANY (M, N, K)
-//    Vectorized 128-bit LDS loads (4x faster prefill!), ZERO rocBLAS!
+//    Vectorized 128-bit LDS loads + 2D L2/Infinity-Cache swizzling, ZERO rocBLAS!
 // ============================================================================
+
+template <int GROUP_M>
+__device__ __forceinline__ void swizzle_tile_2d(int grid_n, int grid_m, int& tn, int& tm) {
+    const int linear = static_cast<int>(blockIdx.y) * grid_n + static_cast<int>(blockIdx.x);
+    const int blocks_per_group = GROUP_M * grid_n;
+    const int group_id = linear / blocks_per_group;
+    const int first_m = group_id * GROUP_M;
+    const int cur_group_m = min(GROUP_M, grid_m - first_m);
+    const int in_group = linear - group_id * blocks_per_group;
+    tm = first_m + (in_group % cur_group_m);
+    tn = in_group / cur_group_m;
+}
+
+// 128x128 BK=64 8-wave (256-thread) WMMA with register prefetch + 2D L2/MALL swizzle.
+// Each wave computes 32x64 (2x4 WMMA), 36 KiB LDS, 0 spills. Requires (K & 63) == 0.
+template <bool IsBF16>
+__global__ void __launch_bounds__(256, 1) k_hip_wmma_dense_128x128_bk64(
+    const uint16_t* __restrict__ A,
+    const uint16_t* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K, int ldc, float alpha) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int BM = 128, BN = 128, BK = 64, STRIDE = 72;
+    __shared__ alignas(16) uint16_t sA[BM][STRIDE];
+    __shared__ alignas(16) uint16_t sB[BN][STRIDE];
+
+    int tn, tm;
+    swizzle_tile_2d<8>(static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), tn, tm);
+    const int bm = tm * BM;
+    const int bn = tn * BN;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int wm   = (wave >> 1) * 32;
+    const int wn   = (wave & 1) * 64;
+    const int r_off = tid >> 3;
+    const int c_off = (tid & 7) << 3;
+    const bool m_full = (bm + BM <= M);
+    const bool n_full = (bn + BN <= N);
+
+    auto ldA = [&](int s, int k0) -> uint4 {
+        const int gm = bm + s * 32 + r_off;
+        return (m_full || gm < M)
+            ? __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(gm) * K + k0 + c_off))
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto ldB = [&](int s, int k0) -> uint4 {
+        const int gn = bn + s * 32 + r_off;
+        return (n_full || gn < N)
+            ? __ldg(reinterpret_cast<const uint4*>(B + static_cast<size_t>(gn) * K + k0 + c_off))
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    f32x8_t acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint4 a0 = ldA(0, 0), a1 = ldA(1, 0), a2 = ldA(2, 0), a3 = ldA(3, 0);
+    uint4 b0 = ldB(0, 0), b1 = ldB(1, 0), b2 = ldB(2, 0), b3 = ldB(3, 0);
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        *reinterpret_cast<uint4*>(&sA[ 0 + r_off][c_off]) = a0;
+        *reinterpret_cast<uint4*>(&sA[32 + r_off][c_off]) = a1;
+        *reinterpret_cast<uint4*>(&sA[64 + r_off][c_off]) = a2;
+        *reinterpret_cast<uint4*>(&sA[96 + r_off][c_off]) = a3;
+        *reinterpret_cast<uint4*>(&sB[ 0 + r_off][c_off]) = b0;
+        *reinterpret_cast<uint4*>(&sB[32 + r_off][c_off]) = b1;
+        *reinterpret_cast<uint4*>(&sB[64 + r_off][c_off]) = b2;
+        *reinterpret_cast<uint4*>(&sB[96 + r_off][c_off]) = b3;
+        hip_dev::lds_barrier();
+
+        const int nk = k0 + BK;
+        if (nk < K) {
+            a0 = ldA(0, nk); a1 = ldA(1, nk); a2 = ldA(2, nk); a3 = ldA(3, nk);
+            b0 = ldB(0, nk); b1 = ldB(1, nk); b2 = ldB(2, nk); b3 = ldB(3, nk);
+        }
+
+#pragma nounroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            if constexpr (IsBF16) {
+                typename WmmaBF16::frag_t af0 = WmmaBF16::load_lds(&sA[wm +  0 + l16][kk], hi);
+                typename WmmaBF16::frag_t af1 = WmmaBF16::load_lds(&sA[wm + 16 + l16][kk], hi);
+                typename WmmaBF16::frag_t bf0 = WmmaBF16::load_lds(&sB[wn +  0 + l16][kk], hi);
+                typename WmmaBF16::frag_t bf1 = WmmaBF16::load_lds(&sB[wn + 16 + l16][kk], hi);
+                typename WmmaBF16::frag_t bf2 = WmmaBF16::load_lds(&sB[wn + 32 + l16][kk], hi);
+                typename WmmaBF16::frag_t bf3 = WmmaBF16::load_lds(&sB[wn + 48 + l16][kk], hi);
+                acc[0][0] = WmmaBF16::mma(af0, bf0, acc[0][0]);
+                acc[0][1] = WmmaBF16::mma(af0, bf1, acc[0][1]);
+                acc[0][2] = WmmaBF16::mma(af0, bf2, acc[0][2]);
+                acc[0][3] = WmmaBF16::mma(af0, bf3, acc[0][3]);
+                acc[1][0] = WmmaBF16::mma(af1, bf0, acc[1][0]);
+                acc[1][1] = WmmaBF16::mma(af1, bf1, acc[1][1]);
+                acc[1][2] = WmmaBF16::mma(af1, bf2, acc[1][2]);
+                acc[1][3] = WmmaBF16::mma(af1, bf3, acc[1][3]);
+            } else {
+                typename WmmaF16::frag_t af0 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm +  0 + l16][kk]), hi);
+                typename WmmaF16::frag_t af1 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm + 16 + l16][kk]), hi);
+                typename WmmaF16::frag_t bf0 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sB[wn +  0 + l16][kk]), hi);
+                typename WmmaF16::frag_t bf1 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sB[wn + 16 + l16][kk]), hi);
+                typename WmmaF16::frag_t bf2 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sB[wn + 32 + l16][kk]), hi);
+                typename WmmaF16::frag_t bf3 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sB[wn + 48 + l16][kk]), hi);
+                acc[0][0] = WmmaF16::mma(af0, bf0, acc[0][0]);
+                acc[0][1] = WmmaF16::mma(af0, bf1, acc[0][1]);
+                acc[0][2] = WmmaF16::mma(af0, bf2, acc[0][2]);
+                acc[0][3] = WmmaF16::mma(af0, bf3, acc[0][3]);
+                acc[1][0] = WmmaF16::mma(af1, bf0, acc[1][0]);
+                acc[1][1] = WmmaF16::mma(af1, bf1, acc[1][1]);
+                acc[1][2] = WmmaF16::mma(af1, bf2, acc[1][2]);
+                acc[1][3] = WmmaF16::mma(af1, bf3, acc[1][3]);
+            }
+        }
+        hip_dev::lds_barrier();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int gn = bn + wn + ni * 16 + l16;
+            if (gn < N) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gm = bm + wm + mi * 16 + wmma_d_row(r, hi);
+                    if (gm < M) {
+                        C[static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn] = alpha * acc[mi][ni][r];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha;
+#endif
+}
+
+// 128x256 BK=32 8-wave (256-thread) WMMA with 4x4 WMMA/wave + 2D L2/MALL swizzle.
+// 30 KiB LDS -> 2 WGs/CU (16 waves/CU on RDNA3/4!), 0 spills. Requires (K & 31) == 0.
+template <bool IsBF16>
+__global__ void __launch_bounds__(256, 2) k_hip_wmma_dense_128x256_bk32(
+    const uint16_t* __restrict__ A,
+    const uint16_t* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K, int ldc, float alpha) {
+#if GLIMMER_HIP_HAS_WMMA
+    constexpr int BM = 128, BN = 256, BK = 32, STRIDE = 40;
+    __shared__ alignas(16) uint16_t sA[BM][STRIDE];
+    __shared__ alignas(16) uint16_t sB[BN][STRIDE];
+
+    int tn, tm;
+    swizzle_tile_2d<8>(static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), tn, tm);
+    const int bm = tm * BM;
+    const int bn = tn * BN;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int wm   = (wave >> 2) * 64;
+    const int wn   = (wave & 3) * 64;
+    const int r_off = tid >> 2;
+    const int c_off = (tid & 3) << 3;
+    const bool m_full = (bm + BM <= M);
+    const bool n_full = (bn + BN <= N);
+
+    auto ldA = [&](int s, int k0) -> uint4 {
+        const int gm = bm + s * 64 + r_off;
+        return (m_full || gm < M)
+            ? __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(gm) * K + k0 + c_off))
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto ldB = [&](int s, int k0) -> uint4 {
+        const int gn = bn + s * 64 + r_off;
+        return (n_full || gn < N)
+            ? __ldg(reinterpret_cast<const uint4*>(B + static_cast<size_t>(gn) * K + k0 + c_off))
+            : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    f32x8_t acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const uint4 a0 = ldA(0, k0), a1 = ldA(1, k0);
+        const uint4 b0 = ldB(0, k0), b1 = ldB(1, k0), b2 = ldB(2, k0), b3 = ldB(3, k0);
+        *reinterpret_cast<uint4*>(&sA[  0 + r_off][c_off]) = a0;
+        *reinterpret_cast<uint4*>(&sA[ 64 + r_off][c_off]) = a1;
+        *reinterpret_cast<uint4*>(&sB[  0 + r_off][c_off]) = b0;
+        *reinterpret_cast<uint4*>(&sB[ 64 + r_off][c_off]) = b1;
+        *reinterpret_cast<uint4*>(&sB[128 + r_off][c_off]) = b2;
+        *reinterpret_cast<uint4*>(&sB[192 + r_off][c_off]) = b3;
+        hip_dev::lds_barrier();
+
+#pragma nounroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            if constexpr (IsBF16) {
+                typename WmmaBF16::frag_t af0 = WmmaBF16::load_lds(&sA[wm +  0 + l16][kk], hi);
+                typename WmmaBF16::frag_t af1 = WmmaBF16::load_lds(&sA[wm + 16 + l16][kk], hi);
+                typename WmmaBF16::frag_t af2 = WmmaBF16::load_lds(&sA[wm + 32 + l16][kk], hi);
+                typename WmmaBF16::frag_t af3 = WmmaBF16::load_lds(&sA[wm + 48 + l16][kk], hi);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    typename WmmaBF16::frag_t bf = WmmaBF16::load_lds(&sB[wn + ni * 16 + l16][kk], hi);
+                    acc[0][ni] = WmmaBF16::mma(af0, bf, acc[0][ni]);
+                    acc[1][ni] = WmmaBF16::mma(af1, bf, acc[1][ni]);
+                    acc[2][ni] = WmmaBF16::mma(af2, bf, acc[2][ni]);
+                    acc[3][ni] = WmmaBF16::mma(af3, bf, acc[3][ni]);
+                }
+            } else {
+                typename WmmaF16::frag_t af0 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm +  0 + l16][kk]), hi);
+                typename WmmaF16::frag_t af1 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm + 16 + l16][kk]), hi);
+                typename WmmaF16::frag_t af2 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm + 32 + l16][kk]), hi);
+                typename WmmaF16::frag_t af3 = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sA[wm + 48 + l16][kk]), hi);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    typename WmmaF16::frag_t bf = WmmaF16::load_lds(reinterpret_cast<const __half*>(&sB[wn + ni * 16 + l16][kk]), hi);
+                    acc[0][ni] = WmmaF16::mma(af0, bf, acc[0][ni]);
+                    acc[1][ni] = WmmaF16::mma(af1, bf, acc[1][ni]);
+                    acc[2][ni] = WmmaF16::mma(af2, bf, acc[2][ni]);
+                    acc[3][ni] = WmmaF16::mma(af3, bf, acc[3][ni]);
+                }
+            }
+        }
+        hip_dev::lds_barrier();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int gn = bn + wn + ni * 16 + l16;
+            if (gn < N) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gm = bm + wm + mi * 16 + wmma_d_row(r, hi);
+                    if (gm < M) {
+                        C[static_cast<size_t>(gm) * static_cast<size_t>(ldc) + gn] = alpha * acc[mi][ni][r];
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)ldc; (void)alpha;
+#endif
+}
 
 template <bool IsBF16>
 __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
@@ -2325,6 +2580,16 @@ inline bool gemm_bf16(
             detail::k_hip_wmma_dense_smallm<true, 2><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
         }
+        if (M >= 128 && N >= 8192 && (K & 31) == 0) {
+            const dim3 grid(static_cast<unsigned>((N + 255) / 256), static_cast<unsigned>((M + 127) / 128));
+            detail::k_hip_wmma_dense_128x256_bk32<true><<<grid, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+            return hipGetLastError() == hipSuccess;
+        }
+        if (M >= 128 && N >= 128 && (K & 63) == 0) {
+            const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
+            detail::k_hip_wmma_dense_128x128_bk64<true><<<grid, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+            return hipGetLastError() == hipSuccess;
+        }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
         detail::k_hip_wmma_dense_64x64<true><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
         return hipGetLastError() == hipSuccess;
@@ -2356,6 +2621,16 @@ inline bool gemm_f16(
         if (M <= 32) {
             const dim3 grid(static_cast<unsigned>((N + 63) / 64));
             detail::k_hip_wmma_dense_smallm<false, 2><<<grid, 128, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+            return hipGetLastError() == hipSuccess;
+        }
+        if (M >= 128 && N >= 8192 && (K & 31) == 0) {
+            const dim3 grid(static_cast<unsigned>((N + 255) / 256), static_cast<unsigned>((M + 127) / 128));
+            detail::k_hip_wmma_dense_128x256_bk32<false><<<grid, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
+            return hipGetLastError() == hipSuccess;
+        }
+        if (M >= 128 && N >= 128 && (K & 63) == 0) {
+            const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
+            detail::k_hip_wmma_dense_128x128_bk64<false><<<grid, 256, 0, stream>>>(a16, b16, C, M, N, K, ldc, alpha);
             return hipGetLastError() == hipSuccess;
         }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));

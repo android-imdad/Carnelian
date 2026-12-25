@@ -97,10 +97,10 @@
 <rect x="568" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
 <text x="582" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">4K Prefill · IQ3_S</text>
 <rect x="726" y="93.5" width="84" height="17" rx="8.5" fill="#082424" stroke="#0d9488" stroke-width="1"/>
-<text x="768" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#5eead4">Q4: 1,205</text>
-<text x="582" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">1,285<tspan dx="5" font-size="12.5" font-weight="600" fill="#2dd4bf">tok/s</tspan></text>
+<text x="768" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#5eead4">Q4: 1,562</text>
+<text x="582" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">1,584<tspan dx="5" font-size="12.5" font-weight="600" fill="#2dd4bf">tok/s</tspan></text>
 <rect x="580" y="152" width="230" height="20" rx="6" fill="#082424" stroke="#0d9488" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="695" y="165.4" text-anchor="middle" class="m" font-size="8.9" fill="#5eead4">16K: 1,235 (IQ3_S) · 1,150 (Q4)</text>
+<text x="695" y="165.4" text-anchor="middle" class="m" font-size="8.9" fill="#5eead4">16K: 1,576 (IQ3_S) · 1,566 (Q4)</text>
 
 <!-- Tile 3: VRAM & Footprint -->
 <clipPath id="mgk3"><rect x="838" y="82" width="254" height="98" rx="12"/></clipPath>
@@ -112,9 +112,9 @@
 <text x="852" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">VRAM Peak · 32K ctx</text>
 <rect x="1002" y="93.5" width="78" height="17" rx="8.5" fill="#291d08" stroke="#d97706" stroke-width="1"/>
 <text x="1041" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#fcd34d">0.07G GTT</text>
-<text x="852" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">18.74<tspan dx="5" font-size="12.5" font-weight="600" fill="#f59e0b">GiB</tspan></text>
+<text x="852" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">19.85<tspan dx="5" font-size="12.5" font-weight="600" fill="#f59e0b">GiB</tspan></text>
 <rect x="850" y="152" width="230" height="20" rx="6" fill="#291d08" stroke="#d97706" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="965" y="165.4" text-anchor="middle" class="m" font-size="8.9" fill="#fcd34d">IQ3_S: 17.86G (+2.13G repacked)</text>
+<text x="965" y="165.4" text-anchor="middle" class="m" font-size="8.9" fill="#fcd34d">IQ3_S: 18.09G (+2.13G repacked)</text>
 
 <!-- Footer -->
 <text x="28" y="199" class="m" font-size="9.4" fill="#8b949e">RX 7900 XTX 24 GB · Ryzen 7 9800X3D · 62 GiB DDR5 · --ctx 32768 --temp 0 · chat8 x 200 gen · v2026.12.8</text>

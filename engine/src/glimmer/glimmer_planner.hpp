@@ -548,15 +548,18 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         for (int cand : kCandidates) {
             if (cand > wddm_chunk_cap) continue;
             const uint64_t min_headroom =
-                (cand == 4096) ? (10ull * kGiB) :
-                (cand == 2048) ? (6ull * kGiB)  :
+                (cand == 4096) ? (6ull * kGiB) :
+                (cand == 2048) ? (4ull * kGiB) :
                 (cand == 1024) ? (2560ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
             const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
-            if (total_usable_vram >= cand_need) {
+            const uint64_t post_margin =
+                (cand == 4096) ? (2ull * kGiB) :
+                (cand == 2048) ? (1ull * kGiB) : 0ull;
+            if (total_usable_vram >= cand_need + post_margin) {
                 chosen_chunk = cand;
                 break;
             }
