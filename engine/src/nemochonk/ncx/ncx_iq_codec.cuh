@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,7 +42,7 @@ enum : int {
     DC_R4_IQ1_16    = 46,  // 256 elems, 144 B lossless R4 repack (IQ1_M, 16x16)
 };
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define NCX_HD_INLINE __host__ __device__ __forceinline__
 #else
 #define NCX_HD_INLINE inline
@@ -83,7 +83,7 @@ namespace iqtab {
 #include "strata/quant/strata-quant-common.h"
 }  // namespace iqtab
 
-#if defined(__CUDACC__) || defined(STRATA_USE_HIP)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 __device__ __forceinline__ uint16_t iq_rd16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -255,9 +255,17 @@ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int 
             const uint8_t scb = sb[4 + ib];
             const int pos = t & 31;
             const int hi16 = pos >> 4;
+#if defined(STRATA_USE_HIP)
+            const int lane = t >> 3;
+            const int k = t & 7;
+            const uint32_t qs = *reinterpret_cast<const uint32_t*>(sb + 16 + lane * 4);
+            const uint32_t byte = (qs >> (8 * (k & 3))) & 0xFFu;
+            const uint32_t nib = (k < 4) ? (byte & 0xFu) : (byte >> 4);
+#else
             const int p16 = pos & 15;
             const uint32_t raw = *reinterpret_cast<const uint32_t*>(sb + 16 + ib * 16 + (p16 >> 2) * 4);
             const uint32_t nib = ((hi16 ? (raw >> 16) : raw) >> (4 * (p16 & 3))) & 0xFu;
+#endif
             float sc = 0.0f;
             if (code == DC_R4_IQ2_16 || code == DC_R4_IQ1_16)
                 sc = d_sup * static_cast<float>(1 + 2 * static_cast<int>(hi16 ? (scb >> 4) : (scb & 0x0Fu)));
@@ -730,6 +738,17 @@ __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb,
             for (int k = 0; k < 8; ++k) acc = fmaf(static_cast<float>(qs[k]), xv[k], acc);
             return acc * d;
         }
+        case DC_R4_IQ3S_32:
+        case DC_R4_IQ3XXS_32:
+        case DC_R4_IQ2_32:
+        case DC_R4_IQ1_32:
+        case DC_R4_IQ2_16:
+        case DC_R4_IQ1_16: {
+            const int t0 = lane * 8;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc = fmaf(iq_sb_dec_dev(code, sb, t0 + k), xv[k], acc);
+            return acc;
+        }
         default:
             return 0.0f;
     }
@@ -973,6 +992,6 @@ inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcep
     }
 }
 
-#endif  // __CUDACC__ || STRATA_USE_HIP
+#endif  // __CUDACC__ || __HIPCC__
 
 }  // namespace ncx

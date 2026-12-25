@@ -365,6 +365,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             native, float(vram_gb or 0.0), float(ram_gb or 32.0), build=build, context=context,
             is_uma=is_uma, draft_path=dm, mmproj_path=vis, draft=draft_choice,
             kv=kv if kv in glimmer_family.KV_FORMATS else None, data_dir=data_dir,
+            backend=backend or "cuda",
         )
         cfg = {"exe": f"component:{glimmer_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": glimmer_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,

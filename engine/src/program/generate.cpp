@@ -63,6 +63,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/core/dma_batch.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
@@ -5304,7 +5305,9 @@ int main(int argc, char** argv) {
                     const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
                     auto_device_hits_env = (dh_after != nullptr && std::atoi(dh_after) != 0);
                 }
+#if !defined(STRATA_HIP_GFX906)
                 strata::core::apply_spec_adapt_default(m0, n0);
+#endif
             } else if (nd > 1) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
@@ -5348,6 +5351,7 @@ int main(int argc, char** argv) {
                 strata::spec::SuffixDrafter::set_v3_default(g_nv8211_main);
             }
 #endif
+#if !defined(STRATA_HIP_GFX906)
             {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
                 int lo_m = m0, lo_n = n0;
                 for (int d = 1; d < nd; ++d) {
@@ -5366,11 +5370,12 @@ int main(int argc, char** argv) {
                 kq_line_pending = !strata::core::apply_nv_kq_default(lo_m, lo_n, kq_fused_here, false).empty();
                 kq_line_fused = kq_fused_here;
             }
+#endif
         }
         (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // NVIDIA, compute capability 8.0 and up, and 7.0 (Volta, lane 10, one V100: 20K +134%, 32K +111%, see nv_chunk.hpp); Turing and Pascal keep 8192
         // (round 0212, owner 11-03 "after the full test suite passes on it"): a bare `--prefill auto` may reach
@@ -9751,13 +9756,9 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-#elif defined(__linux__) && defined(STRATA_USE_HIP)
-        if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-            unsigned long long ttm_p = 0;
-            if (std::fscanf(tf, "%llu", &ttm_p) == 1 && ttm_p > 0)
-                ki.host_ceiling.ttm_pages_limit = (uint64_t) ttm_p;
-            std::fclose(tf);
-        }
+#elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (const uint64_t ttm_p = strata::core::hip_linux_read_ttm_pages_limit(); ttm_p > 0)
+            ki.host_ceiling.ttm_pages_limit = ttm_p;
 #endif
         const char* re_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_RAM_RESERVE_GIB");
         if (re_env != nullptr && re_env[0] != '\0')
@@ -13441,7 +13442,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "startup queued=%d blocked=%d bytes=%llu fill_ms=%.4f waits=%d pinned=%llu\n",
                      queued,blocked,(unsigned long long)fill_bytes,1000*fill_s,waits,
                      (unsigned long long)arena_src.pinned_arena_bytes());
-        if (resolved_policy.memory.verify_uploads) {
+        if (resolved_policy.memory.verify_uploads && !unified_fill) {
             if (prefilled!=10240 || queued+blocked!=10240) return 1;
             std::vector<bool> seen(10240);
             for (int i=0;i<10240;++i) {
@@ -13573,20 +13574,18 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-#elif defined(__linux__) && defined(STRATA_USE_HIP)
-                if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
-                    unsigned long long ttm_p = 0;
-                    if (std::fscanf(tf, "%llu", &ttm_p) == 1 && ttm_p > 0 && ttm_p < (1ull << 48)) {
-                        const uint64_t ttm_raw = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
-                        const uint64_t kv_host_b = strata::core::qsa_kv_host_bytes();
-                        const uint64_t ttm_cap = ttm_raw > kv_host_b ? (ttm_raw - kv_host_b) : 0;
-                        if (budget > ttm_cap) {
-                            std::fprintf(stderr, "strata generate: Linux HIP TTM pages_limit: capping Q4S page-locked tier %.2f -> %.2f GiB\n",
-                                         (double) budget / 1073741824.0, (double) ttm_cap / 1073741824.0);
-                            budget = ttm_cap;
-                        }
+#elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+                if (const uint64_t ttm_p = strata::core::hip_linux_read_ttm_pages_limit(); ttm_p > 0 && ttm_p < (1ull << 48)) {
+                    const uint64_t ttm_raw = ((uint64_t) ttm_p * 4096ull / 4ull) * 3ull;
+                    const uint64_t kv_host_b = std::max(
+                        strata::core::qsa_kv_host_bytes(),
+                        strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed));
+                    const uint64_t ttm_cap = ttm_raw > kv_host_b ? (ttm_raw - kv_host_b) : 0;
+                    if (budget > ttm_cap) {
+                        std::fprintf(stderr, "strata generate: Linux HIP TTM pages_limit: capping Q4S page-locked tier %.2f -> %.2f GiB\n",
+                                     (double) budget / 1073741824.0, (double) ttm_cap / 1073741824.0);
+                        budget = ttm_cap;
                     }
-                    std::fclose(tf);
                 }
 #endif
                 if (const char* cap = ::strata::program::RuntimeConfig::value("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
@@ -13674,7 +13673,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (::strata::program::RuntimeConfig::value("STRATA_VERIFY_COMPLEMENT") != nullptr) {
+        if (!unified_fill && ::strata::program::RuntimeConfig::value("STRATA_VERIFY_COMPLEMENT") != nullptr) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -16445,6 +16444,60 @@ int main(int argc, char** argv) {
 #endif
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
+            }
+#if defined(STRATA_HAVE_Q4S)
+            if (resolved_policy.memory.verify_uploads) {
+                if (prefilled != 10240) return 1;
+                std::vector<bool> seen(10240);
+                const auto& u_lay = strata::kernels::cpu::expert_layout();
+                for (int i = 0; i < 10240; ++i) {
+                    const auto [l, e] = profile[(size_t) i];
+                    const int slot = xcache.slot_of(l, e);
+                    if (slot < 0 || slot >= 10240 || seen[slot] ||
+                        !xcache.verify_slot(slot, srcp->blob_stable(l, e), err, (int64_t) u_lay.blob_bytes(l, e))) {
+                        std::fprintf(stderr, "startup verification failed %d %s\n", i, err.c_str());
+                        return 1;
+                    }
+                    seen[slot] = true;
+                }
+                std::fprintf(stderr, "startup verified=10240\n");
+            }
+#endif
+            if (::strata::program::RuntimeConfig::value("STRATA_VERIFY_COMPLEMENT") != nullptr) {
+                std::vector<std::pair<int32_t, int64_t>> sl;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (const int32_t s = xcache.slot_of(l, e); s >= 0)
+#if defined(STRATA_HAVE_Q4S)
+                            sl.emplace_back(s, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e));
+#else
+                            sl.emplace_back(s, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+#endif
+                std::sort(sl.begin(), sl.end());
+                std::vector<uint64_t> sh(sl.size(), 0);
+                std::atomic<size_t> next_slot{0};
+                std::atomic<bool> copy_ok{true};
+                auto hash_work = [&] {
+                    std::vector<uint8_t> hb;
+                    for (size_t i; (i = next_slot.fetch_add(1)) < sl.size();) {
+                        hb.resize((size_t) sl[i].second);
+                        if (cudaMemcpy(hb.data(), xcache.device_slot(sl[i].first), hb.size(), cudaMemcpyDeviceToHost) !=
+                            cudaSuccess) copy_ok = false;
+                        sh[i] = strata::core::fnv1a64(hb.data(), (uint64_t) hb.size());
+                    }
+                };
+                std::vector<std::thread> hth;
+                for (int t = 1; t < 8; ++t) hth.emplace_back(hash_work);
+                hash_work();
+                for (auto& t : hth) t.join();
+                uint64_t h = strata::core::fnv1a64(nullptr, 0);
+                for (size_t i = 0; i < sl.size(); ++i) {
+                    const int64_t v[2] = {(int64_t) sl[i].first, sl[i].second};
+                    h = strata::core::fnv1a64((const uint8_t*) v, sizeof v, h);
+                    h = strata::core::fnv1a64((const uint8_t*) &sh[i], sizeof sh[i], h);
+                }
+                std::fprintf(stderr, "strata generate: expert cache checksum %016llx (%zu slots%s)\n", (unsigned long long) h,
+                             sl.size(), copy_ok ? "" : ", A READ-BACK FAILED");
             }
             mem_mark("the profile fill");
             const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
@@ -33334,7 +33387,11 @@ int main(int argc, char** argv) {
                                 ss.ple_prev[0] = undo_ple[0];
                                 ss.ple_prev[1] = undo_ple[1];
                             }
-                            if (undo_keep > 0 && !VF(st, undo_w).pl_commit_async(undo_keep, err)) return die(err);   // 0: the window was dropped (stop_skip)
+                            if (undo_keep > 0) {
+                                if (!VF(st, undo_w).pl_commit_async(undo_keep, err)) return die(err);
+                            } else {
+                                if (!VF(st, undo_w).drop_window(err)) return die(err);
+                            }
                         }
                         doomed = false;
                         ++pl_undo;
@@ -33549,6 +33606,9 @@ int main(int argc, char** argv) {
                         bool deferred = V1(A).commit_deferred();
                         for (int st = 0; deferred && st < pl_nf; ++st) deferred = VF(st, A).commit_deferred();
                         if (strata::core::serve_skip_stopped_window(true, true, false, false, deferred)) {
+                            if (!V1(A).drop_window(err)) return die(err);
+                            for (int st = 0; st < pl_nf; ++st)
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).drop_window(err)) return die(err);
                             finish = "cancel";
                             if (B.launched) {
                                 doomed = true;

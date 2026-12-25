@@ -19,18 +19,35 @@ struct VerifyScratch {
     int* n_it = nullptr;    // [1]
     bool ready = false;
 };
-static VerifyScratch g_vs;
+static VerifyScratch g_vs[16];
 
-inline bool ensure_scratch() {
-    if (g_vs.ready) return true;
-    if (cudaMalloc(&g_vs.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.it_p, MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&g_vs.n_it, sizeof(int)) != cudaSuccess) {
+inline VerifyScratch& cur_scratch() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return g_vs[dev & 15];
+}
+
+inline bool ensure_scratch(cudaStream_t st = nullptr) {
+    VerifyScratch& vs = cur_scratch();
+    if (vs.ready) return true;
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+    }
+    if (cudaMalloc(&vs.it_exp, MAX_VP * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&vs.it_cnt, MAX_VP * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&vs.it_p, MAX_VP * 4 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&vs.n_it, sizeof(int)) != cudaSuccess) {
         (void)cudaGetLastError();
+        if (vs.it_exp) { cudaFree(vs.it_exp); vs.it_exp = nullptr; }
+        if (vs.it_cnt) { cudaFree(vs.it_cnt); vs.it_cnt = nullptr; }
+        if (vs.it_p) { cudaFree(vs.it_p); vs.it_p = nullptr; }
+        if (vs.n_it) { cudaFree(vs.n_it); vs.n_it = nullptr; }
         return false;
     }
-    g_vs.ready = true;
+    vs.ready = true;
     return true;
 }
 
@@ -396,16 +413,17 @@ inline bool try_launch_dedup(
     }();
     static const int env_on = std::getenv("NCX_HIP_DEDUP") ? std::atoi(std::getenv("NCX_HIP_DEDUP")) : default_on;
     if (env_on == 0 || (env_on < 0 && pl != nullptr)) return false;
-    if (np < 2 || np > MAX_VP || !ensure_scratch()) return false;
-    k_group_verify_hip<<<1, 32, 0, st>>>(ids, pl, np, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it);
+    if (np < 2 || np > MAX_VP || !ensure_scratch(st)) return false;
+    VerifyScratch& vs = cur_scratch();
+    k_group_verify_hip<<<1, 32, 0, st>>>(ids, pl, np, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it);
     if (mode != 2) {
-        if (i8 >= 2) k_w1q_dedup<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
-        else k_w1q_dedup<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        if (i8 >= 2) k_w1q_dedup<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        else k_w1q_dedup<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (i8 >= 2) k_w2q_dedup<true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.aq, sc.as, e8p, sc.y);
-        else k_w2q_dedup<false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, g_vs.it_exp, g_vs.it_cnt, g_vs.it_p, g_vs.n_it, sc.aq, sc.as, e8p, sc.y);
+        if (i8 >= 2) k_w2q_dedup<true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, sc.aq, sc.as, e8p, sc.y);
+        else k_w2q_dedup<false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, sc.aq, sc.as, e8p, sc.y);
     }
     return true;
 }

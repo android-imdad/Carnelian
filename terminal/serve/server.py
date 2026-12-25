@@ -1640,29 +1640,34 @@ class StrataEngine:
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
-    def _parse_done(self, line):
+    def _parse_done_fields(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
+        out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+               "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            out.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+            out.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
         if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            out.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            out.update(offloaded=int(f[15]))
         if getattr(self, "nemochonk_engine", False) and len(f) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
-            self.last.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
+            out.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
                 try:
-                    self.last[key] = int(value)
+                    out[key] = int(value)
                 except ValueError:
                     pass
+        return out
+
+    def _parse_done(self, line):
+        self.last = self._parse_done_fields(line)
+        return self.last
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -3308,9 +3313,6 @@ class StrataEngine:
         slot = rid = q = rid_map = None
         busy = claims = live_slots = used = held_slots = None
         done = sent = False
-        self.last = {}
-        self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
-        self.stat = {}
         deadline = getattr(cancel, "_strata_queue_deadline", None)
         beat = time.monotonic()
         while slot is None:
@@ -3429,12 +3431,13 @@ class StrataEngine:
                         try:
                             done_i, total = int(f[2]), int(f[3])
                             self.progress, self.progress_ms = (done_i, total), float(f[4])
+                            rate = 0.0
                             if len(f) >= 6:
-                                self.prefill_tok_s_mean = float(f[5])
+                                rate = float(f[5])
+                                self.prefill_tok_s_mean = rate
                             if len(f) >= 7 and f[6].lstrip("-").isdigit():
                                 self.reused = int(f[6])
                             live["prompt_read"] = max(live.get("prompt_read") or 0, done_i)
-                            rate = self.prefill_tok_s_mean or 0.0
                             chunk = done_i - read_to
                             read_to = done_i
                             if silence > 0 and rate > 0 and chunk > 0:
@@ -3448,8 +3451,9 @@ class StrataEngine:
                     f = line.split()
                     if len(f) >= 8 and f[1] == str(rid):
                         done = True
-                        self._parse_done("DONE " + " ".join(f[2:]))
-                        finish = self.last.get("finish")
+                        done_info = self._parse_done_fields("DONE " + " ".join(f[2:]))
+                        self.last = done_info
+                        finish = done_info.get("finish")
                         if err_text is not None:
                             raise ValueError(err_text)
                         if finish == "nonfinite":
@@ -4952,6 +4956,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
     args += lora_args(cfg, args)
+    if ("--lora" in args or "--lora-scale" in args) and binary and engine_has_text(binary, b"--lora") is False:
+        if announce:
+            print("[strata] WARNING: LoRA adapter configured, but this engine binary does not advertise --lora support.", flush=True)
     # Older engines and the SYCL engine can use the prompt cache but do not understand this checkpoint policy.
     if "--prompt-cache-spread" in args and binary and engine_has_text(binary, b"--prompt-cache-spread") is False:
         args = [arg for arg in args if arg != "--prompt-cache-spread"]
@@ -5603,8 +5610,9 @@ INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the
 class RawCompletionParser:
     """Preserve generated text; track only the end of reasoning for an explicit budget."""
 
-    def __init__(self, thinking):
+    def __init__(self, thinking, think_end: str = THINK_END):
         self.state = "reasoning" if thinking else "content"
+        self.think_end = think_end or THINK_END
         self.buf = ""
         self.pending = []
         self.rescued = self.refused = self.unread = 0
@@ -5616,14 +5624,14 @@ class RawCompletionParser:
     def feed(self, delta):
         if self.state == "reasoning":
             text = self.buf + delta
-            if THINK_END in text:
+            if self.think_end in text:
                 self.state, self.buf = "content", ""
             else:
                 # Hold only a possible split closing tag for budget boundary checks, not output.
                 self.buf = ""
-                for size in range(1, len(THINK_END)):
-                    if text.endswith(THINK_END[:size]):
-                        self.buf = THINK_END[:size]
+                for size in range(1, len(self.think_end)):
+                    if text.endswith(self.think_end[:size]):
+                        self.buf = self.think_end[:size]
         return [Event("content", delta)] if delta else []
 
     def finish(self, reason=None):
@@ -7977,7 +7985,7 @@ class Service:
                 budget = max(1, max_new - reserve)
         landing = soft_landing_plan(budget, max_new) if (not raw and thinking and self.reasoning_soft_landing) else None
         noted = False                                   # the landing note was written
-        parser = RawCompletionParser(thinking) if raw else self.parser_cls(
+        parser = RawCompletionParser(thinking, think_end=self.think_end) if raw else self.parser_cls(
                                  thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
@@ -10472,19 +10480,23 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
-            self.protocol_version = "HTTP/1.1"
+            req_ver = getattr(self, "request_version", "HTTP/1.1") or "HTTP/1.1"
+            chunked = req_ver >= "HTTP/1.1"
+            self.protocol_version = "HTTP/1.1" if chunked else "HTTP/1.0"
             self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
-            self.send_header("Transfer-Encoding", "chunked")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self._cors()
             self.end_headers()
-            self._raw_wfile = self.wfile
-            self._sse_writer = _ChunkedWriter(self._raw_wfile)
-            self.wfile = self._sse_writer
+            if chunked:
+                self._raw_wfile = self.wfile
+                self._sse_writer = _ChunkedWriter(self._raw_wfile)
+                self.wfile = self._sse_writer
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -10614,7 +10626,9 @@ def make_handler(svc: Service):
             if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled":
                 thinking = False
             # Raw clients may be resuming content after an already closed reasoning block.
-            thinking = thinking and prompt.rfind("<think>") > prompt.rfind(THINK_END)
+            think_end = getattr(svc, "think_end", THINK_END) or THINK_END
+            think_open = think_end.replace("</", "<", 1) if think_end.startswith("</") else "<think>"
+            thinking = thinking and prompt.rfind(think_open) > prompt.rfind(think_end)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             ids = svc.tok.encode(prompt, parse_special=True)
             try:
@@ -12416,13 +12430,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
     cfg_opencc = cfg.get("opencc")
-    opencc_spec = (
-        (a.opencc if a.opencc is not None else None)
-        or (str(cfg_opencc) if isinstance(cfg_opencc, str) and cfg_opencc.strip() else None)
-        or os.environ.get("STRATA_OPENCC", "")
-        or ""
-    ).strip()
-    if not opencc_spec and cfg_opencc is not False:
+    if a.opencc is not None:
+        opencc_spec = a.opencc.strip()
+    elif cfg_opencc is False:
+        opencc_spec = ""
+    elif isinstance(cfg_opencc, str) and cfg_opencc.strip():
+        opencc_spec = cfg_opencc.strip()
+    elif os.environ.get("STRATA_OPENCC", "").strip():
+        opencc_spec = os.environ.get("STRATA_OPENCC", "").strip()
+    else:
+        opencc_spec = ""
         try:
             opencc_spec = (ROOT / "serve/server_parts/opencc.txt").read_text(encoding="utf-8").strip()
         except OSError:

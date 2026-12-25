@@ -611,6 +611,12 @@ using wmma_h8  = _Float16 __attribute__((ext_vector_type(8)));
 using wmma_h16 = _Float16 __attribute__((ext_vector_type(16)));
 using wmma_f8  = float __attribute__((ext_vector_type(8)));
 
+__device__ __forceinline__ wmma_h16 ld_wmma_h16(const _Float16* p) {
+    struct U4x2 { uint4 a, b; };
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(wmma_h16, U4x2{q[0], q[1]});
+}
+
 // RDNA4 (gfx120x) native WMMA 16x16x16 GEMM: 64x64 tile, BK=32, 8 waves (2x4), 256 threads.
 template <int FMT>
 __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __restrict__ W, int N, int K,
@@ -740,10 +746,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __res
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 bf = *reinterpret_cast<const wmma_h16*>(&Ws[wn * 16 + l16][kk * 16]);
+            const wmma_h16 bf = ld_wmma_h16(&Ws[wn * 16 + l16][kk * 16]);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 32 + i * 16 + l16][kk * 16]);
+                const wmma_h16 af = ld_wmma_h16(&Xs[wm * 32 + i * 16 + l16][kk * 16]);
                 acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc[i]);
             }
         }
@@ -1554,11 +1560,11 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 16 + l16][kk * 16]);
-            const wmma_h16 b0 = *reinterpret_cast<const wmma_h16*>(&Ws0[wn * 16 + l16][kk * 16]);
+            const wmma_h16 af = ld_wmma_h16(&Xs[wm * 16 + l16][kk * 16]);
+            const wmma_h16 b0 = ld_wmma_h16(&Ws0[wn * 16 + l16][kk * 16]);
             ag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, ag);
             if constexpr (IS_GU) {
-                const wmma_h16 b1 = *reinterpret_cast<const wmma_h16*>(&Ws1[wn * 16 + l16][kk * 16]);
+                const wmma_h16 b1 = ld_wmma_h16(&Ws1[wn * 16 + l16][kk * 16]);
                 au = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, au);
             }
         }

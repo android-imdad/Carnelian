@@ -444,7 +444,11 @@ int main(int argc, char** argv) {
             return std::string(argv[++i]);
         };
         if (a == "--version") {
+#ifdef CARNELIAN_VERSION
+            printf("strata-hy4 %s (carnelian %s)\n", HY4_VERSION, CARNELIAN_VERSION);
+#else
             printf("strata-hy4 %s\n", HY4_VERSION);
+#endif
             return 0;
         }
         if (a == "--info") {  // answered after the whole command line is read, so `--info MODEL --vision SHARD` can check the shard

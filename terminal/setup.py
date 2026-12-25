@@ -16724,13 +16724,14 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     is_uma = bool(g.get("uma") or g.get("unified_gb"))
     vram_gb = float(g.get("unified_gb") or g.get("vram_gb") or 0.0)
     ram_gib = float(ram or 32.0)
-    sm_major = 12
-    try:
-        arch_s = str(g.get("arch") or "").replace("sm_", "")
-        if arch_s.isdigit():
-            sm_major = int(arch_s) // 10 if int(arch_s) >= 50 else int(arch_s)
-    except (TypeError, ValueError):
-        pass
+    sm_major = 12 if backend == "cuda" else 0
+    if backend == "cuda":
+        try:
+            arch_s = str(g.get("arch") or "").replace("sm_", "")
+            if arch_s.isdigit():
+                sm_major = int(arch_s) // 10 if int(arch_s) >= 50 else int(arch_s)
+        except (TypeError, ValueError):
+            pass
     multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not is_uma else []
     glimmer_gpus = multi_cards[:2] if len(multi_cards) >= 2 else []
     n_gpus = 2 if len(glimmer_gpus) >= 2 else 1
@@ -16782,7 +16783,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     mtp_arg = getattr(a, "mtp", None)
     draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
-                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
+                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word, backend=backend)
     say(f"  memory plan: {pl.note}")
 
     step(3, "Python packages")
@@ -16814,7 +16815,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     ok("drafting (DFlash-2): " + (f"on ({draft_path.name})" if draft_path is not None else "off"))
     args = glimmer_fit.launch_plan(
         path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
-        draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
+        draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data, backend=backend,
     )
     cfg = {
         "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),

@@ -601,6 +601,11 @@ typedef float mqa_f32x8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ mqa_f32x8 mqa_wmma_bf16(const mqa_bf16x16& a, const mqa_bf16x16& b, const mqa_f32x8& c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
+__device__ __forceinline__ mqa_bf16x16 mqa_ld_bf16x16(const __nv_bfloat16* p) {
+    struct U4x2 { uint4 a, b; };
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(mqa_bf16x16, U4x2{q[0], q[1]});
+}
 #endif
 
 // Whole-Row 4-Warp D-Split Wave32 BF16 WMMA MQA Prefill for gfx1100 (opt-in via NCX_HIP_MQA_WMMA=1).
@@ -637,7 +642,7 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_hip(
     mqa_bf16x16 qreg[4];
     #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
-        qreg[ks] = *reinterpret_cast<const mqa_bf16x16*>(q + (size_t)(q_base + n) * 256 + d_base + ks * 16);
+        qreg[ks] = mqa_ld_bf16x16(q + (size_t)(q_base + n) * 256 + d_base + ks * 16);
     }
 
     mqa_f32x8 acc[4];
@@ -666,7 +671,7 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_hip(
         mqa_f32x8 zp = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const mqa_bf16x16 kb = *reinterpret_cast<const mqa_bf16x16*>(&sm_k[n][d_base + ks * 16]);
+            const mqa_bf16x16 kb = mqa_ld_bf16x16(&sm_k[n][d_base + ks * 16]);
             zp = mqa_wmma_bf16(qreg[ks], kb, zp);
         }
         #pragma unroll
@@ -717,7 +722,7 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_hip(
 
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const mqa_bf16x16 vb = *reinterpret_cast<const mqa_bf16x16*>(&sm_v_t[d_base + ks * 16 + n][0]);
+            const mqa_bf16x16 vb = mqa_ld_bf16x16(&sm_v_t[d_base + ks * 16 + n][0]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc[ks][i] *= sm_scale[2 * i + hh];
             acc[ks] = mqa_wmma_bf16(hi, vb, acc[ks]);
@@ -858,11 +863,11 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
 #else
     (void)sm_ver;
     static const int hip_mqa_wmma = std::getenv("NCX_HIP_MQA_WMMA") ? std::atoi(std::getenv("NCX_HIP_MQA_WMMA")) : 0;
-    if (hip_mqa_wmma >= 2) {
+    if (hip_grouped_arch_gen() == 11 && hip_mqa_wmma >= 2) {
         if (sparse_idx != nullptr) k_mqa_prefill_tc_w4_hip<true, true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
         else k_mqa_prefill_tc_w4_hip<false, true><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
         return true;
-    } else if (hip_mqa_wmma != 0) {
+    } else if (hip_grouped_arch_gen() == 11 && hip_mqa_wmma != 0) {
         if (sparse_idx != nullptr) k_mqa_prefill_tc_w4_hip<true, false><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
         else k_mqa_prefill_tc_w4_hip<false, false><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
         return true;

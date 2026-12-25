@@ -119,6 +119,7 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
         for p in sorted(folder.rglob("*")):
             if p.is_file():
                 problems += elf_check.problems(p)
+        problems += elf_check.soname_problems(folder)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]     # every bundled library has its licence text in licenses/
     if component.backend == "sycl":                                                         # an Intel package: the oneAPI licence texts are required whatever else is checked (never "when the build machine had them")
         plat = "windows" if component.platform.startswith("windows") else "linux"

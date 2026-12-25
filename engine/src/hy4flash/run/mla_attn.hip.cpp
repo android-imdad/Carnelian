@@ -831,9 +831,10 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
                 const int cbase = hi * 8;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) svw[(cbase + j) * 24 + l16] = vh[j];
-                asm volatile("" ::: "memory");
+                __builtin_amdgcn_wave_barrier();
                 hv_t bf = ld_hv(&svw[l16 * 24], hi);
                 o[ct] = wmma_f16(pf, bf, o[ct]);
+                __builtin_amdgcn_wave_barrier();
                 v_cur = v_nxt;
             }
         }

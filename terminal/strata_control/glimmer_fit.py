@@ -80,6 +80,7 @@ def plan(
     draft: bool | None = None,
     vision_mode: str | None = None,
     kv: str | None = None,
+    backend: str = "cuda",
 ) -> GlimmerPlan:
     """Compute a deterministic launch plan matching `glimmer_planner.hpp` defaults."""
     total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
@@ -104,16 +105,17 @@ def plan(
     else:
         v_mode = "gpu" if (is_uma or float(vram_gb) >= fam.VISION_GPU_MIN_GIB) else "cpu"
 
+    can_nvfp4 = str(backend or "cuda").strip().lower() == "cuda" and sm_major >= 10
     if kv and kv != "auto":
         kv_global = kv
     elif is_uma or total_vram >= 30.0:
-        kv_global = "fp16" if parallel <= 4 and context <= 131_072 else ("nvfp4" if sm_major >= 10 else "q8_0")
+        kv_global = "fp16" if parallel <= 4 and context <= 131_072 else ("nvfp4" if can_nvfp4 else "q8_0")
     elif total_vram >= 22.0:
         kv_global = "fp16" if context <= 65_536 else "q8_0"
     elif total_vram >= 15.0:
-        kv_global = "nvfp4" if sm_major >= 10 else "q4_1"
+        kv_global = "nvfp4" if can_nvfp4 else "q4_1"
     else:
-        kv_global = "nvfp4" if sm_major >= 10 else "q4_1"
+        kv_global = "nvfp4" if can_nvfp4 else "q4_1"
 
     host_selector = "0" if (is_uma or float(vram_gb) > 16.5) else "1"
     use_suffix = True
@@ -161,6 +163,7 @@ def launch_plan(
     vision_mode: str | None = None,
     kv: str | None = None,
     data_dir: str | Path | None = None,
+    backend: str = "cuda",
 ) -> list[str]:
     """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars)."""
     p = plan(
@@ -175,6 +178,7 @@ def launch_plan(
         draft=draft,
         vision_mode=vision_mode,
         kv=kv,
+        backend=backend,
     )
     args = [
         "--model", str(model_path),
@@ -232,6 +236,7 @@ def fit_row(
         draft=draft,
         vision_mode=vision_mode,
         kv=kv,
+        backend=backend,
     )
     rec = recommend(vram_gb, ram_gb, is_uma=is_uma, sm_major=sm_major, gpus=gpus)
     fname = fam.MODEL_FILES[b]

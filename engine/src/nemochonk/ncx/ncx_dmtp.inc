@@ -298,6 +298,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
 #endif
+    if (steady_mix_exp_aliased) m.mtp_dual_stream = false;
     // Zero-history compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (saves ~208 MiB VRAM)
     std::vector<ncx::GdpCommitDesc> cdesc;
     for (auto& L2 : L) {

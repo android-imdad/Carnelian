@@ -4825,7 +4825,7 @@ bool FileExpertSource::pin_cache_complement(
                     for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
                         if (offsets[i] == kNoComplement) continue;
                         const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                        if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
+                        if (offsets[i] < w && offsets[i] + b > w) { w = offsets[i]; break; }
                     }
                     if (w > 0) {
                         const uint64_t reg_step = 2ull << 30;
@@ -6245,10 +6245,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_PCIE_KEEP: this layer's fetches take the ring's next run of slots (from slot 0 again when it would
         // pass the end); fetch_dma copies to `staging` at the ring's stride
         unsigned long long stride = bb;
+        int32_t ring_base = -1;
         if (P.pcie_mode == 0 && P.ring_cap > 0 && fetches > 0 && fetches <= P.ring_cap) {
             int32_t base = P.ring_cur;
             if (base + fetches > P.ring_cap) base = 0;
             P.ring_cur = base + fetches;
+            ring_base = base;
             P.staging = P.ring + (unsigned long long) base * (unsigned long long) P.ring_stride;
             stride = (unsigned long long) P.ring_stride;
             for (int q = 0; q < fetches; ++q)
@@ -6300,7 +6302,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
-                if (P.pcie_mode == 0) P.ptr2[q] = P.dst2[q];
+                if (P.pcie_mode == 0) {
+                    P.ptr2[q] = P.dst2[q];
+                    if (ring_base >= 0 && P.ring_owner != nullptr) P.ring_owner[ring_base + q] = -1;
+                }
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
                 ++d.fetch_admitted;

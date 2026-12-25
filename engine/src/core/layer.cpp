@@ -808,6 +808,7 @@ bool kv_lazy_register(uint8_t* p, uint64_t n) {
     }
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
     g_hip_kv_pinned_bytes.fetch_add(n, std::memory_order_relaxed);
+    strata::core::hip_ttm_kv_pinned_bytes().fetch_add(n, std::memory_order_relaxed);
 #endif
     strata::core::note_registered_range(p, static_cast<size_t>(n));
     return true;
@@ -818,6 +819,9 @@ void kv_lazy_unregister(uint8_t* p, uint64_t n) {
 #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
     uint64_t cur = g_hip_kv_pinned_bytes.load(std::memory_order_relaxed);
     while (cur >= n && !g_hip_kv_pinned_bytes.compare_exchange_weak(cur, cur - n, std::memory_order_relaxed)) {}
+    auto& ttm_kv = strata::core::hip_ttm_kv_pinned_bytes();
+    uint64_t tcur = ttm_kv.load(std::memory_order_relaxed);
+    while (tcur >= n && !ttm_kv.compare_exchange_weak(tcur, tcur - n, std::memory_order_relaxed)) {}
 #else
     (void) n;
 #endif

@@ -407,7 +407,7 @@ __device__ __forceinline__ void accum_sub16(
 // Software-pipelined full-MLP coalesced wave-private weight loader (global -> regs -> LDS).
 // Split into prefetch_wave_weights() and commit_wave_weights() so chunk (ch+1) streams from
 // GDDR6 into registers WHILE eval_sb256_lds() executes WMMA on chunk (ch)!
-template <int BBYTES>
+template <int BBYTES, bool Aligned = true>
 struct WaveWeightBuf {
     static constexpr int kFullPasses = BBYTES / 64;
     static constexpr int kRemBytes   = BBYTES - kFullPasses * 64;
@@ -417,23 +417,23 @@ struct WaveWeightBuf {
 };
 
 template <>
-struct WaveWeightBuf<144> {
+struct WaveWeightBuf<144, true> {
     uint4 v[8];
 };
 
 template <>
-struct WaveWeightBuf<136> {
+struct WaveWeightBuf<136, true> {
     uint2 v0[8];
     uint2 v1[8];
 };
 
-template <int BBYTES>
+template <int BBYTES, bool Aligned = true>
 __device__ __forceinline__ void prefetch_wave_weights(
-    WaveWeightBuf<BBYTES>& buf,
+    WaveWeightBuf<BBYTES, Aligned>& buf,
     const uint8_t* const (&w_ptrs)[8],
     size_t blk_off, int lane) {
     const int w_col = lane & 15;
-    if constexpr (BBYTES == 144) {
+    if constexpr (Aligned && BBYTES == 144) {
         if (w_col < 9) {
             const size_t off = blk_off + static_cast<size_t>(w_col * 16);
 #pragma unroll
@@ -441,7 +441,7 @@ __device__ __forceinline__ void prefetch_wave_weights(
                 buf.v[p] = __ldg(reinterpret_cast<const uint4*>(w_ptrs[p] + off));
             }
         }
-    } else if constexpr (BBYTES == 136) {
+    } else if constexpr (Aligned && BBYTES == 136) {
         const size_t off0 = blk_off + static_cast<size_t>(w_col * 8);
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -455,8 +455,8 @@ __device__ __forceinline__ void prefetch_wave_weights(
             }
         }
     } else {
-        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
-        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
+        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES, Aligned>::kFullPasses;
+        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES, Aligned>::kRemWords;
 #pragma unroll
         for (int fp = 0; fp < FULL_PASSES; ++fp) {
             const size_t off = blk_off + static_cast<size_t>(fp * 64 + w_col * 4);
@@ -484,13 +484,13 @@ __device__ __forceinline__ void prefetch_wave_weights(
     }
 }
 
-template <int BBYTES, int W_STRIDE>
+template <int BBYTES, int W_STRIDE, bool Aligned = true>
 __device__ __forceinline__ void commit_wave_weights(
     uint32_t (&s_w)[16][W_STRIDE],
-    const WaveWeightBuf<BBYTES>& buf, int lane) {
+    const WaveWeightBuf<BBYTES, Aligned>& buf, int lane) {
     const int r_sub = lane >> 4;
     const int w_col = lane & 15;
-    if constexpr (BBYTES == 144) {
+    if constexpr (Aligned && BBYTES == 144) {
         if (w_col < 9) {
             const int base = w_col * 4;
 #pragma unroll
@@ -502,7 +502,7 @@ __device__ __forceinline__ void commit_wave_weights(
                 s_w[r_loc][base + 3] = buf.v[p].w;
             }
         }
-    } else if constexpr (BBYTES == 136) {
+    } else if constexpr (Aligned && BBYTES == 136) {
         const int base = w_col * 2;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
@@ -519,8 +519,8 @@ __device__ __forceinline__ void commit_wave_weights(
             }
         }
     } else {
-        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES>::kFullPasses;
-        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES>::kRemWords;
+        constexpr int FULL_PASSES = WaveWeightBuf<BBYTES, Aligned>::kFullPasses;
+        constexpr int REM_WORDS   = WaveWeightBuf<BBYTES, Aligned>::kRemWords;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const int r_loc = p * 2 + r_sub;
@@ -537,14 +537,14 @@ __device__ __forceinline__ void commit_wave_weights(
     }
 }
 
-template <int BBYTES, int W_STRIDE>
+template <int BBYTES, int W_STRIDE, bool Aligned = true>
 __device__ __forceinline__ void stage_wave_weights_ptrs(
     uint32_t (&s_w)[16][W_STRIDE],
     const uint8_t* const (&w_ptrs)[8],
     size_t blk_off, int lane) {
-    WaveWeightBuf<BBYTES> buf;
-    prefetch_wave_weights<BBYTES>(buf, w_ptrs, blk_off, lane);
-    commit_wave_weights<BBYTES, W_STRIDE>(s_w, buf, lane);
+    WaveWeightBuf<BBYTES, Aligned> buf;
+    prefetch_wave_weights<BBYTES, Aligned>(buf, w_ptrs, blk_off, lane);
+    commit_wave_weights<BBYTES, W_STRIDE, Aligned>(s_w, buf, lane);
 }
 
 template <int QT, int NT, int XS32_R, int XS16_R>
@@ -1448,8 +1448,8 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
             }
         }
         if (b_cnt == K_STEP) {
-            stage_wave_weights_ptrs<W_BYTES, W_STRIDE>(s_w[wave], w_ptrs,
-                                                       static_cast<size_t>(b0) * 34u, lane);
+            stage_wave_weights_ptrs<W_BYTES, W_STRIDE, false>(s_w[wave], w_ptrs,
+                                                              static_cast<size_t>(b0) * 34u, lane);
         } else {
             const int r_sub = lane >> 4, w_col = lane & 15;
             const int cur_bytes = b_cnt * 34;
@@ -1603,8 +1603,8 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
             }
         }
         if (cnt64 == K_STEP) {
-            stage_wave_weights_ptrs<W_BYTES, W_STRIDE>(s_w[wave], w_ptrs,
-                                                       static_cast<size_t>(b64_0) * static_cast<size_t>(BBYTES), lane);
+            stage_wave_weights_ptrs<W_BYTES, W_STRIDE, false>(s_w[wave], w_ptrs,
+                                                              static_cast<size_t>(b64_0) * static_cast<size_t>(BBYTES), lane);
         } else {
             const int r_sub = lane >> 4, w_col = lane & 15;
             const int cur_bytes = cnt64 * BBYTES;

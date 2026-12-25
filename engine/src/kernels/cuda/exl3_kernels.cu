@@ -1,6 +1,7 @@
 // src/kernels/cuda/exl3_kernels.cu - EXL3 routed experts on the GPU (exl3_kernels.hpp).
 #include "strata/kernels/exl3_kernels.hpp"
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include <algorithm>
 #include <type_traits>
 #include <cstdio>
@@ -2125,3 +2126,45 @@ void exl3_rotate_d_out(float* dm, int64_t rows, int64_t n_embd, const uint16_t* 
 }
 
 }  // namespace strata::kernels
+#else
+#include <cstdio>
+#include <cstdlib>
+
+namespace strata::kernels {
+
+void exl3_dequant_gu_f16(int, const void*, const void*, int64_t, int64_t, uint16_t*, void*) {
+    std::fprintf(stderr, "exl3_dequant_gu_f16: not supported on this backend\n");
+    std::exit(1);
+}
+void exl3_dequant_down_f16(int, const void*, int64_t, int64_t, uint16_t*, void*) {
+    std::fprintf(stderr, "exl3_dequant_down_f16: not supported on this backend\n");
+    std::exit(1);
+}
+size_t exl3_expert_scratch_bytes(int64_t, int64_t, int64_t) { return 0; }
+void exl3_expert_scratch_init(void*, int64_t, int64_t, int64_t) {}
+void exl3_v4_timeline_dump(const char*, int) {}
+void exl3_expert_grouped(int, int, int64_t, int64_t, const unsigned long long*, const int32_t*, const int32_t*,
+                         const int32_t*, const int32_t*, int64_t, int64_t, const float*, void*, float*, void*, int64_t) {
+    std::fprintf(stderr, "exl3_expert_grouped: not supported on this backend\n");
+    std::exit(1);
+}
+void exl3_dequant_left_f16(int, int, const void*, int64_t, int64_t, uint16_t*, uint16_t*, void*) {
+    std::fprintf(stderr, "exl3_dequant_left_f16: not supported on this backend\n");
+    std::exit(1);
+}
+bool exl3_pf_supported(int, int, int64_t, int64_t) { return false; }
+void exl3_pf_group(int, int, int64_t, int64_t, const Exl3PfGroup&, const uint16_t*, float*, uint16_t*, float*, float*, void*) {
+    std::fprintf(stderr, "exl3_pf_group: not supported on this backend\n");
+    std::exit(1);
+}
+void exl3_rotate_gu_out(float*, int64_t, int64_t, const uint16_t*, void*) {
+    std::fprintf(stderr, "exl3_rotate_gu_out: not supported on this backend\n");
+    std::exit(1);
+}
+void exl3_rotate_d_out(float*, int64_t, int64_t, const uint16_t*, void*) {
+    std::fprintf(stderr, "exl3_rotate_d_out: not supported on this backend\n");
+    std::exit(1);
+}
+
+}  // namespace strata::kernels
+#endif

@@ -545,15 +545,17 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                                                                     : 512;
         }
         int chosen_chunk = 256;
+        const bool hip_wmma_1gpu = (n_gpus == 1 && glimmer_arch_is_hip_wmma(plan.arch));
         for (int cand : kCandidates) {
             if (cand > wddm_chunk_cap) continue;
             const uint64_t min_headroom =
-                (cand == 4096) ? (6ull * kGiB) :
-                (cand == 2048) ? (4ull * kGiB) :
+                (cand == 4096) ? ((plan.arch == GlimmerArchClass::Ampere || hip_wmma_1gpu) ? (6ull * kGiB) : (10ull * kGiB)) :
+                (cand == 2048) ? (hip_wmma_1gpu ? (4ull * kGiB) : (6ull * kGiB)) :
                 (cand == 1024) ? (2560ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
-            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
-            const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
+            const int swa_slack = (cand >= 512) ? std::max(cand, 2048) : cand;
+            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + swa_slack, 1, plan.swa_kv_format);
+            const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand) * static_cast<uint64_t>(n_gpus);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
             const uint64_t post_margin =

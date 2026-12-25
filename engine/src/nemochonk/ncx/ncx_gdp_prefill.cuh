@@ -945,6 +945,11 @@ typedef float gdp_f32x8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ gdp_f32x8 gdp_wmma_bf16(const gdp_bf16x16& a, const gdp_bf16x16& b, const gdp_f32x8& c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
+__device__ __forceinline__ gdp_bf16x16 gdp_ld_bf16x16(const __nv_bfloat16* p) {
+    struct U4x2 { uint4 a, b; };
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(gdp_bf16x16, U4x2{q[0], q[1]});
+}
 #endif
 
 // Stage 1 (gfx1100): Parallel chunkwise WY preparation (C = 16 tokens, M = 48 HH steps, grid(sub_chunks, H), 128 threads).
@@ -1072,8 +1077,8 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_hip(
         gdp_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const gdp_bf16x16 a = *reinterpret_cast<const gdp_bf16x16*>(&sh.sKQ[m0 + n][k0]);
-            const gdp_bf16x16 b = *reinterpret_cast<const gdp_bf16x16*>(&sh.sKQ[n0 + n][k0]);
+            const gdp_bf16x16 a = gdp_ld_bf16x16(&sh.sKQ[m0 + n][k0]);
+            const gdp_bf16x16 b = gdp_ld_bf16x16(&sh.sKQ[n0 + n][k0]);
             acc = gdp_wmma_bf16(a, b, acc);
         }
         #pragma unroll
@@ -1266,8 +1271,8 @@ __global__ void __launch_bounds__(192, 1) k_gdp_wy_prep_c16_hip_f192(
         gdp_f32x8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const gdp_bf16x16 a = *reinterpret_cast<const gdp_bf16x16*>(&sh.sKQ[m0 + n][k0]);
-            const gdp_bf16x16 b = *reinterpret_cast<const gdp_bf16x16*>(&sh.sKQ[n0 + n][k0]);
+            const gdp_bf16x16 a = gdp_ld_bf16x16(&sh.sKQ[m0 + n][k0]);
+            const gdp_bf16x16 b = gdp_ld_bf16x16(&sh.sKQ[n0 + n][k0]);
             acc = gdp_wmma_bf16(a, b, acc);
         }
         #pragma unroll
@@ -1388,8 +1393,8 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16_hip(
         gdp_f32x8 d0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const gdp_bf16x16 a = *reinterpret_cast<const gdp_bf16x16*>(&sh.sMat[m0 + n][k0]);
-            const gdp_bf16x16 b = *reinterpret_cast<const gdp_bf16x16*>(&sS[n][k0]);
+            const gdp_bf16x16 a = gdp_ld_bf16x16(&sh.sMat[m0 + n][k0]);
+            const gdp_bf16x16 b = gdp_ld_bf16x16(&sS[n][k0]);
             d0 = gdp_wmma_bf16(a, b, d0);
         }
 
@@ -1428,11 +1433,11 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16_hip(
         }
         #pragma unroll
         for (int k0 = 0; k0 < 48; k0 += 16) {
-            const gdp_bf16x16 b = *reinterpret_cast<const gdp_bf16x16*>(&sU[n][k0]);
+            const gdp_bf16x16 b = gdp_ld_bf16x16(&sU[n][k0]);
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int dk0 = wid * 32 + t * 16;
-                const gdp_bf16x16 a = *reinterpret_cast<const gdp_bf16x16*>(&sh.sKt[dk0 + n][k0]);
+                const gdp_bf16x16 a = gdp_ld_bf16x16(&sh.sKt[dk0 + n][k0]);
                 st_acc[t] = gdp_wmma_bf16(a, b, st_acc[t]);
             }
         }
@@ -1633,21 +1638,33 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 #else
     (void)wy_ws; (void)wy_ws_bytes;
     static const int hip_wy = std::getenv("NCX_HIP_GDP_WY") ? std::atoi(std::getenv("NCX_HIP_GDP_WY")) : 0;
-    if (hip_wy != 0 && T >= 32) {
-        static uint8_t* g_hip_wy_ws[16] = {};
-        static int g_hip_wy_ch[16] = {};
+    bool wy_ok = false;
+    static uint8_t* g_hip_wy_ws[16] = {};
+    static int g_hip_wy_ch[16] = {};
+    int sub_cap = 0;
+    if (hip_wy != 0 && hip_grouped_arch_gen() == 11 && T >= 32) {
         static const int req_ch = std::getenv("NCX_HIP_GDP_WY_CH") ? std::max(4, std::atoi(std::getenv("NCX_HIP_GDP_WY_CH"))) : 64;
-        const int n_chunks = (T + 15) / 16;
-        const int sub_cap = std::min(req_ch, 256);
+        sub_cap = std::min(req_ch, 256);
         if (g_hip_wy_ch[dev] < sub_cap) {
-            if (g_hip_wy_ws[dev]) cudaFree(g_hip_wy_ws[dev]);
-            const size_t bytes = (size_t)sub_cap * (size_t)H * WY_CHUNK_BYTES;
-            if (cudaMalloc(&g_hip_wy_ws[dev], bytes) != cudaSuccess) {
-                std::fprintf(stderr, "ncx: hip gdp wy ws alloc failed (%.1f MiB)\n", bytes / 1048576.0);
-                std::abort();
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+            if (!capturing) {
+                if (g_hip_wy_ws[dev]) { cudaFree(g_hip_wy_ws[dev]); g_hip_wy_ws[dev] = nullptr; g_hip_wy_ch[dev] = 0; }
+                const size_t bytes = (size_t)sub_cap * (size_t)H * WY_CHUNK_BYTES;
+                if (cudaMalloc(&g_hip_wy_ws[dev], bytes) == cudaSuccess) {
+                    g_hip_wy_ch[dev] = sub_cap;
+                } else {
+                    (void)cudaGetLastError();
+                    g_hip_wy_ws[dev] = nullptr;
+                    g_hip_wy_ch[dev] = 0;
+                    std::fprintf(stderr, "ncx: hip gdp wy ws alloc failed (%.1f MiB); falling back to scalar scan\n", bytes / 1048576.0);
+                }
             }
-            g_hip_wy_ch[dev] = sub_cap;
         }
+        wy_ok = (g_hip_wy_ws[dev] != nullptr && g_hip_wy_ch[dev] >= sub_cap);
+    }
+    if (wy_ok) {
+        const int n_chunks = (T + 15) / 16;
         static const int wy_fuse = std::getenv("NCX_HIP_WY_FUSE") ? std::atoi(std::getenv("NCX_HIP_WY_FUSE")) : 0;
         for (int ch0 = 0; ch0 < n_chunks; ch0 += sub_cap) {
             const int sc = std::min(sub_cap, n_chunks - ch0);

@@ -148,6 +148,7 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
         for p in sorted(folder.rglob("*")):
             if p.is_file():
                 problems += elf_check.problems(p)
+        problems += elf_check.soname_problems(folder)
     problems += [f"notice: {m}" for m in lib_notices.missing(folder, component.entrypoint)]
     if component.backend == "sycl":
         plat = "windows" if component.platform.startswith("windows") else "linux"
@@ -185,6 +186,8 @@ def main(argv=None) -> int:
     if a.archive is not None:
         exe = f"{PROGRAM}.exe" if "windows" in a.archive.name else PROGRAM
         bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        for rel, name in binary_deps.archive_uncovered(a.archive):
+            bad.append(f"{rel} needs {name}, which is neither bundled nor an OS/driver library")
         sv = source_version()
         if sv is not None and not a.archive.name.startswith(f"{PROGRAM}-{sv}-"):
             bad.append(f"archive {a.archive.name!r} does not match engine version {sv}")

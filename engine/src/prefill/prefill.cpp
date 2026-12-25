@@ -2272,6 +2272,9 @@ void Prefill::release() {
     if (impl_->copy2) cudaStreamSynchronize(impl_->copy2);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
+    if (impl_->dq_st) (void) cudaStreamSynchronize(impl_->dq_st);
+    for (int i = 0; i < Impl::kDownStreamsMax; ++i)
+        if (impl_->down_st[i]) (void) cudaStreamSynchronize(impl_->down_st[i]);
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
@@ -2292,7 +2295,13 @@ void Prefill::release() {
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->copy2) cudaStreamDestroy(impl_->copy2);
     if (impl_->copy2_mark) cudaEventDestroy(impl_->copy2_mark);
-    for (int i = 0; i < Impl::kDownStreamsMax; ++i) {   // idle: every group joins them to cs, synchronized above
+    if (impl_->dq_st) cudaStreamDestroy(impl_->dq_st);
+    for (int i = 0; i < 2; ++i) {
+        if (impl_->dq_ready[i]) cudaEventDestroy(impl_->dq_ready[i]);
+        if (impl_->dq_free[i]) cudaEventDestroy(impl_->dq_free[i]);
+        if (impl_->snap_hist[i]) cudaFree(impl_->snap_hist[i]);
+    }
+    for (int i = 0; i < Impl::kDownStreamsMax; ++i) {   // idle: synchronized above
         if (impl_->down_st[i]) cudaStreamDestroy(impl_->down_st[i]);
         if (impl_->down_join[i]) cudaEventDestroy(impl_->down_join[i]);
     }
@@ -3527,7 +3536,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.gemm.set_f16_io(m.f16_io);
         set_act_f16(m.f16_io);
         if (gu_exact_group() > 0 && !m.gu_exact_ok)
-            m.gu_exact_ok = gu_exact_check(m.gemm, gs, GEMM_SCRATCH, ws, GEMM_WS, m.device, (cudaStream_t) stream);
+            m.gu_exact_ok = gu_exact_check(m.gemm, gs, gse, ws, GEMM_WS, m.device, (cudaStream_t) stream);
         static const bool f16_range = std::getenv("STRATA_F16_RANGE") != nullptr;   // what reaches FP16's range
         if (f16_range) { set_f16_range(true); gemm_set_f16_range(true); }
         // the hyper-connection's xn16 straight as the FP16 the tensor-core GEMM reads (its two readers then skip the
@@ -3864,10 +3873,14 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.copy2 && cudaStreamSynchronize(m.copy2) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
-        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
+    bool streams_ok = cudaStreamSynchronize(m.cs) == cudaSuccess && cudaStreamSynchronize(m.copy) == cudaSuccess &&
+                      (!m.copy2 || cudaStreamSynchronize(m.copy2) == cudaSuccess) &&
+                      (!m.kv_copy || cudaStreamSynchronize(m.kv_copy) == cudaSuccess) &&
+                      (!m.ple_copy || cudaStreamSynchronize(m.ple_copy) == cudaSuccess) &&
+                      (!m.dq_st || cudaStreamSynchronize(m.dq_st) == cudaSuccess);
+    for (int i = 0; streams_ok && i < Impl::kDownStreamsMax; ++i)
+        if (m.down_st[i] && cudaStreamSynchronize(m.down_st[i]) != cudaSuccess) streams_ok = false;
+    if (!streams_ok) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
@@ -3920,10 +3933,15 @@ void Prefill::set_ring_room_active(bool on) {
 
 bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
-    if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
-        (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
-        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
+    bool ok = (!m.cs || cudaStreamSynchronize(m.cs) == cudaSuccess) &&
+              (!m.copy || cudaStreamSynchronize(m.copy) == cudaSuccess) &&
+              (!m.copy2 || cudaStreamSynchronize(m.copy2) == cudaSuccess) &&
+              (!m.kv_copy || cudaStreamSynchronize(m.kv_copy) == cudaSuccess) &&
+              (!m.ple_copy || cudaStreamSynchronize(m.ple_copy) == cudaSuccess) &&
+              (!m.dq_st || cudaStreamSynchronize(m.dq_st) == cudaSuccess);
+    for (int i = 0; ok && i < Impl::kDownStreamsMax; ++i)
+        if (m.down_st[i] && cudaStreamSynchronize(m.down_st[i]) != cudaSuccess) ok = false;
+    if (!ok) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -5669,8 +5687,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     snapshots_.push_back(std::move(sn));
                 }
                 if (m.snap_hist[0] == nullptr) {
-                    for (float*& h : m.snap_hist)
-                        if (cudaMalloc((void**) &h, snap_conv_bytes) != cudaSuccess) { err = "prefill: snapshot buffer"; return false; }
+                    for (float*& h : m.snap_hist) {
+                        if (cudaMalloc((void**) &h, snap_conv_bytes) != cudaSuccess) {
+                            for (float*& q : m.snap_hist) { if (q) { cudaFree(q); q = nullptr; } }
+                            err = "prefill: snapshot buffer";
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -10020,6 +10043,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int rel = px_slots[px_nslots - 1];
                                 cudaEventRecord(m.used[rel], m.cs);
                                 for (int i = 0; i < px_nslots; ++i) { m.used_of[px_slots[i]] = rel; m.used_bid[px_slots[i]] = 0; }
+                                if (!stream_all && pending >= (size_t) px_nslots) pending -= (size_t) px_nslots;
                                 px_nslots = 0;
                             }
                         };
@@ -10170,7 +10194,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; m.used_bid[slot] = 0; }
+                            if (slot >= 0) {
+                                cudaEventRecord(m.used[slot], m.cs);
+                                m.used_of[slot] = slot;
+                                m.used_bid[slot] = 0;
+                                if (!stream_all && pending > 0) --pending;
+                            }
                             for (int i = 0; i < nd; ++i) {
                                 gx.x[gx.n] = m.Xs + eo[i] * N;
                                 gx.w[gx.n] = m.dq_gu[q];
@@ -10560,7 +10589,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     px.cnt[px.n] = (int32_t) ne;
                                     ++px.n;
                                 }
-                                if (slot >= 0 && !held) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; m.used_bid[slot] = 0; }
+                                if (slot >= 0 && !held) {
+                                    cudaEventRecord(m.used[slot], m.cs);
+                                    m.used_of[slot] = slot;
+                                    m.used_bid[slot] = 0;
+                                    if (!stream_all && pending > 0) --pending;
+                                }
                                 if (px.n == px_max) px_flush();
                                 return true;
                             }
@@ -10630,7 +10664,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], dqs);
                             }
-                            if (slot >= 0) { cudaEventRecord(m.used[slot], dqs); m.used_of[slot] = slot; m.used_bid[slot] = 0; }
+                            if (slot >= 0) {
+                                cudaEventRecord(m.used[slot], dqs);
+                                m.used_of[slot] = slot;
+                                m.used_bid[slot] = 0;
+                                if (!stream_all && pending > 0) --pending;
+                            }
                             if (side) cudaEventRecord(m.dq_ready[m.dq_set], dqs);
                             if (defer) {
                                 gx.x[gx.n] = m.Xs + o0 * N;
@@ -10642,7 +10681,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (++gx.n == gu_exact_group()) gx_flush();
                                 return true;
                             }
-                            if (slot >= 0 && !stream_all && pending > 0) --pending;
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
                             exl3_gu_out(l, m.GU + o0 * kFF2, ne, m.dq_gu[q], m.cs);
@@ -12244,6 +12282,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
 #ifdef STRATA_WITH_LOOP
     if (cyc_ != nullptr || strata::kernels::loop_adapter().loaded()) return decline("loop adapter active");
 #endif
+    if (strata::kernels::lora_adapter().loaded()) return decline("LoRA adapter active");
     if (embd_rows != nullptr) return decline("image prompt");
     if (!tap_layers_.empty()) return decline("DFlash2 taps active");
     if (kva_config().on) return decline("STRATA_KVA active");

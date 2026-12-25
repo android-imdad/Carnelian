@@ -43,12 +43,16 @@ inline double now_s() {
 }
 
 inline bool gpu_is_uma() {
-    static int cached = -1;
-    if (cached < 0) {
+    static std::atomic<int> cached[16]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) dev = 0;
+    int v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         hipDeviceProp_t dp{};
-        cached = (hipGetDeviceProperties(&dp, 0) == hipSuccess && dp.integrated != 0) ? 1 : 0;
+        v = (hipGetDeviceProperties(&dp, dev) == hipSuccess && dp.integrated != 0) ? 2 : 1;
+        cached[dev].store(v, std::memory_order_relaxed);
     }
-    return cached != 0;
+    return v == 2;
 }
 
 inline void gpu_mem_avail(size_t& fr, size_t& tot) {

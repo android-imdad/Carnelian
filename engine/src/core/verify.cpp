@@ -1726,13 +1726,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             hit_scratch_ = ls.take<uint8_t>(std::max<uint64_t>(
                 std::max<uint64_t>(
                     strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-                    strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)),
+                    std::max<uint64_t>(
+                        strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff),
+                        strata::kernels::exl3_expert_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff))),
                 q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull));
 #else
             nat_xr_ = had_gu_any ? ls.take<float>(T * N) : nullptr;
             hit_scratch_ = ls.take<uint8_t>(std::max<uint64_t>(
                 strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
-                strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+                std::max<uint64_t>(
+                    strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff),
+                    strata::kernels::exl3_expert_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff))));
 #endif
             sh_bf16_ = ls.take<uint16_t>(T * N); sh_gate_ = ls.take<float>(T * (uint64_t) g.n_ff);
             sh_up_ = ls.take<float>(T * (uint64_t) g.n_ff); sh_g_ = ls.take<float>(T + 4);
@@ -5367,8 +5371,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         // STRATA_PCIE_FORK: the native layouts only (their scratch is per entry: the PCIe entries follow the VRAM ones)
-        const bool pcie_fork = g_pcie_fork && pf_cs_ != nullptr && !prof_on_ && !ar_on() && !device_plan_ &&
-                               sink_.pcie_mode != 2 && lay.native;
+        const bool pcie_fork = g_pcie_fork && pf_cs_ != nullptr && !prof_on_ && !layer_ar_here && !dev_hits && !dev_pcie &&
+                               !device_plan_ && m_bal_ == nullptr && sink_.pcie_mode != 2 &&
+                               lay.native && !lay.fmt[(size_t) l].exl3_gu;
         bool hits_in_combine = false;
         if (layer_ar_here) {
             strata::dispatch::note(ar_on()
@@ -5471,7 +5476,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // STRATA_PCIE_SIDE=1: the PCIe share (disjoint entries and hit_out rows after the VRAM ones)
             // runs on pc_cs_ beside the hit experts instead of serially after them; cs joins before combine.
-            const bool pc_side = !pcie_fork && pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip && m_bal_ == nullptr && !remote_opt_;
+            const bool pc_side = !pcie_fork && pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip &&
+                                 m_bal_ == nullptr && !remote_opt_ && lay.native && !lay.fmt[(size_t) l].exl3_gu;
             auto pcie_share = [&] {
                 if (use_skip) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
                 else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
@@ -5625,7 +5631,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
-        if (pcie_fork) cudaStreamWaitEvent(cs, ev_pjoin_, 0);   // STRATA_PCIE_FORK: the PCIe groups' rows
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp] = {};
 #endif
@@ -8609,6 +8614,7 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
         entry.exec = nullptr;
         entry.slot = -1;
         entry.bitplane = -1;
+        entry.split = -1;
     }
     const int slot = rows[0];
     const std::vector<int> empty_keep;
@@ -8637,6 +8643,7 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
     if (!res.ok) return false;
     if (!res.cache_hit) {
         entry.bitplane = (int8_t) last_rec_bitplane_;
+        entry.split = (int8_t) last_rec_split_;
         entry.layer_ar_active = layer_ar_.active;
         entry.layer_ar_mask = layer_ar_.mask;
     }
@@ -9718,7 +9725,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         run_exec = it->second.exec;
         bp_state_.select_single_slot(it->second.bitplane);
-        last_head_split_used_ = false;
+        last_head_split_used_ = (it->second.split > 0);
     } else {
         const auto bk = bkey(rows, S, 0);
         run_exec = exec_bm_[bk];
@@ -10268,7 +10275,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
         }
         run_exec = it->second.exec;
         bp_state_.select_single_slot(it->second.bitplane);
-        last_head_split_used_ = false;
+        last_head_split_used_ = (it->second.split > 0);
         if (!batch_self_commits(rows, S)) {
             const auto cit = single_slot_commit_bm_.find(last_batch_skey_);
             if (cit == single_slot_commit_bm_.end() || cit->second.exec == nullptr || cit->second.slot != rows[0]) {

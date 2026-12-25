@@ -659,6 +659,7 @@ private:
         int slot = -1;
         cudaGraphExec_t exec = nullptr;
         int8_t bitplane = -1;
+        int8_t split = -1;
         bool layer_ar_active = false;
         uint64_t layer_ar_mask = 0;
     };

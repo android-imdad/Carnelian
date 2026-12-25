@@ -38,9 +38,14 @@ struct GuExactGroup {
 
 /// Y_e = X_e . W_e^T for every expert of the group: one launch for the experts from 65 tokens, one plus a reduction for
 /// those below (`ws`: kGuExactWsFloats floats).  HIP; false elsewhere or on a launch error.
+#if defined(STRATA_USE_HIP)
 bool gu_exact_run(GuExactGroup& g, float* ws, void* stream);
 
 /// True when this device runs the >= 65-token experts on the Tensile kernel (gfx1100, loaded, not turned off).
 bool gu_exact_tensile();
+#else
+inline bool gu_exact_run(GuExactGroup&, float*, void*) { return false; }
+inline bool gu_exact_tensile() { return false; }
+#endif
 
 }  // namespace strata::prefill

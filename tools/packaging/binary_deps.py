@@ -60,7 +60,7 @@ LINUX_OS = (
 LINUX_DRIVER = (
     "libcuda.so.1", "libcuda.so", "libnvidia-*.so*", "libnvcuvid.so*", "libze_intel_gpu.so*", "libze_loader.so*",
     "libOpenCL.so*", "libvulkan.so*", "libGLX*.so*", "libEGL*.so*", "libamdgpu*.so*", "libhsa-runtime64.so*",
-    "libdrm_amdgpu.so*", "libigdrcl.so*", "libnvidia-ml.so*",
+    "libdrm_amdgpu.so*", "libdrm.so*", "libigdrcl.so*", "libnvidia-ml.so*",
 )
 
 # ---- macOS -----------------------------------------------------------------------------------------------------------------

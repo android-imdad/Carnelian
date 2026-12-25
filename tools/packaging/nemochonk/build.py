@@ -532,7 +532,15 @@ def execute(plan: Plan, args) -> int:
             if backend == "cuda":
                 libsearch = [os.environ.get("CUDA_HOME", "/usr/local/cuda") + "/lib64"]
             elif backend == "hip":
-                libsearch = [(os.environ.get("ROCM_PATH") or "/opt/rocm") + "/lib"]
+                rocm_root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+                mach = os.uname().machine
+                cand_dirs = [
+                    rocm_root / "lib",
+                    rocm_root / "lib" / "llvm" / "lib",
+                    rocm_root / "lib" / "llvm" / "lib" / f"{mach}-unknown-linux-gnu",
+                    rocm_root / "lib" / "rocm_sysdeps" / "lib",
+                ]
+                libsearch = [str(d) for d in cand_dirs if d.is_dir()] or [str(rocm_root / "lib")]
             else:
                 oneapi_root = Path(args.oneapi or "/opt/intel/oneapi")
                 libsearch = [str(oneapi_root / sub) for sub in ("compiler/latest/lib", "tcm/latest/lib", "umf/latest/lib", "mkl/latest/lib") if (oneapi_root / sub).is_dir()] or [str(oneapi_root / "compiler" / "latest" / "lib")]
@@ -541,12 +549,13 @@ def execute(plan: Plan, args) -> int:
                 cmd += ["--also", "libcublasLt.so*"]
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
+            if backend == "hip":
+                cmd += ["--also", "libamd_comgr.so*"]
             if plan["dialect"] == "hip":      # as build_hip_linux.sh: the dlopened compiler libraries and the rocBLAS / hipBLASLt kernels of these archs
-                cmd += [x for d in ("llvm/lib", "rocm_sysdeps/lib") if (rocm / "lib" / d).is_dir() for x in ("--search", str(rocm / "lib" / d))]
-                cmd += ["--also", "libamd_comgr.so*", "--also", "libhiprtc*.so*", "--data-arch", ",".join(plan["manifest_archs"])]
+                cmd += ["--also", "libhiprtc*.so*", "--data-arch", ",".join(plan["manifest_archs"])]
                 cmd += [x for lib in ("rocblas", "hipblaslt") for x in ("--data", f"{rocm}/lib/{lib}/library={lib}/library")]
             sh(cmd)
-            if backend == "sycl" or plan["dialect"] == "hip":
+            if backend in ("sycl", "hip"):
                 for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])

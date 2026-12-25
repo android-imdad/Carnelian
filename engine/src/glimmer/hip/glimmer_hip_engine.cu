@@ -1468,23 +1468,8 @@ struct GlimmerEngine::Impl {
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
             w.ev_tok_h2d.create(d, cudaEventDisableTiming);
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
-
-
-            // Dynamic tile dequantization panel (single-buffered on w.stream: dequant & GEMM are serialized).
-            // 256 MiB on >= 22 GiB discrete RDNA3/4 GPUs (when >= 2 GiB free) runs full 19968x6656 FFN in 1 launch!
-            size_t free_vram_now = 0, tot_vram_now = 0;
-            (void)cudaMemGetInfo(&free_vram_now, &tot_vram_now);
-            const size_t hip_default_tile_pool =
-                (!w.is_uma && prop.totalGlobalMem >= (22ull << 30) && free_vram_now >= (2ull << 30))
-                    ? (256ull << 20)
-                    : ((!w.is_uma && prop.totalGlobalMem >= (19ull << 30))
-                           ? (128ull << 20)
-                           : (2ull * DeviceWorkspace::kTileDeqPanelBytes));
-            w.tile_deq_pool_bytes = std::max<size_t>(
-                hip_default_tile_pool,
-                static_cast<size_t>(plan.tile_deq_pool_bytes));
-            w.tile_deq_panel_bytes = w.tile_deq_pool_bytes;
-            w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
+            // Note: w.tile_deq_buf is allocated after workspaces and KV caches below so cudaMemGetInfo reflects
+            // post-KV headroom and never steals VRAM from the paged KV pool or tight 24 GiB configurations.
             w.d_amax_u32   = w.alloc<uint32_t>(1);
             w.d_act_scale  = w.alloc<float>(1);
             if (d == 0) {
@@ -1758,6 +1743,23 @@ struct GlimmerEngine::Impl {
                 }
                 if (elastic && strata::nemochonk::nc_vmm_granularity(d) > 0) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens); else if (elastic) { elastic = false; std::fprintf(stderr, "[glimmer] HIP VMM unsupported on device %d; using static KV pool\n", d); }
             }
+
+            // Dynamic tile dequantization panel (single-buffered on w.stream: dequant & GEMM are serialized).
+            // Sized after workspaces & KV caches so cudaMemGetInfo reflects real remaining headroom:
+            // 256 MiB on >= 22 GiB discrete RDNA3/4 GPUs (>= 768 MiB post-KV free) runs 19968x6656 FFN in 1 launch!
+            size_t free_vram_now = 0, tot_vram_now = 0;
+            (void)cudaMemGetInfo(&free_vram_now, &tot_vram_now);
+            const size_t hip_default_tile_pool =
+                (!w.is_uma && prop.totalGlobalMem >= (22ull << 30) && free_vram_now >= (768ull << 20))
+                    ? (256ull << 20)
+                    : ((!w.is_uma && prop.totalGlobalMem >= (19ull << 30) && free_vram_now >= (384ull << 20))
+                           ? (128ull << 20)
+                           : (2ull * DeviceWorkspace::kTileDeqPanelBytes));
+            w.tile_deq_pool_bytes = std::max<size_t>(
+                hip_default_tile_pool,
+                static_cast<size_t>(plan.tile_deq_pool_bytes));
+            w.tile_deq_panel_bytes = w.tile_deq_pool_bytes;
+            w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
         }
 
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.

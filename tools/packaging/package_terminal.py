@@ -567,6 +567,9 @@ def main() -> int:
             shutil.copy2(src, tools_dir / item)
         installer = None if args.no_installer else add_installer(root)
         (root / "VERSION").write_text(version + "\n", encoding="utf-8")
+        carnelian_ver = REPO / "CARNELIAN_VERSION"
+        if carnelian_ver.is_file():
+            shutil.copy2(carnelian_ver, root / "CARNELIAN_VERSION")
         # the commit the archive was built from: `strata bench run` records it (an archive has no .git to ask)
         if commit:
             (root / "COMMIT").write_text(commit + "\n", encoding="utf-8")

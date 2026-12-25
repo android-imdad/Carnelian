@@ -138,6 +138,12 @@ def write_bundle_record(folder: Path, archive: Path) -> dict:
         "acquires_at_runtime": False,
         "installer": add_installer(folder),
     }
+    carnelian_src = ROOT / "CARNELIAN_VERSION"
+    carnelian_dst = folder / "CARNELIAN_VERSION"
+    if carnelian_src.is_file() and not carnelian_dst.exists():
+        shutil.copy2(carnelian_src, carnelian_dst)
+    if carnelian_dst.is_file():
+        record["carnelian_version"] = carnelian_dst.read_text(encoding="utf-8").strip()
     (folder / "BUNDLE.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     return record
 

@@ -17,9 +17,9 @@ enum : int {
     DC_R4_IQ3S   = 41,  // 256 elems, 144 B (from DC_IQ3_S,   8x32 subblocks, +-{1,3,5,7,9,11,13,15})
     DC_R4_IQ3XXS = 42,  // 256 elems, 144 B (from DC_IQ3_XXS, 8x32 subblocks, +-{2,6,10,14,18,22,26,31})
     DC_R4_IQ2_32 = 43,  // 256 elems, 144 B (from DC_IQ2_XXS, 8x32 subblocks, {-43,-25,-8,+8,+25,+43})
-    DC_R4_IQ2_16 = 44,  // 256 elems, 144 B (from DC_IQ2_XS/S,16x16 subblocks,{-43,-25,-8,+8,+25,+43})
-    DC_R4_IQ1_16 = 45,  // 256 elems, 144 B (from DC_IQ1_M,   16x16 subblocks,{-9,-7,-1,+1,+7,+9})
-    DC_R4_IQ1_32 = 46,  // 256 elems, 144 B (from DC_IQ1_S,   8x32 subblocks, {-9,-7,-1,+1,+7,+9})
+    DC_R4_IQ1_32 = 44,  // 256 elems, 144 B (from DC_IQ1_S,   8x32 subblocks, {-9,-7,-1,+1,+7,+9})
+    DC_R4_IQ2_16 = 45,  // 256 elems, 144 B (from DC_IQ2_XS/S,16x16 subblocks,{-43,-25,-8,+8,+25,+43})
+    DC_R4_IQ1_16 = 46,  // 256 elems, 144 B (from DC_IQ1_M,   16x16 subblocks,{-9,-7,-1,+1,+7,+9})
 };
 
 struct alignas(16) HipR4Block {
@@ -30,8 +30,8 @@ struct alignas(16) HipR4Block {
 };
 static_assert(sizeof(HipR4Block) == 144, "HipR4Block must be 144 bytes (16B aligned)");
 
-__host__ __device__ __forceinline__ bool is_r4_code(int code) {
-    return code >= DC_R4_IQ3S && code <= DC_R4_IQ1_32;
+__host__ __device__ constexpr bool is_r4_code(int code) {
+    return code >= DC_R4_IQ3S && code <= DC_R4_IQ1_16;
 }
 
 __host__ __device__ __forceinline__ int r4_code_for_iq(int code) {

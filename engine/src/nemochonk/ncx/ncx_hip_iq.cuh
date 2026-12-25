@@ -276,7 +276,7 @@ template <int CODE, int MT, int RW, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_iq_hip(
     const uint8_t* __restrict__ raw, const __nv_bfloat16* __restrict__ x,
     int M, int N, int K, float cs, OutT* __restrict__ y) {
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -566,7 +566,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -705,7 +705,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096, KT = 1024;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -813,7 +813,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -940,7 +940,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -1072,7 +1072,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 4096, COLS = 768, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -1146,7 +1146,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+    constexpr int SBB = is_r4_code(CODE) ? 144 :
                         (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
@@ -1236,14 +1236,16 @@ inline void launch_w2_one(const ExpDesc* tab, const int* ids, const int* pl, int
 
 template <int CODE>
 inline void launch_w1_dedup_one(const ExpDesc* tab, int np, const __nv_bfloat16* z, int K10, float cs, float* hbuf, cudaStream_t st) {
+    auto& vs = hipdedup::cur_scratch();
     k_expert_iq_w1_dedup_hip<CODE><<<dim3(4096 / 128, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, z, K10, cs, hbuf);
+        tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, z, K10, cs, hbuf);
 }
 
 template <int CODE>
 inline void launch_w2_dedup_one(const ExpDesc* tab, int np, const float* hbuf, float* y, cudaStream_t st) {
+    auto& vs = hipdedup::cur_scratch();
     k_expert_iq_w2_dedup_hip<CODE><<<dim3(768 / 16, np), 256, 0, st>>>(
-        tab, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it, hbuf, y);
+        tab, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it, hbuf, y);
 }
 
 template <int CODE>
@@ -1367,7 +1369,41 @@ struct IqGrpBuf {
     int cap1 = 0;
     int cap2 = 0;
 };
-static IqGrpBuf g_iq_grp;
+static IqGrpBuf g_iq_grp[16];
+
+inline bool ensure_iq_grp(IqGrpBuf& gs, int np, int need2, cudaStream_t st) {
+    const bool need_alloc = (np > gs.cap1) || (need2 > gs.cap2) || !gs.ng || !gs.order || !gs.wl;
+    if (!need_alloc) return true;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    if (np > gs.cap1 || !gs.order) {
+        if (gs.order) { cudaFree(gs.order); gs.order = nullptr; }
+        gs.cap1 = std::max(np, 4096);
+        if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            gs.order = nullptr;
+            gs.cap1 = 0;
+        }
+    }
+    if (need2 > gs.cap2 || !gs.wl) {
+        if (gs.wl) { cudaFree(gs.wl); gs.wl = nullptr; }
+        gs.cap2 = std::max(need2, 2048);
+        if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            gs.wl = nullptr;
+            gs.cap2 = 0;
+        }
+    }
+    if (!gs.ng) {
+        if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            gs.ng = nullptr;
+        }
+    }
+    return gs.order != nullptr && gs.wl != nullptr && gs.ng != nullptr;
+}
 
 inline bool try_launch_expert_pairs_iq_hip(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
@@ -1382,23 +1418,12 @@ inline bool try_launch_expert_pairs_iq_hip(
     if (grp_env != 0 && cur_T >= 32 && mode == 0 && sc.h != nullptr && sc.aq != nullptr && sc.as != nullptr &&
         c1 != DC_Q4_K && c2 != DC_Q4_K) {
         const int gen = hip_grouped_arch_gen();
+        int dev = 0;
+        cudaGetDevice(&dev);
+        auto& gs = g_iq_grp[dev & 15];
         if (gen == 11 || gen == 12) {
-            auto& gs = g_iq_grp;
             const int need2 = 512 + (np + 15) / 16;
-            if (np > gs.cap1) {
-                if (gs.order) cudaFree(gs.order);
-                gs.cap1 = std::max(np, 4096);
-                if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
-            }
-            if (need2 > gs.cap2) {
-                if (gs.wl) cudaFree(gs.wl);
-                gs.cap2 = std::max(need2, 2048);
-                if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
-            }
-            if (!gs.ng) {
-                if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
-            }
-            if (gs.order && gs.wl && gs.ng) {
+            if (ensure_iq_grp(gs, np, need2, st)) {
                 const int stride = gs.cap2;
                 int* b_e = gs.wl;
                 int* b_s = gs.wl + 3 * stride;
@@ -1412,22 +1437,8 @@ inline bool try_launch_expert_pairs_iq_hip(
                 return true;
             }
         } else if (gen == 10) {
-            auto& gs = g_iq_grp;
             const int need2 = 512 + (np + 7) / 8;
-            if (np > gs.cap1) {
-                if (gs.order) cudaFree(gs.order);
-                gs.cap1 = std::max(np, 4096);
-                if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
-            }
-            if (need2 > gs.cap2) {
-                if (gs.wl) cudaFree(gs.wl);
-                gs.cap2 = std::max(need2, 2048);
-                if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
-            }
-            if (!gs.ng) {
-                if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
-            }
-            if (gs.order && gs.wl && gs.ng) {
+            if (ensure_iq_grp(gs, np, need2, st)) {
                 int* wl_e = gs.wl;
                 int* wl_s = gs.wl + gs.cap2;
                 int* wl_c = gs.wl + 2 * gs.cap2;
@@ -1451,9 +1462,10 @@ inline bool try_launch_expert_pairs_iq_hip(
     // Default ON on RDNA2 (gen == 10), OFF on RDNA3/3.5/4 (override via NCX_HIP_IQ_DEDUP=0|1).
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
     const bool use_dedup = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
-    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch()) {
+    if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch(st)) {
+        auto& vs = hipdedup::cur_scratch();
         hipdedup::k_group_verify_hip<<<1, 32, 0, st>>>(
-            d_ids, d_pairs, np, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it);
+            d_ids, d_pairs, np, vs.it_exp, vs.it_cnt, vs.it_p, vs.n_it);
         if (mode != 2) {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_one, tab, np, sc.z, K10, clamp_scale, sc.h, st);
         }

@@ -124,11 +124,11 @@ inline bool q4_opt_wmma_disabled() noexcept {
 #if defined(STRATA_HIP_GFX906)
 constexpr bool q4_opt_lossy() { return false; }
 #elif defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !halo_q4_exact() && !r9700_q4_exact() && !q4_arch_exact(); }
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_opt_wmma_disabled() && !r9700_q4_exact() && !q4_arch_exact(); }
 #else
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !q4_arch_exact(); }
 #endif
 
 /// the 256 experts / top-8 router shape of Qwen4-35B-A3B (the fused router and plan kernels exist for this shape only).  The router on the logits

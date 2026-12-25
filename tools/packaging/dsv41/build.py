@@ -405,6 +405,8 @@ def execute(plan: Plan, args) -> int:
             os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
         if not shutil.which("patchelf"):
             raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
+    if backend == "hip" and plat.startswith("linux") and not shutil.which("patchelf"):
+        raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every ELF file)")
     check_toolkit(plan, args)
     vcvars = args.vcvars or None
     if plat.startswith("windows") and backend == "sycl":
@@ -454,17 +456,27 @@ def execute(plan: Plan, args) -> int:
             if backend == "cuda":
                 libsearch = [os.environ.get("CUDA_HOME", "/usr/local/cuda") + "/lib64"]
             elif backend == "hip":
-                libsearch = [(os.environ.get("ROCM_PATH") or "/opt/rocm") + "/lib"]
+                rocm_root = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+                mach = os.uname().machine
+                cand_dirs = [
+                    rocm_root / "lib",
+                    rocm_root / "lib" / "llvm" / "lib",
+                    rocm_root / "lib" / "llvm" / "lib" / f"{mach}-unknown-linux-gnu",
+                    rocm_root / "lib" / "rocm_sysdeps" / "lib",
+                ]
+                libsearch = [str(d) for d in cand_dirs if d.is_dir()] or [str(rocm_root / "lib")]
             else:
                 oneapi_root = Path(args.oneapi or "/opt/intel/oneapi")
                 libsearch = [str(oneapi_root / sub) for sub in ("compiler/latest/lib", "tcm/latest/lib", "umf/latest/lib", "mkl/latest/lib") if (oneapi_root / sub).is_dir()]
             cmd = [sys.executable, str(PACK / "collect_libs.py"), "--binary", str(exe), "--out", str(stage)] + [x for d in libsearch for x in ("--search", d)]
             if backend == "cuda":
                 cmd += ["--also", "libcublasLt.so*"]
+            if backend == "hip":
+                cmd += ["--also", "libamd_comgr.so*"]
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
             sh(cmd)
-            if backend == "sycl":
+            if backend in ("sycl", "hip"):
                 for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])

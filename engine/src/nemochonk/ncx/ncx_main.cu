@@ -535,6 +535,7 @@ struct Engine {
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
+    bool steady_mix_exp_aliased = false;
     bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // opt-in: queued-ahead routed tail (md5-identical, no measurable gain on a 5090: best runs 233.9 with and without, the step is GPU-throughput bound once the mixer and the experts overlap)
     // sp-moe: NCX_TL=1 timeline of the mixer / routed chains of a decode layer (GPU events: fork, mixer end on the 2nd stream, routed end, layer end)
     bool tl_on = std::getenv("NCX_TL") != nullptr;
@@ -1915,6 +1916,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
+#if defined(STRATA_USE_HIP)
+    ncx::hip_ensure_dedup_scratch();
+#endif
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
@@ -2011,7 +2015,8 @@ void Engine::alloc_row_scratch(size_t T) {
 #endif
     const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
-    const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
+    const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || (!acfg.shortcut_overlap && !want_hist));
+    if (!pp_aliasing && dmode != 1) steady_mix_exp_aliased = alias_mix_exp;
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
     if (dmode) {
         mix_ffn_base = arena_used;
@@ -5358,6 +5363,24 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    if (cmd == "plan") {
+        Engine pe;
+        std::string err;
+        if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        pe.max_ctx = ctx;
+        pe.Tmax = tmax;
+        pe.want_golden = (taps == "golden");
+        pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
+        if (!dmtp_path.empty()) {
+            const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
+            const int hot_req = default_mtp_hot_experts(p_bud);
+            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
+        }
+        Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
+        std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
+                    p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
+        return 0;
+    }
 #if defined(STRATA_USE_HIP)
     if (vram_cap <= 0) {
         ncx::ArchInfo ai_cap;
@@ -5365,6 +5388,9 @@ int main(int argc, char** argv) {
             ai_cap.cls == ncx::ArchClass::RDNA3 && !ai_cap.integrated) {
             bool set_from_sysfs = false;
 #if defined(__linux__)
+            size_t fb0 = 0, tb0 = 0;
+            const bool have_mem0 = (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess && tb0 > 0);
+            const uint64_t hip_used0 = (have_mem0 && tb0 > fb0) ? (uint64_t)(tb0 - fb0) : 0;
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
                 char want_pci[32];
@@ -5385,14 +5411,15 @@ int main(int argc, char** argv) {
                     std::ifstream fu(ent.path() / "device/mem_info_vram_used");
                     std::ifstream ft(ent.path() / "device/mem_info_vram_total");
                     if ((fu >> used_b) && (ft >> tot_b) && tot_b > 0) {
-                        const double tot_g = tot_b / 1073741824.0;
-                        const double used_g = used_b / 1073741824.0;
-                        const double free_g = tot_b > used_b ? (tot_b - used_b) / 1073741824.0 : 0.0;
-                        const double cap_g = std::floor(std::max(1.0, free_g) * 100.0) / 100.0;
-                        vram_cap = cap_g;
+                        const uint64_t ext_unreported = (used_b > hip_used0) ? (used_b - hip_used0) : 0;
+                        if (ext_unreported > (64ull << 20)) {
+                            const uint64_t cap_b = (tot_b > ext_unreported) ? (tot_b - ext_unreported) : (1ull << 30);
+                            const double cap_g = std::floor(std::max(1.0, cap_b / 1073741824.0) * 100.0) / 100.0;
+                            vram_cap = cap_g;
+                            std::fprintf(stderr, "[ncx] auto VRAM cap from sysfs (%s): ext_unreported %.2f GiB (sysfs %.2f / hip %.2f / total %.2f GiB) -> --vram-gib %.2f\n",
+                                         nm.c_str(), ext_unreported / 1073741824.0, used_b / 1073741824.0, hip_used0 / 1073741824.0, tot_b / 1073741824.0, vram_cap);
+                        }
                         set_from_sysfs = true;
-                        std::fprintf(stderr, "[ncx] auto VRAM cap from sysfs (%s): free %.2f GiB (used %.2f / total %.2f GiB) -> --vram-gib %.2f\n",
-                                     nm.c_str(), free_g, used_g, tot_g, vram_cap);
                     }
                     break;
                 }
@@ -5405,24 +5432,6 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (cmd == "plan") {
-        Engine pe;
-        std::string err;
-        if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-        pe.max_ctx = ctx;
-        pe.Tmax = tmax;
-        pe.want_golden = (taps == "golden");
-        pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
-        if (!dmtp_path.empty()) {
-            const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
-            const int hot_req = default_mtp_hot_experts(p_bud);
-            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
-        }
-        Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
-        std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
-                    p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
-        return 0;
-    }
     Engine e;
     if (kv_arg_set) {
         e.kv_type = kv_arg;

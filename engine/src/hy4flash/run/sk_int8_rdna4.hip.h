@@ -15,6 +15,7 @@
 //   2 = 2-term Q8_G64 INT8 WMMA (x = d0*q0 + d1*q1: ~3e-5 exact precision, passes <2e-3 unit tests & exact KL)
 #pragma once
 #include "skwmma.hip.h"
+#include <atomic>
 #include <cstring>
 #include <type_traits>
 
@@ -43,13 +44,16 @@ __device__ __forceinline__ iv8 wmma_i8(iv2 a, iv2 b, iv8 c) {
 }
 
 inline bool is_gfx12_device() {
-    static bool v = []() {
-        int dev = 0;
+    static std::atomic<int> cached[16]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return false;
+    int v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
         hipDeviceProp_t p{};
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) return false;
-        return strncmp(p.gcnArchName, "gfx12", 5) == 0;
-    }();
-    return v;
+        v = (hipGetDeviceProperties(&p, dev) == hipSuccess && strncmp(p.gcnArchName, "gfx12", 5) == 0) ? 2 : 1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
 }
 
 // Runtime knob (gfx12 only): 0 = FP16 WMMA, 1 = 1-term INT8 WMMA, 2 = 2-term INT8 WMMA.

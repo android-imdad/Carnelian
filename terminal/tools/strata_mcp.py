@@ -956,13 +956,14 @@ class Strata:
         best = max(cards, key=lambda g: float(g.get("vram_gb") or g.get("unified_gb") or 0.0), default=None)
         vendor = str((best or {}).get("vendor") or "").lower()
         backend = {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(vendor, "cuda")
-        sm_major = 12
-        arch = str((best or {}).get("arch") or (best or {}).get("cc") or "").replace("sm_", "")
-        if arch:
-            m = re.search(r"(\d+)", arch)
-            if m:
-                n = int(m.group(1))
-                sm_major = n // 10 if n >= 50 else n
+        sm_major = 12 if backend == "cuda" else 0
+        if backend == "cuda":
+            arch = str((best or {}).get("arch") or (best or {}).get("cc") or "").replace("sm_", "")
+            if arch:
+                m = re.search(r"(\d+)", arch)
+                if m:
+                    n = int(m.group(1))
+                    sm_major = n // 10 if n >= 50 else n
         return glimmer_fit.fit_row(
             build, vram_gb, ram_gib,
             context=int(ctx or glimmer_family.DEFAULT_CONTEXT),
