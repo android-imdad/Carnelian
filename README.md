@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/carnelian-hero-v0.2.32.svg" alt="Carnelian — AMD RX 7900 XTX (gfx1100) fork of Strata synced to v0.2.36.1" width="100%" />
+  <img src="docs/assets/carnelian-hero-v2026.12.13.svg" alt="Carnelian v2026.12.13 — AMD RX 7900 XTX (gfx1100) fork of Strata v0.2.43" width="100%" />
 </p>
 
 <p align="center">
@@ -24,14 +24,31 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#recommended-settings">Settings</a> ·
   <a href="docs/RX7900XTX.md">Deep Dive</a> ·
+  <a href="docs/PERFORMANCE_AUDIT.md">Perf Audit</a> ·
   <a href="docs/AGENT_SETUP.md">Agent Guide</a> ·
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.12`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + bit-exact Wave32 prefill), **NemoChonk-Nano-95B-A7B** (`Ultra`, `GSQ-RCO-IQ3_S` &amp; `Uncensored GSQ-RCO-IQ3_XXS` via `strata-nemochonk` + **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + Linux RDNA3 `auto`-VRAM reserve), **Hy4.1-Flash** (`strata-hy4`), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.13`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding (+ `gfx1100` Wave32 INT8 WMMA GEMM &amp; resident-card `DraftPolicy`), **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + `9.24×` GPU sampled batching + chunked prefill yield + `NVFP4` KV WMMA prefill + `1.36s` pipelined load), **NemoChonk-Nano-95B-A7B** (`Ultra`, `GSQ-RCO-IQ3_S` &amp; `Uncensored GSQ-RCO-IQ3_XXS` via `strata-nemochonk` + greedy &amp; lossless `T &gt; 0` stochastic **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + `O(L log L)` Tekken BPE), **Hy4.1-Flash** (`strata-hy4` + `19.7×` Q8-KV Wave32 WMMA attention), **stackable PEFT &amp; GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs (+ `55×` Zen 5 AVX-512 `K2=9..16`).
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.12</b> — Bit-exact HIP IQ2 LDS LUT caching, vectorized IQ trunk decoder &amp; Abiray Uncensored IQ3_XXS benchmarks</summary>
+<summary><b>What's New in Carnelian 2026.12.13</b> — 9.2× Glimmer GPU batching, 19.7× Hy4 Q8-KV WMMA, lossless T=0.7 DMTP-5 &amp; Krater-inspired cleanroom wins</summary>
+
+- **`2026.12.13` (27 Dec 2026) — Full Roofline Audit Waves 1–2 &amp; Krater-Inspired Cleanroom Tier-1 Wins (2-pass adversarial CVF verified; full tracker: [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md)):**
+  - **Wave 1 — Bit-exact `7×–278×` bottleneck eliminations (`ee2bdac13`):**
+    - **`strata-glimmer` GPU sampled continuous batching (`glimmer_hip_kernels.cuh`, `glimmer_hip_engine.cu`):** moved batched sampling (`temp > 0`, `top_k`, `top_p`, `min_p`, sparse repeat/freq/presence penalties) fully onto the GPU — lifting `Muse-Glimmer 30B IQ3_S` at `C=64 temp=0.7` from **`75.5 → 697.6 tok/s` (`9.24×`)**, `C=32` from **`74.5 → 664.1 tok/s` (`8.91×`)**, and solo `B=1` sampled from `31.9 → 50.6 tok/s` (`+58.5%`), **100% bit-exact** (`320/320` solo + `372/372` 12-slot heterogeneous batch).
+    - **`nc_tekken.hpp` `O(L²) → O(L log L)` BPE heap + flat rank table:** up to **`278.3×`** faster on long Tekken pieces (`16K CJK: 701.2 → 2.52 ms`, `32K repeats: 348.8 → 3.54 ms`, 100% bit-exact across `139,819` tokens); plus `PromptEncoder` parallel slot sizing (`keep=4 → 32`, **`43.5×`** faster on 16 concurrent 32K chats) &amp; `str.translate` GPT-2 byte map (`4.14×`).
+    - **EXL3 CPU AVX-512 extended to `K2=9..16` (4.5–8.0 bpw):** **`39×–55×`** faster vs scalar on Ryzen 7 9800X3D (`0`-bit diff across `245,760` floats); **`nc_mmproj.hpp` GPU-resident Pixtral ViT (`7.34×` faster `728×728`, `0`-bit diff)**; pinned `h_tab_all` in `ncx_main.cu`; opt-in `vhead_bitplane` 0-ULP WMMA unlocked on `gfx1100`.
+  - **Wave 2 — Serving latency, startup, vision &amp; Hy4 Q8-KV WMMA (`0745c93db`):**
+    - **`strata-glimmer` chunked prefill interleaving (`set_batch_prefill_yield`):** cuts `p99 ITL` during 4K prompt admission with 4 active decode slots by **`10.56×` (`6,012.5 → 569.1 ms`, 100% bit-exact `395/395` tokens)**.
+    - **`glimmer_model.hpp` pipelined pinned-ring upload + Linux `pread`/`madvise`:** cuts `14.5 GiB` warm load-to-`READY` **`2.00×` (`2.72 → 1.36 s`, `10.7 GB/s` E2E)** with `0` permanent RAM/VRAM.
+    - **`glimmer_vision_hip.cu` (&amp; CUDA) LDS-tiled ViT attention:** **`2.72×–3.84×`** faster (`0`-bit diff, `0` spills); **`hy4flash` Q8-KV HIP Wave32 WMMA + RDNA2 Split-K (`mla_attn.hip.cpp`):** **`7.7×–19.7×`** faster attention up to `32K` (`0` spills across `gfx1030;gfx1100;gfx1151;gfx1201`).
+  - **Wave 3 — Krater-inspired cleanroom Tier-1 wins (inspired by [`syntstar/krater`](https://github.com/syntstar/krater), MIT; implemented 100% cleanroom):**
+    - **Lossless pre-draw stochastic top-8 MTP drafting (`ncx_mtp_kernels.cuh`, `ncx_spec2.inc`, `ncx_serve.inc`, `NCX_SPEC_SAMPLED=1` default ON):** warp-parallel `0`-spill top-8 rescore (`0.00 ms` draft overhead vs `v2026.12.12`) + exact Leviathan/Chen pre-draw verification (`worst_TV=0.00245`, `eos_TV=0.00245`, zero post-selection bias) + fresh `fixed_deterministic` `Spec2` for **100% `seed=` repeatability** — lifting 8-prompt `chat8` `T=0.7 top_p=0.95` decode to **`163.6 tok/s` (`max 209.8`, `1.42×` vs `115.1` plain)** on `IQ3_XXS` and **`151.7 tok/s` (`max 186.5`, `1.35×` vs `112.1` plain)** on `IQ3_S`.
+    - **Accepted-only expert hotness (`defer_spec_heat` / `commit_spec_heat`):** stops rejected speculative rows from polluting `tier.heat`, raising 2K-prefill VRAM hit rate **`+1.20%` (`88.24% → 89.44%`)** and lifting greedy DMTP-5 to **`183.8 tok/s` (`D=4: 185.6 tok/s`)** on `IQ3_XXS` and **`164.1 tok/s`** on `IQ3_S` (`8/8` bit-exact). *(Compute `NCX_GPU_CARRY=1` &amp; column-major `NCX_MX_COL=1` wired as opt-in flags after live 8-prompt `spec2` testing.)*
+    - **`strata-glimmer` `NVFP4` KV (`case 5:`) Wave32 FP16 WMMA FlashPrefill + 8-split unrolled `k_gqa_split_reduce`:** lifts `--kv nvfp4` 4K prefill to **`1,570 tok/s` (`99.2%` of FP16 KV `1,583 tok/s`, `+9.9%` on 2K)** and `UD-Q4_K_XL` `chat8` decode to **`85.7 tok/s`**.
+    - **`DraftPolicy` resident-card cold-start prior (`kResidentRow=0.098`, `STRATA_SPEC_RESIDENT_ROW`) &amp; `gfx1100` Wave32 INT8 WMMA DFlash2 GEMM (`ncols > 8`):** boosts resident `Qwen4-35B` cold-start MTP up to **`+25.8%`** (`433.6 → 344.6 ms`) and `4k` decode **`+6.0%–8.2%`** with `100%` target-verified parity.
+  - **Verification:** 2-pass adversarial AGY CVF across all modified files (`0` P0/P1/P2 open); all 5 HIP binaries (`strata-nemochonk`, `strata-glimmer`, `build-q4-hip/strata`, `build-sexp/strata`, `build-hy4/strata-hy4`) `check_no_mmq.py` 5/5 CLEAN; `check_no_ggml.py --sources` `0` problems; `nc_unit_test` &amp; `glimmer_protocol_tests` PASS.
 
 - **`2026.12.12` (26 Dec 2026) — Bit-exact `IQ2_*` LDS LUT caching, vectorized GGUF trunk decoder &amp; `NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS` tuning (`ncx_hip_iq.cuh`):**
   - **K8 — `IQ2_*` LDS LUT caching &amp; `DC_IQ2_XS` WMMA header hoisting (`0` VGPR spills, 100% bit-exact):** extended LDS grid table caching (`s_grid`, 64-bit loads) to `DC_IQ2_XXS` (`2 KiB`), `DC_IQ2_XS` (`4 KiB`), and `DC_IQ2_S` (`8 KiB`) across routed-expert DP4A (`k_expert_iq_w1/w2_hip`), grouped WMMA prefill (`k_expert_iq_w1/w2_wmma_hip`), and `k_gemv_iq_fullk_hip`, and added missing `DC_IQ2_XS` superblock-header hoisting in `load_sb_d` / `load_ib_hdr` / `load_iq_ifrag_ib` — cutting routed-expert `x_w2` GPU time by **`-8.0%`** on `IQ3_XXS` (`57.1%` `IQ2_*` in `W2`).
@@ -110,7 +127,7 @@
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v0.2.32-benchmarks.svg" alt="Carnelian RX 7900 XTX v0.2.32 Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/rx7900xtx-v2026.12.13-benchmarks.svg" alt="Carnelian RX 7900 XTX v2026.12.13 Benchmark Dashboard" width="100%" />
 </p>
 
 *Idle host · RX 7900 XTX (stock 327 W TDP, `940.3 GB/s` RO VRAM BW `nt` / `919 GB/s` cached) · Ryzen 7 9800X3D · 62.4 GiB DDR5 · ROCm 10.2 · `N=6` fixed greedy panel (256 tok), cold prefill (`--prompt-cache 0`).*
@@ -180,7 +197,8 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Stock baseline** *(paired `n=3` med)* | `22.5 GiB` | `86.2` / `140.4 tok/s` *(`138.4–141.1`)* | `1,779.9` / `1,857.3 tok/s` | `88.14 tok/s` *(`93.6%` / `0`)* | `23.26G` / `0.09G` |
 | **Stock baseline** *(pre-fix auto)* | `auto` | `87.0` / `140.0 tok/s` | `1,401.4` / `1,129.4 tok/s` *(GTT spill)* | `84.50 tok/s` *(`95.0%` / `0`)* | `23.59G` / `0.34G` |
-| **Built-in bit-exact defaults** *(`n=3` med)* | `22.5 GiB` | **`108.2` / `164.0 tok/s`** *(`+25.5%` / `+16.8%`)* | **`1,906.3`** *(`+7.1%`)* / **`2,021.6`** *(`+8.8%`)* | **`112.42 tok/s`** *(`+27.5%`, `93.6%` / `0`)* | `23.25G` / `0.09G` |
+| **Built-in bit-exact defaults** *(`v2026.12.13`, `22.5G`)* | `22.5 GiB` | **`109.5` / `164.1 tok/s`** *(`+16.9%`, `8/8` id)* | **`1,906.3`** *(`+7.1%`)* / **`2,021.6`** *(`+8.8%`)* | **`112.42 tok/s`** *(`+27.5%`, `93.6%` / `0`)* | `23.23G` / `0.11G` |
+| **Lossless sampled `T=0.7 top_p=0.95`** *(`v2026.12.13`, default ON)* | `22.5 GiB` | `112.1` plain → **`151.7 tok/s`** *(`max 186.5`, **`1.35×`**, `seed`-exact)* | — | — | `23.23G` / `0.11G` |
 | **Built-in bit-exact defaults** *(auto reserve fix)* | `auto` | **`108.5` / `164.6 tok/s`** *(`+17.6%`, `7,494` slots)* | **`1,898.1`** *(`+35.4%`)* / **`2,010.1`** *(`+78.0%`)* | **`112.28 tok/s`** *(`+32.9%`, `94.1%` / `0`)* | `23.25G` / `0.19G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | **`109.6` / `165.7 tok/s`** *(`+27.1%` / `+18.0%`)* | **`2,440.9`** *(`+37.1%`)* / **`2,841.2`** *(`+53.0%`)* | **`113.37 tok/s`** *(`+28.6%`, `94.6%` / `0`)* | `23.31G` / `0.09G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,445.0`** / **`2,906.8 tok/s`** | **`112.57 tok/s`** *(`94.0%` / `0`)* | `23.28G` / `0.18G` |
@@ -224,8 +242,9 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Stock upstream `v0.2.43`** | `22.5 GiB` | `91.5` / `155.5 tok/s` *(`tau 2.28`)* | `1,776.2` / `1,883.7 tok/s` | `90.60 tok/s` *(`96.6%` / `0`)* | `23.50G` / `0.11G` |
 | **Carnelian `v2026.12.11`** *(paired `n=3` med)* | `22.5 GiB` | `115.5` / `180.6 tok/s` *(`tau 2.25`)* | `1,898.8` / `2,020.9 tok/s` | `114.89 tok/s` *(`96.6%` / `0`)* | `23.41G` / `0.23G` |
-| **Built-in bit-exact defaults** *(`v2026.12.12`, `n=3` med)* | `22.5 GiB` | **`116.7` / `183.4 tok/s`** *(`+27.5%` / `+17.9%`)* | **`1,904.6`** *(`+7.2%`)* / **`2,033.0`** *(`+7.9%`)* | **`116.16 tok/s`** *(`+28.2%`, `96.6%` / `0`)* | `23.41G` / `0.23G` |
-| **Bit-exact + `NCX_MTP_DEPTH=4`** *(`n=3` med)* | `22.5 GiB` | `116.6` / **`184.7 tok/s`** *(`+18.8%`, `tau 2.30`)* | — | — | `23.43G` / `0.23G` |
+| **Built-in bit-exact defaults** *(`v2026.12.13`, `22.5G`)* | `22.5 GiB` | **`116.6` / `183.8 tok/s`** *(`+27.4%` / `+18.2%`, `8/8` id)* | **`1,913.1`** *(`+7.7%`)* / **`2,033.0`** *(`+7.9%`)* | **`116.16 tok/s`** *(`+28.2%`, `96.6%` / `0`)* | `23.25G` / `0.12G` |
+| **Bit-exact + `NCX_MTP_DEPTH=4`** *(`v2026.12.13`)* | `22.5 GiB` | `116.6` / **`185.6 tok/s`** *(`+19.4%`, `tau 2.30`, `8/8` id)* | — | — | `23.25G` / `0.12G` |
+| **Lossless sampled `T=0.7 top_p=0.95`** *(`v2026.12.13`, default ON)* | `22.5 GiB` | `115.1` plain → **`163.6 tok/s`** *(`max 209.8`, **`1.42×`**, `seed`-exact)* | — | — | `23.25G` / `0.12G` |
 | **Built-in bit-exact defaults** *(live `auto` VRAM)* | `auto` | **`116.4` / `182.8 tok/s`** *(`D=4: 184.0`, `7,996` slots)* | **`1,904.1`** / **`2,033.8 tok/s`** | **`115.99 tok/s`** *(`96.5%` / `0`)* | `23.25G` / `0.23G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | — | **`2,466.9`** *(`+38.9%`)* / **`2,881.4`** *(`+53.0%`)* | `115.70 tok/s` *(`96.3%` / `0`)* | `23.48G` / `0.23G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,514.8`** / **`2,868.8 tok/s`** | `115.42 tok/s` *(`96.2%` / `0`)* | `23.28G` / `0.23G` |
@@ -267,10 +286,11 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `UD-Q4_K_XL` (`14.60 GiB`, pure `Q4_K`) | Plain (`T=1`) | `49.57` (`52.02`) tok/s | `1.078` | — | — | `16.69G` / `0.09G` | ref |
 | `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `83.85` (`158.91`) tok/s | `3.563` | `1,204.9` | `1,149.7` | `18.74G` / `0.07G` | ref |
-| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.8** *(prefill + `uint4`)* | **`84.31`** (`159.40`) tok/s | `3.563` | **`1,561.5`** *(`+29.6%`)* | **`1,566.2`** *(`+36.2%`)* | `19.85G` / `0.07G` | **`8/8` · 0-bit** |
+| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.13** *(prefill + `uint4` + split-8)* | **`85.70`** (`160.28`) tok/s | `3.563` | **`1,567.1`** *(`+30.1%`)* | **`1,566.2`** *(`+36.2%`)* | `19.47G` / `0.10G` | **`8/8` · 0-bit** |
 | `GSQ-RCO-IQ3_S` (`12.51 GiB`, `+2.13G` repacked) | Plain (`T=1`) | `51.34` (`56.53`) tok/s | `1.065` | — | — | `15.54G` / `0.08G` | ref |
 | `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `79.60` (`163.12`) tok/s | `3.419` | `1,284.9` | `1,235.2` | `17.86G` / `0.06G` | ref |
-| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.8** *(prefill + `uint4`/`uint2`)* | **`80.06`** (`163.72`) tok/s | `3.419` | **`1,584.4`** *(`+23.3%`)* | **`1,576.1`** *(`+27.6%`)* | `18.09G` / `0.07G` | **`8/8` · 0-bit** |
+| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.13** *(FP16 KV / `--kv nvfp4`)* | **`79.99`** (`163.50`) tok/s | `3.419` | **`1,583.1`** *(NVFP4: **`1,569.8`**)* | **`1,576.1`** *(`+27.6%`)* | `17.64G` / `0.10G` | **`8/8` · 0-bit** |
+| `GSQ-RCO-IQ3_S` (`--serve --parallel 64`) | **v2026.12.13** *(GPU sampled `C=64, T=0.7`)* | **`697.6`** *(C=32: `664.1`)* tok/s | — | `p99 ITL 569.1 ms` *(10.6×)* | `load 1.36 s` *(2.0×)* | `100% VRAM` | **100% bit-exact** |
 
 - **Notes:** Both quantizations fit 100% in VRAM on a single 24 GiB RX 7900 XTX (`GLIMMER_IQ_REPACK=1` adds `+2.13 GiB` on `IQ3_S` but speeds up DFlash-2 verify vs `REPACK=0`; auto `chunk=4096` + `256 MiB` FFN panel raises DFlash-2 peak VRAM to `19.85G` on `UD-Q4_K_XL` and `18.09G` on `IQ3_S`, leaving `>4.1 GiB` free). Without a drafter (paired solo C-C-C), `pp4k` / `pp16k` hit **`1,599.4 / 1,574.7 tok/s`** on `IQ3_S` (`+22.5% / +22.9%` vs `1,305.8 / 1,281.5`, `15.61G` VRAM) and **`1,575.6 / 1,562.8 tok/s`** on `UD-Q4_K_XL` (`+24.7% / +26.4%` vs `1,264.1 / 1,236.1`, `17.42G` VRAM) — **86–88%** of the 327 W BF16 ceiling, with **12/12 SHA-256 byte-exact** teacher-forced logits (`.tf.bin`, `IQ3_S` & `UD-Q4_K_XL` × `fp16`/`q8_0` KV × `T=512/4096/8500`) and **10/10** exact diverse non-repeating greedy outputs. `pp4k` / `pp16k` benchmarks use repeating prose (`suffix 126/126`, where the vectorized SWA FA2 also lifts Wide-64 suffix decode to `559.1 / 463.1` on `IQ3_S` and `426.4 / 367.6 tok/s` on `UD-Q4_K_XL`, `+16.5%–46.0%`). Decode `k_hip_wmma_q256` still averages `478–565 GB/s` vs `974 GB/s` GDDR6 peak (room for further decode kernel tuning).
 
@@ -439,7 +459,7 @@ Use the parity build (`build-sexp`) with `STRATA_CPU_PARITY=1` and `STRATA_PREFI
 
 1. **Card-specific tuning:** Includes a Tensile-tuned `gfx1100` kernel and Linux ROCm defaults validated on one RX 7900 XTX (`docs/RX7900XTX.md`).
 2. **Opt-in CPU/GPU parity (`-DSTRATA_SWIGLU_SEXP`):** Keeps CPU expert rows bit-identical to GPU kernels across placements (`AVX-512` required; shifts baseline PPL once `4.425 → 4.469`).
-3. **Fast release cadence:** Tracks upstream Strata (`v0.2.33`) cleanly; everything is MIT licensed for upstream reuse.
+3. **Fast release cadence:** Tracks upstream Strata (`v0.2.43`) cleanly; everything is MIT licensed for upstream reuse.
 
 </details>
 
@@ -447,5 +467,5 @@ Use the parity build (`build-sexp`) with `STRATA_CPU_PARITY=1` and `STRATA_PREFI
 
 ## Credits & License
 
-Built on **[Strata](https://github.com/Niko1221/Strata)** by [Niko](https://github.com/Niko1221) and contributors · Models by the [Qwen team](https://huggingface.co/Qwen) · Quants by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), Unsloth, and [turboderp (`exllamav3`)](https://github.com/turboderp-org/exllamav3) · DFlash2 drafters by [RadixArk](https://huggingface.co/RadixArk) and [incoai](https://huggingface.co/incoai) · Parts from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp).
+Built on **[Strata](https://github.com/Niko1221/Strata)** by [Niko](https://github.com/Niko1221) and contributors · Models by the [Qwen team](https://huggingface.co/Qwen), [Mistral AI](https://mistral.ai/), and Meta · Quants by [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [Abiray](https://huggingface.co/Abiray), Unsloth, and [turboderp (`exllamav3`)](https://github.com/turboderp-org/exllamav3) · DFlash2 drafters by [RadixArk](https://huggingface.co/RadixArk) and [incoai](https://huggingface.co/incoai) · Tier-1 speculative sampling, accepted-only expert hotness, opt-in carry/column-major MXFP4, and resident-card `DraftPolicy` prior ideas inspired by **[`syntstar/krater`](https://github.com/syntstar/krater)** (MIT; implemented cleanroom in Carnelian) · Parts from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp).
 Open source under the **[MIT License](LICENSE)** ([full credits & model licenses](docs/HOW_IT_WORKS.md#credits)) · [Contributing](.github/CONTRIBUTING.md) · [Security](.github/SECURITY.md) · [Versioning](docs/VERSIONING.md) · Issues with Carnelian changes: [open an issue here](https://github.com/android-imdad/Carnelian/issues).
