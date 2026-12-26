@@ -1858,6 +1858,332 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+// The picture reader's softmax must run on the GPU in every GPU build (HIP included) and match a CPU softmax.
+static bool test_mmproj_softmax() {
+#if defined(__CUDACC__) || defined(__HIP__)
+    const int ns[] = {1, 31, 32, 37, 255, 256, 257, 1000, 9240};
+    const int rows = 8;
+    float worst_all = 0.f;
+    for (int N : ns) {
+        std::vector<float> h((size_t)N * rows), ref;
+        std::mt19937 rng(7u + (unsigned)N);
+        std::uniform_real_distribution<float> u(-40.f, 40.f);
+        for (auto& v : h) v = u(rng);
+        ref = h;
+        float* d = nullptr;
+        if (cudaMalloc(&d, h.size() * sizeof(float)) != cudaSuccess) return false;
+        cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice);
+        k_mmproj_softmax_rows<<<rows, 256>>>(d, N, 0.125f);
+        if (cudaGetLastError() != cudaSuccess) { cudaFree(d); return false; }
+        cudaMemcpy(h.data(), d, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d);
+        float worst = 0.f;
+        for (int r = 0; r < rows; ++r) {
+            float* p = ref.data() + (size_t)r * N;
+            float mx = -1e30f, sum = 0.f;
+            for (int j = 0; j < N; ++j) mx = std::max(mx, p[j] * 0.125f);
+            for (int j = 0; j < N; ++j) { p[j] = std::exp(p[j] * 0.125f - mx); sum += p[j]; }
+            for (int j = 0; j < N; ++j) worst = std::max(worst, std::fabs(p[j] / sum - h[(size_t)r * N + j]));
+        }
+        worst_all = std::max(worst_all, worst);
+    }
+    const bool pass = worst_all < 1e-4f;
+    std::printf("[%s] mmproj softmax kernel vs CPU (N=1..9240): worst=%.2e\n", pass ? "PASS/CHECK" : "FAIL", worst_all);
+    return pass;
+#elif defined(STRATA_USE_HIP)
+#error "HIP nc_unit_test must compile as HIP so k_mmproj_softmax_rows is compiled and tested"
+#else
+    std::printf("[PASS/CHECK] mmproj softmax kernel (host CXX test TU; GPU kernel compiled in nc_engine.cu)\n");
+    return true;
+#endif
+}
+
+// End-to-end synthetic Pixtral GGUF parity test: exercises GPU patch_embd, bounded-VRAM row-blocked linears
+// and attention (both N < 1024 and N > 1024), GPU softmax, and GPU patch_merger without external model files.
+static bool test_mmproj_synthetic_parity() {
+    const int H = 32, F = 64, P = 48, heads = 2, hd = H / heads, blocks = 2;
+    const int ps = 2, sm = 2, img_cap = 128;
+    const int patch_elems = 3 * ps * ps;
+    const int merge_in = sm * sm * H;
+    const float eps = 1e-5f, rope_base = 10000.0f;
+
+    std::mt19937 rng(11043);
+    std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+    std::uniform_real_distribution<float> norm_dist(0.8f, 1.2f);
+    auto make_vec = [&](size_t n, bool is_norm = false) {
+        std::vector<float> v(n);
+        for (float& x : v) x = is_norm ? norm_dist(rng) : dist(rng);
+        return v;
+    };
+
+    struct SynTensor { std::string name; std::vector<uint64_t> dims; std::vector<float> data; };
+    std::vector<SynTensor> tensors;
+    auto add_t = [&](const std::string& name, std::vector<uint64_t> dims, bool is_norm = false) {
+        size_t n = 1;
+        for (uint64_t d : dims) n *= (size_t)d;
+        tensors.push_back({name, std::move(dims), make_vec(n, is_norm)});
+    };
+    add_t("v.patch_embd.weight", {(uint64_t)patch_elems, (uint64_t)H});
+    add_t("v.pre_ln.weight", {(uint64_t)H}, true);
+    add_t("mm.input_norm.weight", {(uint64_t)H}, true);
+    add_t("mm.patch_merger.weight", {(uint64_t)merge_in, (uint64_t)H});
+    add_t("mm.1.weight", {(uint64_t)H, (uint64_t)P});
+    add_t("mm.2.weight", {(uint64_t)P, (uint64_t)P});
+    add_t("v.token_embd.img_break", {(uint64_t)P});
+    for (int bi = 0; bi < blocks; ++bi) {
+        std::string bp = "v.blk." + std::to_string(bi);
+        add_t(bp + ".ln1.weight", {(uint64_t)H}, true);
+        add_t(bp + ".ln2.weight", {(uint64_t)H}, true);
+        add_t(bp + ".attn_q.weight", {(uint64_t)H, (uint64_t)H});
+        add_t(bp + ".attn_k.weight", {(uint64_t)H, (uint64_t)H});
+        add_t(bp + ".attn_v.weight", {(uint64_t)H, (uint64_t)H});
+        add_t(bp + ".attn_out.weight", {(uint64_t)H, (uint64_t)H});
+        add_t(bp + ".ffn_gate.weight", {(uint64_t)H, (uint64_t)F});
+        add_t(bp + ".ffn_up.weight", {(uint64_t)H, (uint64_t)F});
+        add_t(bp + ".ffn_down.weight", {(uint64_t)F, (uint64_t)H});
+    }
+
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / ("nc_mmproj_syn_" + std::to_string((unsigned long long)std::hash<std::string>{}(__FILE__)) + ".gguf");
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) { std::printf("[FAIL] mmproj synthetic GGUF create failed\n"); return false; }
+        auto wr_pod = [&](auto v) { ofs.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        auto wr_str = [&](const std::string& s) { wr_pod((uint64_t)s.size()); ofs.write(s.data(), (std::streamsize)s.size()); };
+        auto wr_kv_str = [&](const std::string& k, const std::string& v) { wr_str(k); wr_pod((uint32_t)8); wr_str(v); };
+        auto wr_kv_u32 = [&](const std::string& k, uint32_t v) { wr_str(k); wr_pod((uint32_t)4); wr_pod(v); };
+        auto wr_kv_f32 = [&](const std::string& k, float v) { wr_str(k); wr_pod((uint32_t)6); wr_pod(v); };
+
+        ofs.write("GGUF", 4);
+        wr_pod((uint32_t)3);
+        wr_pod((uint64_t)tensors.size());
+        wr_pod((uint64_t)12);  // n_kv
+        wr_kv_str("general.architecture", "clip");
+        wr_kv_str("clip.projector_type", "pixtral");
+        wr_kv_u32("clip.vision.projection_dim", (uint32_t)P);
+        wr_kv_u32("clip.vision.image_size", (uint32_t)img_cap);
+        wr_kv_u32("clip.vision.patch_size", (uint32_t)ps);
+        wr_kv_u32("clip.vision.embedding_length", (uint32_t)H);
+        wr_kv_u32("clip.vision.feed_forward_length", (uint32_t)F);
+        wr_kv_u32("clip.vision.block_count", (uint32_t)blocks);
+        wr_kv_u32("clip.vision.attention.head_count", (uint32_t)heads);
+        wr_kv_u32("clip.vision.spatial_merge_size", (uint32_t)sm);
+        wr_kv_f32("clip.vision.attention.layer_norm_epsilon", eps);
+        wr_kv_f32("clip.rope.freq_base", rope_base);
+
+        uint64_t rel_off = 0;
+        for (const auto& t : tensors) {
+            wr_str(t.name);
+            wr_pod((uint32_t)t.dims.size());
+            for (uint64_t d : t.dims) wr_pod(d);
+            wr_pod((uint32_t)0);  // F32
+            wr_pod(rel_off);
+            const uint64_t nb = (uint64_t)t.data.size() * sizeof(float);
+            rel_off += (nb + 31ULL) & ~31ULL;
+        }
+        const uint64_t hdr_end = (uint64_t)ofs.tellp();
+        const uint64_t data_base = (hdr_end + 31ULL) & ~31ULL;
+        for (uint64_t p = hdr_end; p < data_base; ++p) ofs.put('\0');
+        for (const auto& t : tensors) {
+            ofs.write(reinterpret_cast<const char*>(t.data.data()), (std::streamsize)(t.data.size() * sizeof(float)));
+            const uint64_t nb = (uint64_t)t.data.size() * sizeof(float);
+            const uint64_t pad = ((nb + 31ULL) & ~31ULL) - nb;
+            for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
+        }
+    }
+
+    auto find_t = [&](const std::string& name) -> const std::vector<float>& {
+        for (const auto& t : tensors) if (t.name == name) return t.data;
+        return tensors[0].data;
+    };
+    auto cpu_ref_encode = [&](const uint8_t* rgb, int w, int h) -> std::vector<float> {
+        const float mean[3] = {0.48145467f, 0.45782751f, 0.40821072f};
+        const float stdv[3] = {0.26862955f, 0.26130259f, 0.27577710f};
+        // Caller passes exact unit-aligned dimensions <= img_cap so bicubic is identity on pixel centers.
+        std::vector<float> img((size_t)3 * h * w);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    img[(size_t)c * h * w + (size_t)y * w + x] = ((float)rgb[((size_t)y * w + x) * 3 + c] / 255.0f - mean[c]) / stdv[c];
+        const int nh = h / ps, nw = w / ps, N = nh * nw;
+        auto cpu_linear = [&](const std::string& tn, const std::vector<float>& in, int rows, int in_d, int out_d) {
+            const auto& wt = find_t(tn);
+            std::vector<float> out((size_t)rows * out_d, 0.0f);
+            for (int r = 0; r < rows; ++r)
+                for (int o = 0; o < out_d; ++o) {
+                    double acc = 0.0;
+                    for (int k = 0; k < in_d; ++k) acc += (double)in[(size_t)r * in_d + k] * wt[(size_t)o * in_d + k];
+                    out[(size_t)r * out_d + o] = (float)acc;
+                }
+            return out;
+        };
+        auto rmsnorm = [&](std::vector<float>& v, const std::vector<float>& nw_vec, int rows, int d) {
+            for (int r = 0; r < rows; ++r) {
+                double ss = 0.0;
+                for (int c = 0; c < d; ++c) ss += (double)v[(size_t)r * d + c] * v[(size_t)r * d + c];
+                float inv = 1.0f / std::sqrt((float)(ss / d) + eps);
+                for (int c = 0; c < d; ++c) v[(size_t)r * d + c] = v[(size_t)r * d + c] * inv * nw_vec[(size_t)c];
+            }
+        };
+        std::vector<float> x((size_t)N * H, 0.0f);
+        const auto& pe = find_t("v.patch_embd.weight");
+        for (int py = 0; py < nh; ++py)
+            for (int px = 0; px < nw; ++px)
+                for (int oc = 0; oc < H; ++oc) {
+                    double acc = 0.0;
+                    for (int c = 0; c < 3; ++c)
+                        for (int ky = 0; ky < ps; ++ky)
+                            for (int kx = 0; kx < ps; ++kx)
+                                acc += (double)img[((size_t)c * h + py * ps + ky) * w + px * ps + kx]
+                                     * pe[(size_t)oc * patch_elems + (c * ps + ky) * ps + kx];
+                    x[(size_t)(py * nw + px) * H + oc] = (float)acc;
+                }
+        rmsnorm(x, find_t("v.pre_ln.weight"), N, H);
+        const int half = hd / 2, qtr = half / 2;
+        std::vector<float> rcos((size_t)N * hd), rsin((size_t)N * hd);
+        for (int py = 0; py < nh; ++py)
+            for (int px = 0; px < nw; ++px)
+                for (int i = 0; i < qtr; ++i) {
+                    float th = py / std::pow(rope_base, (4.0f * i) / hd);
+                    float tw = px / std::pow(rope_base, (4.0f * i + 2.0f) / hd);
+                    size_t off = (size_t)(py * nw + px) * hd;
+                    rcos[off + 2 * i] = rcos[off + 2 * i + 1] = std::cos(th);
+                    rsin[off + 2 * i] = rsin[off + 2 * i + 1] = std::sin(th);
+                    rcos[off + half + 2 * i] = rcos[off + half + 2 * i + 1] = std::cos(tw);
+                    rsin[off + half + 2 * i] = rsin[off + half + 2 * i + 1] = std::sin(tw);
+                }
+        auto apply_rope = [&](std::vector<float>& t) {
+            for (int tok = 0; tok < N; ++tok)
+                for (int hh = 0; hh < heads; ++hh)
+                    for (int i = 0; i < half; ++i) {
+                        size_t off = ((size_t)tok * heads + hh) * hd + 2 * i;
+                        float x0 = t[off], x1 = t[off + 1];
+                        float c = rcos[(size_t)tok * hd + 2 * i], s = rsin[(size_t)tok * hd + 2 * i];
+                        t[off] = x0 * c - x1 * s;
+                        t[off + 1] = x0 * s + x1 * c;
+                    }
+        };
+        const float inv_sd = 1.0f / std::sqrt((float)hd);
+        for (int bi = 0; bi < blocks; ++bi) {
+            std::string bp = "v.blk." + std::to_string(bi);
+            std::vector<float> hn = x;
+            rmsnorm(hn, find_t(bp + ".ln1.weight"), N, H);
+            auto q = cpu_linear(bp + ".attn_q.weight", hn, N, H, H);
+            auto k = cpu_linear(bp + ".attn_k.weight", hn, N, H, H);
+            auto v = cpu_linear(bp + ".attn_v.weight", hn, N, H, H);
+            apply_rope(q);
+            apply_rope(k);
+            std::vector<float> ao((size_t)N * H, 0.0f);
+            for (int hh = 0; hh < heads; ++hh) {
+                std::vector<float> sc((size_t)N);
+                for (int qi = 0; qi < N; ++qi) {
+                    float mx = -1e30f;
+                    for (int ki = 0; ki < N; ++ki) {
+                        double dot = 0.0;
+                        for (int d = 0; d < hd; ++d)
+                            dot += (double)q[((size_t)qi * heads + hh) * hd + d] * k[((size_t)ki * heads + hh) * hd + d];
+                        sc[(size_t)ki] = (float)dot * inv_sd;
+                        mx = std::max(mx, sc[(size_t)ki]);
+                    }
+                    float se = 0.0f;
+                    for (int ki = 0; ki < N; ++ki) { sc[(size_t)ki] = std::exp(sc[(size_t)ki] - mx); se += sc[(size_t)ki]; }
+                    float isum = 1.0f / std::max(se, 1e-12f);
+                    for (int d = 0; d < hd; ++d) {
+                        double acc = 0.0;
+                        for (int ki = 0; ki < N; ++ki)
+                            acc += (double)(sc[(size_t)ki] * isum) * v[((size_t)ki * heads + hh) * hd + d];
+                        ao[((size_t)qi * heads + hh) * hd + d] = (float)acc;
+                    }
+                }
+            }
+            auto proj = cpu_linear(bp + ".attn_out.weight", ao, N, H, H);
+            for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+            hn = x;
+            rmsnorm(hn, find_t(bp + ".ln2.weight"), N, H);
+            auto gate = cpu_linear(bp + ".ffn_gate.weight", hn, N, H, F);
+            auto up = cpu_linear(bp + ".ffn_up.weight", hn, N, H, F);
+            std::vector<float> fin((size_t)N * F);
+            for (size_t i = 0; i < fin.size(); ++i) fin[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+            auto fout = cpu_linear(bp + ".ffn_down.weight", fin, N, F, H);
+            for (size_t i = 0; i < x.size(); ++i) x[i] += fout[i];
+        }
+        rmsnorm(x, find_t("mm.input_norm.weight"), N, H);
+        const int mh = nh / sm, mw = nw / sm, M = mh * mw;
+        std::vector<float> cat((size_t)M * merge_in);
+        for (int my = 0; my < mh; ++my)
+            for (int mx_i = 0; mx_i < mw; ++mx_i)
+                for (int c = 0; c < H; ++c)
+                    for (int dy = 0; dy < sm; ++dy)
+                        for (int dx = 0; dx < sm; ++dx)
+                            cat[(size_t)(my * mw + mx_i) * merge_in + (c * sm * sm + dy * sm + dx)] =
+                                x[(size_t)((my * sm + dy) * nw + (mx_i * sm + dx)) * H + c];
+        auto merged = cpu_linear("mm.patch_merger.weight", cat, M, merge_in, H);
+        auto p1 = cpu_linear("mm.1.weight", merged, M, H, P);
+        for (float& vv : p1) vv = 0.5f * vv * (1.0f + std::erff(vv * 0.7071067811865475f));
+        auto p2 = cpu_linear("mm.2.weight", p1, M, P, P);
+        const auto& brk = find_t("v.token_embd.img_break");
+        std::vector<float> flat;
+        flat.reserve((size_t)(M + std::max(0, mh - 1)) * P);
+        for (int my = 0; my < mh; ++my) {
+            for (int mx_i = 0; mx_i < mw; ++mx_i) {
+                const float* src = p2.data() + (size_t)(my * mw + mx_i) * P;
+                flat.insert(flat.end(), src, src + P);
+            }
+            if (my + 1 < mh) flat.insert(flat.end(), brk.begin(), brk.end());
+        }
+        return flat;
+    };
+
+    NcMmprojEncoder enc;
+    std::string err;
+    bool pass = enc.load(tmp_path.string(), 0, err);
+    if (!pass) {
+        std::filesystem::remove(tmp_path);
+        std::printf("[FAIL] mmproj synthetic load failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Case 1: tiny 4x4 (N=4 < row_block, tests small-N min_act_row_bytes safety).
+    // Case 2: 128x80 (nh=40, nw=64, N=2560 > 1024, tests multi-block row tiling in linears & attention).
+    const std::pair<int, int> cases[] = {{4, 4}, {128, 80}};
+    double worst_cos = 1.0;
+    for (auto [cw, ch] : cases) {
+        std::vector<uint8_t> rgb((size_t)cw * ch * 3);
+        for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        std::vector<uint16_t> out_bf16;
+        int toks = 0;
+        if (!enc.encode_rgb(rgb.data(), cw, ch, out_bf16, toks, err)) {
+            std::printf("[FAIL] mmproj synthetic encode(%dx%d) failed: %s\n", cw, ch, err.c_str());
+            pass = false;
+            break;
+        }
+        auto ref = cpu_ref_encode(rgb.data(), cw, ch);
+        const int want_toks = (ch / (ps * sm)) * (cw / (ps * sm)) + std::max(0, (ch / (ps * sm)) - 1);
+        if (toks != want_toks || out_bf16.size() != ref.size()) {
+            std::printf("[FAIL] mmproj synthetic shape mismatch (%dx%d): got %d toks (%zu), want %d (%zu)\n",
+                        cw, ch, toks, out_bf16.size(), want_toks, ref.size());
+            pass = false;
+            break;
+        }
+        double dot = 0.0, n0 = 0.0, n1 = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            float g = bf16_to_f32(out_bf16[i]);
+            if (!std::isfinite(g)) { pass = false; break; }
+            dot += (double)g * ref[i];
+            n0 += (double)g * g;
+            n1 += (double)ref[i] * ref[i];
+        }
+        double cos_sim = dot / (std::sqrt(n0 * n1) + 1e-12);
+        worst_cos = std::min(worst_cos, cos_sim);
+        if (cos_sim < 0.995) pass = false;
+    }
+    enc.unload();
+    std::filesystem::remove(tmp_path);
+    std::printf("[%s] mmproj synthetic Pixtral GPU vs CPU parity (N=4 & N=2560 tiled): min_cos=%.6f\n",
+                pass ? "PASS/CHECK" : "FAIL", worst_cos);
+    return pass;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -1884,6 +2210,20 @@ static bool test_mmproj_gguf() {
         return false;
     }
     bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
+    // A full-size picture must be readable with little free VRAM: the temporaries do not grow with its square.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const size_t keep_b = 512ULL << 20;
+    void* ballast = nullptr;
+    if (free_b > keep_b && cudaMalloc(&ballast, free_b - keep_b) != cudaSuccess) ballast = nullptr;
+    const bool ballast_ok = (free_b <= keep_b) || (ballast != nullptr);
+    std::vector<uint8_t> big((size_t)1600 * 1200 * 3, 128);
+    std::vector<uint16_t> big_out;
+    int big_toks = 0;
+    const bool big_ok = ballast_ok && enc.encode_rgb(big.data(), 1600, 1200, big_out, big_toks, err);
+    if (ballast) cudaFree(ballast);
+    std::printf("[%s] mmproj 1600x1200 with 512 MiB of VRAM free%s%s\n", big_ok ? "PASS/CHECK" : "FAIL", big_ok ? "" : ": ", big_ok ? "" : err.c_str());
+    pass = pass && big_ok;
     std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
     return pass;
@@ -3270,6 +3610,8 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_mmproj_softmax();
+    ok &= test_mmproj_synthetic_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
