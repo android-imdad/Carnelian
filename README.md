@@ -3,6 +3,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
+</p>
+
+<p align="center">
   <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
 </p>
 
@@ -14,6 +18,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#nemochonk-nano-95b-a7b-ultra">NemoChonk Ultra</a> ·
   <a href="#nemochonk-nano-95b-a7b-gsq-rco-iq3_s">NemoChonk GSQ-RCO</a> ·
+  <a href="#nemochonk-nano-95b-a7b-uncensored-gsq-rco-iq3_xxs">Uncensored IQ3_XXS</a> ·
   <a href="#muse-glimmer-15-30b">Muse-Glimmer 30B</a> ·
   <a href="#where-the-time-goes">Bottlenecks</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -23,10 +28,17 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.11`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + bit-exact Wave32 prefill), **NemoChonk-Nano-95B-A7B** (`Ultra` & `GSQ-RCO-IQ3_S` via `strata-nemochonk` + **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + Linux RDNA3 `auto`-VRAM reserve), **Hy4.1-Flash** (`strata-hy4`), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.12`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + bit-exact Wave32 prefill), **NemoChonk-Nano-95B-A7B** (`Ultra`, `GSQ-RCO-IQ3_S` &amp; `Uncensored GSQ-RCO-IQ3_XXS` via `strata-nemochonk` + **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + Linux RDNA3 `auto`-VRAM reserve), **Hy4.1-Flash** (`strata-hy4`), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.11</b> — NemoChonk GGUF picture reader HIP GPU softmax, bounded VRAM &amp; GPU patch embedding/merger (#21)</summary>
+<summary><b>What's New in Carnelian 2026.12.12</b> — Bit-exact HIP IQ2 LDS LUT caching, vectorized IQ trunk decoder &amp; Abiray Uncensored IQ3_XXS benchmarks</summary>
+
+- **`2026.12.12` (26 Dec 2026) — Bit-exact `IQ2_*` LDS LUT caching, vectorized GGUF trunk decoder &amp; `NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS` tuning (`ncx_hip_iq.cuh`):**
+  - **K8 — `IQ2_*` LDS LUT caching &amp; `DC_IQ2_XS` WMMA header hoisting (`0` VGPR spills, 100% bit-exact):** extended LDS grid table caching (`s_grid`, 64-bit loads) to `DC_IQ2_XXS` (`2 KiB`), `DC_IQ2_XS` (`4 KiB`), and `DC_IQ2_S` (`8 KiB`) across routed-expert DP4A (`k_expert_iq_w1/w2_hip`), grouped WMMA prefill (`k_expert_iq_w1/w2_wmma_hip`), and `k_gemv_iq_fullk_hip`, and added missing `DC_IQ2_XS` superblock-header hoisting in `load_sb_d` / `load_ib_hdr` / `load_iq_ifrag_ib` — cutting routed-expert `x_w2` GPU time by **`-8.0%`** on `IQ3_XXS` (`57.1%` `IQ2_*` in `W2`).
+  - **K9A — Vectorized template-specialized GGUF trunk decoder (`k_decode_iq_mat_hip<CODE, OutT>`, `27` VGPRs, `0` spills, 100% bit-exact):** replaced `k_decode_iq_mat`'s runtime `switch (code)` + scalar 16-bit BF16 stores across all 16 GGUF IQ/K/Q8/R4 codecs on HIP with compile-time `dec8_i8<CODE>` + 128-bit `uint4` BF16 stores (`+4.5%` opt-in `4K` prefill).
+  - **Qualified RX 7900 XTX (`gfx1100`, ROCm 10.2, `n=3` paired interleaved @ `--vram-gib 22.5 --ram-gib 26.0 --ctx 32768`, `0` SSD reads):**
+    - **`Abiray/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf` (`34.66 GiB`, `3.00 bpw`, `72` `Q8_0` dense residual writers):** built-in bit-exact defaults hit `spec2` **`116.7` plain / `183.4 tok/s` DMTP-5** (`+27.5% / +17.9%` vs stock `v0.2.43`, `+1.55%` vs `v2026.12.11`, `8/8` id; **`184.7 tok/s`** with bit-exact `NCX_MTP_DEPTH=4`, `tau 2.30`; live `auto` VRAM **`182.8` / `184.0 tok/s`**), `bench` **`1,904.6 / 2,033.0 / 116.16 tok/s`** (`+28.2%` decode vs stock; opt-in WMMA prefill **`2,466.9 / 2,881.4 tok/s`**, `+53.0%` vs stock; live `auto` VRAM **`2,514.8 / 2,868.8 tok/s`**).
+    - **Verification:** **`1,600 / 1,600`** greedy tokens identical to both stock `v0.2.43` and `v2026.12.11` across `prompts_chat8`; 32K needle gate (`29,648` tokens, live `auto` VRAM, `0` SSD reads) PASS on exact (`15.20s` / `1,950 tok/s`) and opt-in (`10.61s` / `2,794 tok/s`); cross-quant `IQ3_S` C–X–C also improved (`spec2 161.4 → 163.8 tok/s`, `bench dec 112.3 → 113.4 tok/s`); `nc_unit_test` PASS, `check_no_mmq.py` CLEAN, `check_no_ggml.py --sources` `0` problems.
 
 - **`2026.12.11` (26 Dec 2026) — NemoChonk GGUF picture reader HIP fixes (`3f89c337e`, closes `#21`, porting upstream `Niko1221/Strata#11041–#11043` by `@iojeda`):**
   - **HIP GPU softmax (`nc_mmproj.hpp`, `hip/CMakeLists.txt`):** switched `k_mmproj_softmax_rows` and its launch guard from `#ifdef __CUDACC__` to `#if defined(__CUDACC__) || defined(__HIP__)` (eliminating per-head/per-layer `N×N` D2H -> single-thread CPU softmax -> H2D bounces on AMD), made the kernel `static __global__` with single-lane shared reduction writes, and compiled `nc_unit_test.cpp` as `LANGUAGE HIP` in `hip/CMakeLists.txt`.
@@ -196,6 +208,49 @@
     systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
     ./build-nc-hip/strata-nemochonk --serve \
     --model /path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+    --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+
+</details>
+
+---
+
+## NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS
+
+*RX 7900 XTX (`gfx1100`, 24 GiB) · Ryzen 7 9800X3D · 62 GiB DDR5 · `Abiray/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf` (`34.66 GiB`, `3.00 bpw`, `30.49 GiB` IQ3/IQ2 routed experts with `39.3%` `IQ2_*` and `72` `Q8_0` dense residual writers, `0` SSD reads inside `--ram-gib 26.0`) + `NemoChonk-Nano-95B-A7B-DMTP5.strata` (`1.10 GiB` VRAM loaded) · `build-nc-hip/strata-nemochonk` (`--ctx 32768 --ram-gib 26.0`, `NCX_PAGEABLE_RAM_GIB=0`, `MemoryMax=40G MemorySwapMax=0`).*
+
+| Profile | VRAM Cap | `spec2` Plain / DMTP-5 (`8/8` id) | Cold Prefill (`4K` / `16K`) | Decode `200` (`hit` / `ssd`) | Peak Card VRAM / GTT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Stock upstream `v0.2.43`** | `22.5 GiB` | `91.5` / `155.5 tok/s` *(`tau 2.28`)* | `1,776.2` / `1,883.7 tok/s` | `90.60 tok/s` *(`96.6%` / `0`)* | `23.50G` / `0.11G` |
+| **Carnelian `v2026.12.11`** *(paired `n=3` med)* | `22.5 GiB` | `115.5` / `180.6 tok/s` *(`tau 2.25`)* | `1,898.8` / `2,020.9 tok/s` | `114.89 tok/s` *(`96.6%` / `0`)* | `23.41G` / `0.23G` |
+| **Built-in bit-exact defaults** *(`v2026.12.12`, `n=3` med)* | `22.5 GiB` | **`116.7` / `183.4 tok/s`** *(`+27.5%` / `+17.9%`)* | **`1,904.6`** *(`+7.2%`)* / **`2,033.0`** *(`+7.9%`)* | **`116.16 tok/s`** *(`+28.2%`, `96.6%` / `0`)* | `23.41G` / `0.23G` |
+| **Bit-exact + `NCX_MTP_DEPTH=4`** *(`n=3` med)* | `22.5 GiB` | `116.6` / **`184.7 tok/s`** *(`+18.8%`, `tau 2.30`)* | — | — | `23.43G` / `0.23G` |
+| **Built-in bit-exact defaults** *(live `auto` VRAM)* | `auto` | **`116.4` / `182.8 tok/s`** *(`D=4: 184.0`, `7,996` slots)* | **`1,904.1`** / **`2,033.8 tok/s`** | **`115.99 tok/s`** *(`96.5%` / `0`)* | `23.25G` / `0.23G` |
+| *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | — | **`2,466.9`** *(`+38.9%`)* / **`2,881.4`** *(`+53.0%`)* | `115.70 tok/s` *(`96.3%` / `0`)* | `23.48G` / `0.23G` |
+| *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,514.8`** / **`2,868.8 tok/s`** | `115.42 tok/s` *(`96.2%` / `0`)* | `23.28G` / `0.23G` |
+
+- **Bit-exact `gfx1100` kernels added in `v2026.12.12` (`1,600 / 1,600` greedy tokens identical to both stock `v0.2.43` and `v2026.12.11` across `prompts_chat8`, `8/8` `spec2` identical, `0` VGPR spills):**
+  - `ncx_hip_iq.cuh`: LDS LUT caching (`s_grid`, 64-bit loads) for `DC_IQ2_XXS` (`2 KiB`), `DC_IQ2_XS` (`4 KiB`), and `DC_IQ2_S` (`8 KiB`) across routed-expert DP4A (`w1`/`w2`), WMMA prefill (`w1_wmma`/`w2_wmma`), and `k_gemv_iq_fullk_hip` + `DC_IQ2_XS` WMMA superblock-header hoisting (`x_w2` **`-8.0%`** GPU time); plus template-specialized vectorized `k_decode_iq_mat_hip<CODE, OutT>` (`27` VGPRs, 128-bit `uint4` BF16 stores across all 16 codecs, **`+4.5%`** opt-in 4K prefill). Also improves `IQ3_S` (`spec2 161.4 → 163.8 tok/s`, `bench dec 112.3 → 113.4 tok/s`).
+- **32K Long-Context Needle Gate (`29,648` tokens inside `--ctx 32768`, passkey `AMBER-FALCON-73914` at ~15K depth, live `auto` VRAM, `0` SSD reads):** **PASS** on both bit-exact default (`15.20s` / `1,950.3 tok/s`, `22.32G` READY) and opt-in WMMA prefill (`10.61s` / `2,793.6 tok/s`, `1.43×` faster), recalling `AMBER-FALCON-73914` cleanly.
+
+<details>
+<summary><b>NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS run commands &amp; opt-in flags</b></summary>
+
+- **Bit-exact default (live `auto` VRAM cap, `0` SSD reads; add `NCX_MTP_DEPTH=4` for `184.0–184.7 tok/s` bit-exact DMTP-5):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 NCX_MTP_DEPTH=4 systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf \
+    --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+- **Opt-in max-prefill stack (non-bit-exact BF16 WMMA — `2,515 / 2,869 tok/s` `4K / 16K` at `auto` VRAM, 32K needle PASS):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 NCX_MTP_DEPTH=4 NCX_HIP_GDP_WY=1 NCX_HIP_WY_FUSE=1 NCX_HIP_MQA_WMMA=1 NCX_PP_CHUNK=8192 \
+    systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf \
     --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
     --ctx 32768 --ram-gib 26.0
   ```
