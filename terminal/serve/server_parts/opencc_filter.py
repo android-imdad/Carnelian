@@ -50,7 +50,9 @@ def _resolve_config_spec(value: str) -> str:
     if not value:
         raise ValueError("an OpenCC config is required")
     if value.lower() in OPENCC_PRESETS:
-        for directory in _DATA_DIRS:
+        env_dir = os.environ.get("OPENCC_DATA_DIR", "").strip()
+        search_dirs = ((env_dir,) if env_dir else ()) + _DATA_DIRS
+        for directory in search_dirs:
             candidate = os.path.join(directory, f"{value.lower()}.json")
             if os.path.isfile(candidate):
                 return candidate
@@ -127,9 +129,16 @@ def open_converter(target: str) -> "OpenCCConverter":
         raise OpenCCError(
             f"OpenCC conversion '{target}' is unavailable: no libopencc and no Python 'opencc' package "
             f"(install opencc-python-reimplemented or opencc: {exc})") from exc
-    # A resolved .json path is passed as a path; a preset name is passed by name (the package knows them).
+    # Presets: let the pure-Python opencc package resolve its bundled preset name before
+    # trying a system /usr/share/opencc/*.json that may reference native .ocd2 dictionaries.
+    # Explicit .json file paths are passed directly with original casing preserved.
     preset = target.strip().lower()
-    py_targets = [resolved] if os.path.isabs(resolved) and os.path.isfile(resolved) else [preset, f"{preset}.json"]
+    if preset in OPENCC_PRESETS:
+        py_targets = [preset, f"{preset}.json"]
+        if os.path.isabs(resolved) and os.path.isfile(resolved):
+            py_targets.append(resolved)
+    else:
+        py_targets = [resolved]
     last = None
     for py_target in py_targets:
         try:

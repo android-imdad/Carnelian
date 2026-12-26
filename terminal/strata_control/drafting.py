@@ -1621,7 +1621,7 @@ def sycl_tier_df2_unflagged(backend: str | None, engine: str | os.PathLike[str] 
         text = str(engine)
         from strata_control import engine_component as ec
         if ec.is_reference(text):
-            resolved = ec.expand(text, {}, full=False)
+            resolved = ec.expand(text, {"backend": "sycl"}, full=False)
             if not resolved:
                 return False
             text = str(resolved)
@@ -2582,11 +2582,20 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
         if be == "hip":
-            if not str(head).startswith("n") and not _flag_value(args, "--mtp-draft-vocab"):
-                vocab = vocab_path(args, data_dir)
+            if not engine_reads_qwen4_dflash2(engine):
+                cfg["args"] = strip_draft_flags(args)
+                return Decision("dflash2", "mtp", NOT_SERVED)
+            if archs and not qwen4_arch_ok("hip", archs):
+                cfg["args"] = strip_draft_flags(args)
+                return Decision("dflash2", "mtp", NOT_THIS_CARD)
+            if not str(head).startswith("n"):
+                explicit_vocab = _flag_value(args, "--mtp-draft-vocab")
+                vocab = Path(explicit_vocab) if explicit_vocab else vocab_path(args, data_dir)
+                if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
+                    vocab = None
             tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
             flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
-            w = qwen4_window_for(be, archs, vram_mib, slots)
+            w = qwen4_window_for(be, archs, vram_mib, slots) if archs else min(QWEN4_GGUF_WINDOW, 5)
             c = qwen4_conf_for(be, archs, vram_mib, slots)
             flags[flags.index("--spec") + 1] = str(w)
             flags[flags.index("--draft-conf") + 1] = f"{c:g}"
@@ -2595,6 +2604,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 base = _without_flag(base, "--spec")
             if _flag_value(mine, "--draft-conf") is None:
                 base = _without_flag(base, "--draft-conf")
+            if _flag_value(mine, "--draft-tap") is None:
+                base = _without_flag(base, "--draft-tap")
             cfg["args"] = user_args.merge(flags, base)
             return Decision("dflash2", "dflash2", flags=tuple(flags))
         if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):

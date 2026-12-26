@@ -487,13 +487,13 @@ def execute(plan: Plan, args) -> int:
         os.environ["PATH"] = str(Path(root) / "bin") + os.pathsep + os.environ.get("PATH", "")
         plan["configure"] += [f"-DCMAKE_CUDA_COMPILER={Path(root).as_posix()}/bin/nvcc.exe", f"-DCUDAToolkit_ROOT={Path(root).as_posix()}"]
     if backend == "hip":
+        if plat.startswith("linux") and not shutil.which("patchelf"):
+            raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
         rocm = Path(args.rocm or os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or "/opt/rocm")
         for key in ("HIP_PATH", "ROCM_PATH"):
             os.environ[key] = str(rocm)
         prefix = rocm.as_posix()
         if plan["dialect"] == "hip":          # AMD's clang for the host code too (g++ cannot compile ROCm 7.10's hip_bf16.h); the TheRock wheels need the device library path
-            if not shutil.which("patchelf"):
-                raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
             missing = archs_without_kernels(rocm, plan["manifest_archs"])
             if missing:
                 raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")

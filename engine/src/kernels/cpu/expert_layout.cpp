@@ -2,6 +2,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/cpu/replica_avx512.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -532,6 +533,14 @@ int isa() { return 0; }
 void set_isa(int) {}
 void gu_block(const Mat&, const Mat&, const Act* const*, const Act* const*, int, int, float* const*) { std::abort(); }
 }  // namespace exl3c
+namespace replica {
+void quant_x(const float*, int, ActX&) { std::abort(); }
+void quant_h(const float*, int, int, ActH&) { std::abort(); }
+bool gu_supported(int) { return false; }
+bool down_supported(int) { return false; }
+void gu_rows(int, int, const uint8_t*, size_t, size_t, const ActX* const*, float* const*, int, int) { std::abort(); }
+void down_rows(int, int, const uint8_t*, size_t, const ActH* const*, float* const*, int, int) { std::abort(); }
+}  // namespace replica
 #endif
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {

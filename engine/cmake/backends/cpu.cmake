@@ -515,22 +515,26 @@ macro(strata_cpu_native_experts)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   # EXL3 experts (exl3_expert.hpp's parity arithmetic): every product and sum rounded on its own, like the GPU's
-  set_source_files_properties(src/kernels/cpu/exl3_cpu.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/fp:precise,-ffp-contract=off>")
-  set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                              "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX512;/fp:precise,-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-ffp-contract=off>")
   if(MSVC)
     if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      set_source_files_properties(src/kernels/cpu/exl3_cpu.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise;/clang:-ffp-contract=off")
+      set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/fp:precise;/clang:-ffp-contract=off")
+      set_source_files_properties(src/kernels/cpu/replica_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mf16c;/clang:-mfma;/fp:precise;/clang:-ffp-contract=off")
       set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                   src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
                                   PROPERTIES COMPILE_OPTIONS
                                   "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2;/clang:-mf16c;/clang:-mfma")
     else()
+      set_source_files_properties(src/kernels/cpu/exl3_cpu.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+      set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
+      set_source_files_properties(src/kernels/cpu/replica_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
       set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                   PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     endif()
-    set_source_files_properties(src/kernels/cpu/replica_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -554,6 +558,9 @@ macro(strata_cpu_native_experts)
     # the older CPUs' i-quant expert rows (iq_avx1.hpp): 128-bit SSSE3/SSE2 integer, SSE2 float, no FMA/F16C
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
   else()
+    set_source_files_properties(src/kernels/cpu/exl3_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
     # STRATA_CPU_PARITY's replica of the GPU expert arithmetic: no contraction (its fmas are explicit)

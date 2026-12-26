@@ -5180,7 +5180,8 @@ bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8
 #endif
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
-                         int stamp_i0) {
+                         int stamp_i0, unsigned* gr_sync) {
+    (void) gr_sync;
     return fused_gr_read_multi_packed(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, nullptr);
 }
 

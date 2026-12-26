@@ -78,6 +78,7 @@
 #define hipHostMalloc(p, n, f) cudaHostAlloc((p), (n), (f))
 #define hipHostFree cudaFreeHost
 #define hipSetDevice cudaSetDevice
+#define hipGetDevice cudaGetDevice
 #define hipDeviceGetPCIBusId cudaDeviceGetPCIBusId
 #define hipHostMallocMapped cudaHostAllocMapped
 #define hipHostRegister cudaHostRegister

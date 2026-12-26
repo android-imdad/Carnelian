@@ -7166,7 +7166,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool r97_gdn_bf16out = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN_BF16OUT", false) &&
                         strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true) &&
                         std::getenv("STRATA_GDN_CHUNKED") == nullptr && std::getenv("STRATA_GDN_FUSE") == nullptr;
-                    if (r97_gdn_bf16out && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only &&
+                    if (r97_gdn_bf16out && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && snap_b.empty() &&
                         T >= 256 && (C % 512) == 0 && !has_gdn_lora_in &&
 #ifdef STRATA_WITH_LOOP
                         !loop_on &&
@@ -7182,7 +7182,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool r97_fuse_qkvz = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_QKVZ", false) &&
                         strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true) &&
                         std::getenv("STRATA_GDN_CHUNKED") == nullptr && std::getenv("STRATA_GDN_FUSE") == nullptr;
-                    if (!qkv_is_bf16 && r97_fuse_qkvz && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && T >= 64 && !has_gdn_lora_in &&
+                    if (!qkv_is_bf16 && r97_fuse_qkvz && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && snap_b.empty() && T >= 64 && !has_gdn_lora_in &&
 #ifdef STRATA_WITH_LOOP
                         !loop_on &&
 #endif
@@ -10046,6 +10046,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (!stream_all && pending >= (size_t) px_nslots) pending -= (size_t) px_nslots;
                                 px_nslots = 0;
                             }
+                            if (!px_direct && dq_sets() == 2) {
+                                // exl3_pf_group read blobs copied into m.dq_gu[0..px_max-1] on m.cs; signal m.dq_st
+                                // before a subsequent defer+side layer can overwrite m.dq_gu[DQ..].
+                                cudaEventRecord(m.dq_free[0], m.cs);
+                                cudaEventRecord(m.dq_free[1], m.cs);
+                            }
                         };
                         // STRATA_PF_GU_EXACT: the deferred experts (their dequantized buffers DQ.. stay theirs until the flush)
                         GuExactGroup gx;
@@ -10130,7 +10136,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PF_DQ_OVERLAP: the group's products wait for its dequant (the side stream), and its buffer set is
                         // free again once they ran - then the next group takes the other set
                         auto gx_flush = [&]() {
-                            const bool side = dq_sets() == 2 && pf_piece() <= 0 && gx.n > 0;
+                            const bool side = dq_sets() == 2 && pf_piece() <= 0 && !sparse_copied && gx.n > 0;
                             if (side) cudaStreamWaitEvent(m.cs, m.dq_ready[m.dq_set], 0);
                             gx_flush_body();
                             if (side) {
@@ -10641,7 +10647,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             static const int64_t gx_min = [] { const char* v = std::getenv("STRATA_PF_GU_EXACT_MINT"); return v ? (int64_t) std::atoll(v) : kGuExactMinT; }();   // (debug)
                             const bool defer = !has_moe_down_lora && !had_d && m.gu_exact_ok && N == 2560 && kFF == 640 && ne >= std::max(gx_min, kGuExactMinT) && ne <= kGuExactMaxT &&
                                                m.gemm.f16_on_rocblas(ne, kFF2, N);
-                            const bool side = defer && dq_sets() == 2;   // STRATA_PF_DQ_OVERLAP: on the dequant stream
+                            const bool side = defer && dq_sets() == 2 && pf_piece() <= 0 && !sparse_copied;   // STRATA_PF_DQ_OVERLAP: on the dequant stream
                             const int q = defer ? DQ + (side ? m.dq_set : 0) * gu_exact_group() + gx.n : (int) (j % DQ);
                             const cudaStream_t dqs = side ? m.dq_st : m.cs;
                             if (side) {
@@ -11930,6 +11936,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
             } else
 #endif
             {
+                if (f.exl3_gu) { why = "an EXL3 layer"; return 0; }
                 if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
                 if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
             }

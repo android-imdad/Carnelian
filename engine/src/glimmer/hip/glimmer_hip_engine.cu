@@ -485,6 +485,24 @@ struct DeviceWorkspace {
         return p;
     }
 
+    template <typename T>
+    T* try_alloc(size_t count) {
+        ptrs_.reserve(ptrs_.size() + 1);
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        T* p = nullptr;
+        const size_t bytes = count * sizeof(T);
+        if (cudaMalloc(&p, bytes) != cudaSuccess || p == nullptr) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        alloc_bytes += bytes;
+        ptrs_.push_back(p);
+        return p;
+    }
+
     ~DeviceWorkspace() { free_all(); }
 
     void free_all() {
@@ -1656,11 +1674,15 @@ struct GlimmerEngine::Impl {
                 w.d_batch_argmax     = w.alloc<int32_t>(64);
 
                 // Size global physical page pool to fill remaining safe VRAM cleanly
-                // (strictly capped below Windows WDDM dedicated budget so VidMm never spills to system RAM).
+                // (strictly capped below Windows WDDM dedicated budget so VidMm never spills to system RAM,
+                // and reserving room for the tile dequantization buffer allocated right after KV).
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                const uint64_t tile_reserve = std::max<uint64_t>(
+                    2ull * DeviceWorkspace::kTileDeqPanelBytes,
+                    plan.tile_deq_pool_bytes);
                 uint64_t reserve_b = std::min<uint64_t>(
-                    plan.vram_safety_reserve_bytes,
+                    plan.vram_safety_reserve_bytes + tile_reserve,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
                 uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
                 {
@@ -1668,7 +1690,7 @@ struct GlimmerEngine::Impl {
                     if (!w.is_uma && hip_compat::query_wddm_local_vram(total_b, wddm_budget, wddm_usage)) {
                         const uint64_t wddm_guard = std::max<uint64_t>(
                             plan.vram_safety_reserve_bytes,
-                            std::max<uint64_t>(2048ull << 20, static_cast<uint64_t>(total_b) / 12u));
+                            std::max<uint64_t>(2048ull << 20, static_cast<uint64_t>(total_b) / 12u)) + tile_reserve;
                         const uint64_t wddm_avail =
                             (wddm_budget > wddm_usage + wddm_guard) ? (wddm_budget - wddm_usage - wddm_guard) : 0ull;
                         if (wddm_avail < avail_for_pages) {
@@ -1745,21 +1767,60 @@ struct GlimmerEngine::Impl {
             }
 
             // Dynamic tile dequantization panel (single-buffered on w.stream: dequant & GEMM are serialized).
-            // Sized after workspaces & KV caches so cudaMemGetInfo reflects real remaining headroom:
-            // 256 MiB on >= 22 GiB discrete RDNA3/4 GPUs (>= 768 MiB post-KV free) runs 19968x6656 FFN in 1 launch!
+            // Sized after workspaces & KV caches from headroom above the safety/WDDM reserve so we never steal
+            // from the safety floor: 256 MiB on >= 22 GiB discrete RDNA3/4 GPUs runs 19968x6656 FFN in 1 launch,
+            // with step-down fallback (target -> 128 MiB -> 32 MiB) if fragmented.
             size_t free_vram_now = 0, tot_vram_now = 0;
             (void)cudaMemGetInfo(&free_vram_now, &tot_vram_now);
+            uint64_t safe_headroom = (free_vram_now > plan.vram_safety_reserve_bytes)
+                                         ? (free_vram_now - plan.vram_safety_reserve_bytes)
+                                         : 0ull;
+            {
+                uint64_t wddm_budget = 0, wddm_usage = 0;
+                if (!w.is_uma && hip_compat::query_wddm_local_vram(tot_vram_now, wddm_budget, wddm_usage)) {
+                    const uint64_t wddm_guard = std::max<uint64_t>(
+                        plan.vram_safety_reserve_bytes,
+                        std::max<uint64_t>(2048ull << 20, static_cast<uint64_t>(tot_vram_now) / 12u));
+                    const uint64_t wddm_headroom =
+                        (wddm_budget > wddm_usage + wddm_guard) ? (wddm_budget - wddm_usage - wddm_guard) : 0ull;
+                    safe_headroom = std::min(safe_headroom, wddm_headroom);
+                }
+            }
+            const size_t min_tile_pool = 2ull * DeviceWorkspace::kTileDeqPanelBytes;
             const size_t hip_default_tile_pool =
-                (!w.is_uma && prop.totalGlobalMem >= (22ull << 30) && free_vram_now >= (768ull << 20))
+                (!w.is_uma && prop.totalGlobalMem >= (22ull << 30) && safe_headroom >= (512ull << 20))
                     ? (256ull << 20)
-                    : ((!w.is_uma && prop.totalGlobalMem >= (19ull << 30) && free_vram_now >= (384ull << 20))
+                    : ((!w.is_uma && prop.totalGlobalMem >= (19ull << 30) && safe_headroom >= (256ull << 20))
                            ? (128ull << 20)
-                           : (2ull * DeviceWorkspace::kTileDeqPanelBytes));
-            w.tile_deq_pool_bytes = std::max<size_t>(
+                           : min_tile_pool);
+            size_t target_tile_pool = std::max<size_t>(
                 hip_default_tile_pool,
                 static_cast<size_t>(plan.tile_deq_pool_bytes));
-            w.tile_deq_panel_bytes = w.tile_deq_pool_bytes;
-            w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
+            if (safe_headroom < target_tile_pool) {
+                target_tile_pool = (safe_headroom >= (128ull << 20)) ? (128ull << 20) : min_tile_pool;
+            }
+            const size_t tile_candidates[3] = {
+                target_tile_pool,
+                std::min<size_t>(target_tile_pool, 128ull << 20),
+                min_tile_pool,
+            };
+            w.tile_deq_buf = nullptr;
+            for (size_t cand : tile_candidates) {
+                if (cand < min_tile_pool) cand = min_tile_pool;
+                uint8_t* ptr = w.try_alloc<uint8_t>(cand);
+                if (ptr) {
+                    w.tile_deq_pool_bytes = cand;
+                    w.tile_deq_panel_bytes = cand;
+                    w.tile_deq_buf = ptr;
+                    break;
+                }
+                if (cand == min_tile_pool) break;
+            }
+            if (!w.tile_deq_buf) {
+                throw std::runtime_error(
+                    "Insufficient free VRAM for tile dequantization buffer (need at least " +
+                    std::to_string(min_tile_pool / kMiB) + " MiB)");
+            }
         }
 
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.

@@ -1900,9 +1900,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     real.base = (uint8_t*) arena_;
     carve(real);
     // EXL3 packs: the fused expert kernels' wave counters (zeroed once, before any capture)
-    if (strata::kernels::cpu::expert_layout().native && !strata::kernels::cpu::expert_layout().fmt.empty() &&
-        strata::kernels::cpu::expert_layout().fmt[0].exl3_gu)
-        strata::kernels::exl3_expert_scratch_init(hit_scratch_, (int64_t) max_t_ * ss.k, g.n_embd, g.n_ff);
+    {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        bool has_exl3 = false;
+        if (lay.native) {
+            for (int64_t l = lb_; l < le_ && l < (int64_t) lay.fmt.size(); ++l) {
+                if (lay.fmt[(size_t) l].exl3_gu) { has_exl3 = true; break; }
+            }
+        }
+        if (has_exl3)
+            strata::kernels::exl3_expert_scratch_init(hit_scratch_, (int64_t) max_t_ * ss.k, g.n_embd, g.n_ff);
+    }
     {
         const int32_t one = 1;
         if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -8355,8 +8363,9 @@ bool Verifier::commit_deferred() const {
 #endif
 }
 
-bool Verifier::drop_window(std::string& err) {
+bool Verifier::drop_window(std::string& err, bool recurse) {
 #if defined(STRATA_GPU_METAL)
+    (void) recurse;
     err = "verify: a Metal window is never dropped";   // commit_deferred() is false there
     return false;
 #else
@@ -8380,7 +8389,7 @@ bool Verifier::drop_window(std::string& err) {
     if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
     const cudaError_t e = cudaStreamSynchronize(cs_);
     if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }
-    return next_ == nullptr || next_->drop_window(err);
+    return !recurse || next_ == nullptr || next_->drop_window(err, true);
 #endif
 }
 

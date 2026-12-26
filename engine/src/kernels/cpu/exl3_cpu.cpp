@@ -2,6 +2,7 @@
 // Compiled with -ffp-contract=off: every product and sum is rounded on its own, as the spec (and the GPU) does.
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -89,14 +90,20 @@ void prep_avx512(const Mat& m, const float* x, Act& a);
 void block_avx512(const Mat& m, const Act* const* a, int nt, int b, float* const* y);
 
 namespace {
-int g_isa = -1;
+std::atomic<int> g_isa{-1};
 }
 
 int isa() {
-    if (g_isa < 0) g_isa = cpu_avx512_ok() && std::getenv("STRATA_EXL3_SCALAR") == nullptr ? 2 : 0;
-    return g_isa;
+    int v = g_isa.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = cpu_avx512_ok() && std::getenv("STRATA_EXL3_SCALAR") == nullptr ? 2 : 0;
+        int expected = -1;
+        if (!g_isa.compare_exchange_strong(expected, v, std::memory_order_acq_rel, std::memory_order_acquire))
+            v = expected;
+    }
+    return v;
 }
-void set_isa(int i) { g_isa = i; }
+void set_isa(int i) { g_isa.store(i, std::memory_order_release); }
 
 Mat role(const uint8_t* blob, int r, int n_embd, int n_ff, int gu_k2, int d_k2) {
     size_t at = 0;
@@ -142,7 +149,7 @@ void prep(const Mat& m, const float* x, Act& a) {
 }
 
 void block(const Mat& m, const Act* const* a, int nt, int b, float* const* y) {
-    if (isa() == 2) { block_avx512(m, a, nt, b, y); return; }
+    if (isa() == 2 && m.K2 >= 1 && m.K2 <= 8) { block_avx512(m, a, nt, b, y); return; }
     const int tn_per = m.n / 16, tile_bytes = 16 * m.K2;
     float acc[8][128];
     for (int t = 0; t < nt; ++t)

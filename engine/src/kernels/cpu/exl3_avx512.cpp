@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include "strata/kernels/cpu/exl3_cpu.hpp"
 
@@ -21,31 +22,32 @@ namespace {
 struct Tables {
     alignas(64) uint8_t idx[17][16][64];
     alignas(64) uint32_t shr[17][16][16];
-    bool ready[17] = {};
 };
 Tables g_tab;
+std::once_flag g_tab_once[17];
 
 void build(int K2) {
-    if (g_tab.ready[K2]) return;
-    const int nbytes = 16 * K2, nbits = 8 * nbytes;
-    for (int p = 0; p < 256; ++p) {
-        const int r = ((p / 8) % 4) * 2 + (p & 1) + 8 * ((p / 2) & 1);
-        const int c = p / 32 + 8 * ((p / 4) & 1);
-        int end;
-        if ((K2 & 1) == 0) end = (p + 1) * (K2 / 2);
-        else end = (p & 1) == 0 ? (p / 2) * (K2 | 1) + K2 / 2 : ((p + 1) / 2) * (K2 | 1);
-        int start = end - 16;
-        if (start < 0) start += nbits;
-        const int b0 = start >> 3, off = start & 7;
-        auto at = [&](int b) { return (uint8_t) (b % nbytes); };   // tail-biting: past the end wraps to the start
-        uint8_t* ix = g_tab.idx[K2][r] + 4 * c;
-        ix[0] = at(b0 + 2);   // the low byte is shifted out; any byte will do
-        ix[1] = at(b0 + 2);
-        ix[2] = at(b0 + 1);
-        ix[3] = at(b0);
-        g_tab.shr[K2][r][c] = (uint32_t) (16 - off);
-    }
-    g_tab.ready[K2] = true;
+    if (K2 < 1 || K2 > 8) return;
+    std::call_once(g_tab_once[K2], [K2]() {
+        const int nbytes = 16 * K2, nbits = 8 * nbytes;
+        for (int p = 0; p < 256; ++p) {
+            const int r = ((p / 8) % 4) * 2 + (p & 1) + 8 * ((p / 2) & 1);
+            const int c = p / 32 + 8 * ((p / 4) & 1);
+            int end;
+            if ((K2 & 1) == 0) end = (p + 1) * (K2 / 2);
+            else end = (p & 1) == 0 ? (p / 2) * (K2 | 1) + K2 / 2 : ((p + 1) / 2) * (K2 | 1);
+            int start = end - 16;
+            if (start < 0) start += nbits;
+            const int b0 = start >> 3, off = start & 7;
+            auto at = [&](int b) { return (uint8_t) (b % nbytes); };   // tail-biting: past the end wraps to the start
+            uint8_t* ix = g_tab.idx[K2][r] + 4 * c;
+            ix[0] = at(b0 + 2);   // the low byte is shifted out; any byte will do
+            ix[1] = at(b0 + 2);
+            ix[2] = at(b0 + 1);
+            ix[3] = at(b0);
+            g_tab.shr[K2][r][c] = (uint32_t) (16 - off);
+        }
+    });
 }
 
 // the 128-point Hadamard on 8 registers (v[0..7] = values 0..127), each butterfly (a + b, a - b) as the scalar code

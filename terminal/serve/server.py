@@ -3517,6 +3517,10 @@ class StrataEngine:
                     self.slot_releasing.discard(slot)
                     if slot < len(used):
                         used[slot] = time.time()
+                    if not claims:
+                        self.progress, self.progress_ms, self.reused = None, 0, 0
+                        self.prefill_tok_s_mean = None
+                        self.stat = {}
                     self.slot_cv.notify_all()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
@@ -4956,7 +4960,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
     args += lora_args(cfg, args)
-    if ("--lora" in args or "--lora-scale" in args) and binary and engine_has_text(binary, b"--lora") is False:
+    has_lora = any(
+        a in ("--lora", "--lora-scale") or (isinstance(a, str) and (a.startswith("--lora=") or a.startswith("--lora-scale=")))
+        for a in args
+    )
+    if has_lora and binary and engine_has_text(binary, b"--lora") is False:
         if announce:
             print("[strata] WARNING: LoRA adapter configured, but this engine binary does not advertise --lora support.", flush=True)
     # Older engines and the SYCL engine can use the prompt cache but do not understand this checkpoint policy.
@@ -5806,6 +5814,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
+        self.think_open = nemochonk_dialect.THINK_OPEN if self.nemochonk else "<think>"
         self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
@@ -5834,7 +5843,9 @@ class Service:
                       "tool calls and the thinking split will not be parsed", flush=True)
             else:
                 hytk.configure(suffix)
-                self.think_end = hytk.Markers(suffix).think_close
+                markers = hytk.Markers(suffix)
+                self.think_open = markers.think_open
+                self.think_end = markers.think_close
                 self.parser_cls = hytk.HyOutputParser
                 self._force_text = hytk.to_hy_force
                 print(f"[strata] hy4-flash markers: suffix {suffix!r} (read from the chat template)", flush=True)
@@ -5850,6 +5861,7 @@ class Service:
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
         if family == "nemochonk":
+            self.think_open = nemochonk_dialect.THINK_OPEN
             self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend
         _frontend.use_family(family)
@@ -10627,7 +10639,11 @@ def make_handler(svc: Service):
                 thinking = False
             # Raw clients may be resuming content after an already closed reasoning block.
             think_end = getattr(svc, "think_end", THINK_END) or THINK_END
-            think_open = think_end.replace("</", "<", 1) if think_end.startswith("</") else "<think>"
+            think_open = getattr(svc, "think_open", None) or (
+                think_end.replace("</", "<", 1) if think_end.startswith("</")
+                else think_end.replace("[/", "[", 1) if think_end.startswith("[/")
+                else "<think>"
+            )
             thinking = thinking and prompt.rfind(think_open) > prompt.rfind(think_end)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             ids = svc.tok.encode(prompt, parse_special=True)

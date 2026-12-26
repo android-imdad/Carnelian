@@ -567,10 +567,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             }
         }
         plan.prefill_chunk = chosen_chunk;
-        plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
+        const int final_swa_slack = (plan.prefill_chunk >= 512) ? std::max(plan.prefill_chunk, 2048) : plan.prefill_chunk;
+        plan.swa_ring_tokens = kGlimmerSwaWindow + final_swa_slack;
         plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
-                     estimate_prefill_scratch_bytes(plan.prefill_chunk);
+                     estimate_prefill_scratch_bytes(plan.prefill_chunk) * static_cast<uint64_t>(n_gpus);
     }
 
     // 9. Determine how much global KV stays in VRAM vs zero-copy host-mapped RAM (kv_resident_layers 0..13)

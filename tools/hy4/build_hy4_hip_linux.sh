@@ -57,7 +57,7 @@ if [ ! "$o" -nt "$RUN/hy4_cpu_experts.cpp" ]; then
   pids+=("$!")
 fi
 objs+=("$o")
-for p in "${pids[@]}"; do wait "$p"; done
+rc=0; for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || rc=$?; done; [ "$rc" -eq 0 ] || exit "$rc"
 pids=()
 for c in "$RUN/mla_attn.hip.cpp" "$RUN/hy4_main.hip.cpp"; do
   o="$OUT/obj/$(basename "$c" .cpp).o"
@@ -66,6 +66,6 @@ for c in "$RUN/mla_attn.hip.cpp" "$RUN/hy4_main.hip.cpp"; do
   pids+=("$!")
   objs+=("$o")
 done
-for p in "${pids[@]}"; do wait "$p"; done
+rc=0; for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || rc=$?; done; [ "$rc" -eq 0 ] || exit "$rc"
 "$CXX" $OFFLOAD --rocm-path="$ROCM" "${objs[@]}" -L"$ROCM/lib" -Wl,-rpath,"$ROCM/lib" -lamdhip64 -lpthread -lm -o "$OUT/strata-hy4"
 echo "built $OUT/strata-hy4 (arch=$ARCH)"

@@ -522,6 +522,7 @@ struct Engine {
         return HOME_PACK;
     }
     double vram_cap_gib = 0;        // 0 = whole GPU
+    uint64_t ext_unreported_bytes = 0;  // external VRAM held by other processes unreported by hipMemGetInfo
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
@@ -1680,7 +1681,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
         }
 #endif
-        const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
+        const size_t fb0_adj = (fb0 > ext_unreported_bytes) ? (fb0 - (size_t)ext_unreported_bytes) : 0;
+        const size_t tb0_adj = (tb0 > ext_unreported_bytes) ? (tb0 - (size_t)ext_unreported_bytes) : 0;
+        const double plan_base_gib = std::min((double)tb0_adj, (double)fb0_adj + 0.78 * 1073741824.0) / 1073741824.0;
         Plan p = plan(plan_base_gib, vram_cap_gib);
         // Safe bounded long-context adaptation (128K/256K/512K/1M on 12-32 GB cards): if plain KV + scratch would starve the expert pool,
         // automatically step down KV precision (BF16 -> Q8_0 -> Q4_0 unless --kv or NCX_KV_TYPE is pinned) and/or clamp Tmax before allocating.
@@ -2148,6 +2151,9 @@ void Engine::setup_experts() {
     const uint64_t n4 = pack.sec_len[4];
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
+    if (ext_unreported_bytes > 0) {
+        fb = (fb > ext_unreported_bytes) ? (fb - (size_t)ext_unreported_bytes) : 0;
+    }
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
@@ -5381,6 +5387,7 @@ int main(int argc, char** argv) {
                     p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
         return 0;
     }
+    uint64_t ext_unreported_arg = 0;
 #if defined(STRATA_USE_HIP)
     if (vram_cap <= 0) {
         ncx::ArchInfo ai_cap;
@@ -5413,11 +5420,9 @@ int main(int argc, char** argv) {
                     if ((fu >> used_b) && (ft >> tot_b) && tot_b > 0) {
                         const uint64_t ext_unreported = (used_b > hip_used0) ? (used_b - hip_used0) : 0;
                         if (ext_unreported > (64ull << 20)) {
-                            const uint64_t cap_b = (tot_b > ext_unreported) ? (tot_b - ext_unreported) : (1ull << 30);
-                            const double cap_g = std::floor(std::max(1.0, cap_b / 1073741824.0) * 100.0) / 100.0;
-                            vram_cap = cap_g;
-                            std::fprintf(stderr, "[ncx] auto VRAM cap from sysfs (%s): ext_unreported %.2f GiB (sysfs %.2f / hip %.2f / total %.2f GiB) -> --vram-gib %.2f\n",
-                                         nm.c_str(), ext_unreported / 1073741824.0, used_b / 1073741824.0, hip_used0 / 1073741824.0, tot_b / 1073741824.0, vram_cap);
+                            ext_unreported_arg = ext_unreported;
+                            std::fprintf(stderr, "[ncx] sysfs external VRAM (%s): deducting %.2f GiB unreported usage (sysfs %.2f / hip %.2f / total %.2f GiB)\n",
+                                         nm.c_str(), ext_unreported / 1073741824.0, used_b / 1073741824.0, hip_used0 / 1073741824.0, tot_b / 1073741824.0);
                         }
                         set_from_sysfs = true;
                     }
@@ -5427,7 +5432,9 @@ int main(int argc, char** argv) {
 #endif
             if (!set_from_sysfs) {
                 const double total_gib = ai_cap.vram_bytes / 1073741824.0;
-                if (total_gib >= 23.5 && total_gib < 25.0) vram_cap = 23.5;
+                if (total_gib >= 23.5 && total_gib < 25.0) {
+                    ext_unreported_arg = (uint64_t)((total_gib - 23.5) * 1073741824.0);
+                }
             }
         }
     }
@@ -5445,13 +5452,14 @@ int main(int argc, char** argv) {
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     // Windows APU (Strix Halo / 890M): the GPU memory is system memory. A VRAM cap below what the pack needs sent the engine into POOL mode there and the first pool copy
-    // failed ("unspecified launch failure", --vram-gib 30 on a 36 GiB pack); the engine takes the whole UMA budget instead (NCX_UMA_CAP=1 keeps the cap).
+    // failed ("unspecified launch failure", --vram-gib 30 on a 36 GiB pack); the engine takes the whole UMA budget instead (NCX_UMA_CAP=1 keeps it).
     if (vram_cap > 0 && !std::getenv("NCX_UMA_CAP")) {
         ncx::ArchInfo uai;
         if (ncx::detect_arch(0, uai) && uai.integrated) { std::fprintf(stderr, "[ncx] integrated GPU (unified memory): --vram-gib %.1f ignored (NCX_UMA_CAP=1 keeps it)\n", vram_cap); vram_cap = 0; }
     }
 #endif
     e.vram_cap_gib = vram_cap;
+    e.ext_unreported_bytes = ext_unreported_arg;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
 #if !defined(STRATA_USE_HIP)

@@ -3,6 +3,8 @@
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <type_traits>
 #include <cstdio>
 #include <cstdlib>
@@ -1721,8 +1723,26 @@ void exl3_expert_grouped(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, 
     int32_t* ent_grp = reinterpret_cast<int32_t*>(sc + (size_t) cap_entries * L.bytes);
     const int cap = (int) cap_entries;
     auto v3_k2 = [](int k2) { return k2 == 5 || k2 == 6 || k2 == 7 || k2 == 8 || k2 == 10; };   // the v3 fused band is K2-generic; 8/10 added for ProCreations 4.5bpw
-    static unsigned* const cnt3 = [] { void* p = nullptr; return cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt3)) == cudaSuccess ? (unsigned*) p : nullptr; }();
-    static unsigned* const cnt4 = [] { void* p = nullptr; return cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt4)) == cudaSuccess ? (unsigned*) p : nullptr; }();
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0) cur_dev = 0;
+    static std::atomic<unsigned*> s_cnt3[16]{};
+    static std::atomic<unsigned*> s_cnt4[16]{};
+    unsigned* cnt3 = (cur_dev < 16) ? s_cnt3[cur_dev].load(std::memory_order_acquire) : nullptr;
+    if (cnt3 == nullptr) {
+        void* p = nullptr;
+        if (cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt3)) == cudaSuccess && p != nullptr) {
+            cnt3 = (unsigned*) p;
+            if (cur_dev < 16) s_cnt3[cur_dev].store(cnt3, std::memory_order_release);
+        }
+    }
+    unsigned* cnt4 = (cur_dev < 16) ? s_cnt4[cur_dev].load(std::memory_order_acquire) : nullptr;
+    if (cnt4 == nullptr) {
+        void* p = nullptr;
+        if (cudaGetSymbolAddress(&p, HIP_SYMBOL(g_cnt4)) == cudaSuccess && p != nullptr) {
+            cnt4 = (unsigned*) p;
+            if (cur_dev < 16) s_cnt4[cur_dev].store(cnt4, std::memory_order_release);
+        }
+    }
     if (!v1_path() && !v2_path() && v4_path() && H == v4::H && F == v4::F && (gk2 == 5 || gk2 == 6) && (dk2 == 5 || dk2 == 6) &&
         cap_entries <= kCntEntries && cnt4 != nullptr) {
         // v4 (default): one launch
@@ -2065,7 +2085,19 @@ void exl3_dequant_left_f16(int gu_type, int d_type, const void* blob, int64_t n_
 
 bool exl3_pf_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     const int gk2 = ex::k2_of(gu_type), dk2 = ex::k2_of(d_type);
-    return n_embd == pf::H && n_ff == pf::F && (gk2 == 5 || gk2 == 6) && (dk2 == 5 || dk2 == 6);
+    if (n_embd != pf::H || n_ff != pf::F || (gk2 != 5 && gk2 != 6) || (dk2 != 5 && dk2 != 6)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    static std::atomic<int> s_gfx11[16]{};   // 0 = unknown, 1 = gfx11, -1 = other
+    if (dev < 16) {
+        const int cached = s_gfx11[dev].load(std::memory_order_acquire);
+        if (cached != 0) return cached > 0;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) &&
+                    (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
+    if (dev < 16) s_gfx11[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
 }
 
 void exl3_pf_group(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, const Exl3PfGroup& in, const uint16_t* Xs,

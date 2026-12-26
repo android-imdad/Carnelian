@@ -342,7 +342,7 @@ public:
     bool commit_deferred() const;
     /// Undo what a window did before its commit (the QSA indexer tails and the PLE history advance inside the window graph):
     /// for a window that is dropped instead of committed.  Only while commit_deferred().
-    bool drop_window(std::string& err);
+    bool drop_window(std::string& err, bool recurse = true);
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //

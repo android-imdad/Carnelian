@@ -13688,7 +13688,10 @@ int main(int argc, char** argv) {
             std::vector<uint64_t> sh(sl.size(), 0);
             std::atomic<size_t> next_slot{0};
             std::atomic<bool> copy_ok{true};
+            int xcache_dev = 0;
+            cudaGetDevice(&xcache_dev);
             auto hash_work = [&] {
+                const strata::core::OnDevice on_hash(xcache_dev);
                 std::vector<uint8_t> hb;
                 for (size_t i; (i = next_slot.fetch_add(1)) < sl.size();) {
                     hb.resize((size_t) sl[i].second);
@@ -16327,6 +16330,8 @@ int main(int argc, char** argv) {
         if (unified_fill) {
             unified_filled.assign((size_t) g.n_layers * (size_t) g.n_expert, 0);
             unified_gpu_fill = [&](int64_t layer, uint8_t* const* bufs, const uint64_t* skips) {
+                uint64_t layer_fill_bytes = 0;
+                int64_t layer_prefilled = 0;
                 for (int64_t e = 0; e < g.n_expert; ++e) {
                     const int32_t slot = xcache.slot_of(layer, e);
                     if (slot == strata::core::kNotResident) continue;
@@ -16345,14 +16350,16 @@ int main(int argc, char** argv) {
                                      (long long) layer, err.c_str());
                         return false;
                     }
-                    fill_bytes += a3;
-                    ++prefilled;
+                    layer_fill_bytes += a3;
+                    ++layer_prefilled;
                 }
                 if (!xcache.sync_queued(err)) {   // the layer's H2D is done: the region buffers are reusable
                     std::fprintf(stderr, "strata generate: the unified startup GPU fill's sync failed at layer %lld: %s\n",
                                  (long long) layer, err.c_str());
                     return false;
                 }
+                fill_bytes += layer_fill_bytes;
+                prefilled += layer_prefilled;
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (xcache.slot_of(layer, e) != strata::core::kNotResident)
                         unified_filled[(size_t) layer * (size_t) g.n_expert + (size_t) e] = 1;
@@ -16477,7 +16484,10 @@ int main(int argc, char** argv) {
                 std::vector<uint64_t> sh(sl.size(), 0);
                 std::atomic<size_t> next_slot{0};
                 std::atomic<bool> copy_ok{true};
+                int xcache_dev = 0;
+                cudaGetDevice(&xcache_dev);
                 auto hash_work = [&] {
+                    const strata::core::OnDevice on_hash(xcache_dev);
                     std::vector<uint8_t> hb;
                     for (size_t i; (i = next_slot.fetch_add(1)) < sl.size();) {
                         hb.resize((size_t) sl[i].second);
@@ -33390,7 +33400,7 @@ int main(int argc, char** argv) {
                             if (undo_keep > 0) {
                                 if (!VF(st, undo_w).pl_commit_async(undo_keep, err)) return die(err);
                             } else {
-                                if (!VF(st, undo_w).drop_window(err)) return die(err);
+                                if (!VF(st, undo_w).drop_window(err, false)) return die(err);
                             }
                         }
                         doomed = false;
@@ -33606,9 +33616,9 @@ int main(int argc, char** argv) {
                         bool deferred = V1(A).commit_deferred();
                         for (int st = 0; deferred && st < pl_nf; ++st) deferred = VF(st, A).commit_deferred();
                         if (strata::core::serve_skip_stopped_window(true, true, false, false, deferred)) {
-                            if (!V1(A).drop_window(err)) return die(err);
+                            if (!V1(A).drop_window(err, false)) return die(err);
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).drop_window(err)) return die(err);
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).drop_window(err, false)) return die(err);
                             finish = "cancel";
                             if (B.launched) {
                                 doomed = true;
