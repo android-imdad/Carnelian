@@ -8,7 +8,7 @@
 //   - SWA / short prompts (sw_win > 0 or T < 128): Q_WAVES=4 (128 threads), K_TILE=16, single-buffered LDS
 //     (13.6 KiB -> 4 WGs/CU = 16 waves/CU), vectorized 128-bit K + 64-bit 4x4-transposed V, zero-modulo
 //     incremental ring wrap, reverse causal order — preserves identical SWA 4-row min_k_block alignment.
-// Supports FP16 (0), Q8_0 (1), Q5_0 (2), Q4_0 (3), Q4_1 (4) KV caches + compact modulo SWA rings.
+// Supports FP16 (0), Q8_0 (1), Q5_0 (2), Q4_0 (3), Q4_1 (4), NVFP4 (5) KV caches + compact modulo SWA rings.
 // Compiles cleanly across gfx103x/gfx11xx/gfx12xx; runtime-dispatched on WMMA-capable RDNA3/3.5/4.
 
 #include "glimmer_hip_compat.hpp"
@@ -104,7 +104,7 @@ __device__ __forceinline__ float load_kv_elem(
         const uint8_t qb = __ldg(blk + 2 + (loc & 15));
         const int nib = (loc < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
         return static_cast<float>(nib - 8) * sc;
-    } else {
+    } else if constexpr (KV_FMT == 4) {
         // Q4_1 (KV_FMT == 4): per 32-elem block (20 B: fp16 d, fp16 m, 16 B qs)
         const int stride = (n_kv * D / 32) * 20;
         const uint8_t* row = static_cast<const uint8_t*>(cache) + static_cast<size_t>(slot) * stride;
@@ -116,6 +116,24 @@ __device__ __forceinline__ float load_kv_elem(
         const uint8_t qb = __ldg(blk + 4 + (loc & 15));
         const int nib = (loc < 16) ? static_cast<int>(qb & 0x0Fu) : static_cast<int>(qb >> 4);
         return static_cast<float>(nib) * sc + mn;
+    } else {
+        // NVFP4 (KV_FMT == 5): per 16-elem block (9 B: 1 B E4M3 scale + 8 B contiguous E2M1 nibbles)
+        const int stride = (n_kv * D / 16) * 9;
+        const uint8_t* row = static_cast<const uint8_t*>(cache) + static_cast<size_t>(slot) * stride;
+        const int grp = elem_off >> 4;
+        const int loc = elem_off & 15;
+        const uint8_t* blk = row + grp * 9;
+        const uint32_t raw = static_cast<uint32_t>(__ldg(blk) & 0x7Fu);
+        const uint32_t exp = (raw >> 3) & 0xFu;
+        const uint32_t man = raw & 0x7u;
+        const float sc = (exp == 0u)
+            ? (static_cast<float>(man) * (1.0f / 512.0f))
+            : __uint_as_float(((exp + 120u) << 23) | (man << 20));
+        const uint8_t qb = __ldg(blk + 1 + (loc >> 1));
+        const uint32_t nib = (loc & 1) ? static_cast<uint32_t>(qb >> 4) : static_cast<uint32_t>(qb & 0x0Fu);
+        const uint32_t mag2 = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+        const float v = static_cast<float>(mag2) * (0.5f * sc);
+        return (nib & 8u) ? -v : v;
     }
 }
 
@@ -424,6 +442,7 @@ inline bool launch_flash_prefill_wmma(
         case 2: return detail::launch_flash_prefill_wmma_fmt<2>(q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, stream);
         case 3: return detail::launch_flash_prefill_wmma_fmt<3>(q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, stream);
         case 4: return detail::launch_flash_prefill_wmma_fmt<4>(q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, stream);
+        case 5: return detail::launch_flash_prefill_wmma_fmt<5>(q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale, stream);
         default: return false;
     }
 }

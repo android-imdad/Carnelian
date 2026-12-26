@@ -85,6 +85,8 @@ class CostLearner {
 public:
     static constexpr int kMaxT = 64;
     static constexpr int kCtxBuckets = 3;
+    CostLearner();
+    void set_shape(const std::array<double, kMaxT + 1>& shape) { shape_ = shape; }
     static constexpr int kKeep = 4096;
     static constexpr double kFreshS = 6.0;    ///< a round is fresh when the engine has been busy for at most this long (M5 Max: flat to 7.5 s, +3 % at 7.5-10 s)
     static constexpr double kIdleS = 0.5;     ///< a pause of this length (no request running) starts a new busy run; the caller measures it (M5 Max: 0.5 s restores the fast state)
@@ -138,6 +140,7 @@ private:
     std::array<std::vector<float>, kMaxT + 1> sets(int bucket, bool pooled) const;
     detail::HeapBox<std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets>> s_{};       // fresh
     detail::HeapBox<std::array<std::array<std::vector<float>, kMaxT + 1>, kCtxBuckets>> late_s_{};  // late
+    std::array<double, kMaxT + 1> shape_{};
     int64_t rounds_ = 0;
     int64_t late_ = 0;
 };
@@ -316,6 +319,10 @@ public:
     CostLearner& learner() { return learner_; }
     const CostLearner& learner() const { return learner_; }
 
+    /// Resident-card cold-start prior: blend kShape (CPU-spilled MoE) with a flatter resident slope
+    /// (1 + kResidentRow*(t-1)) when off_card_share is small. Changes only window selection; output is unchanged.
+    void set_off_card_share(double frac);
+
     /// The window sizes a lookup or chained window may use, as a bit mask (bit t = size t; bit 1 is always kept).
     void set_sizes(uint64_t mask, uint64_t mask_hi = 0);
     void disable(int t);                   // drop one size (its window graph did not fit)
@@ -354,6 +361,7 @@ private:
 
     int max_t_;
     double margin_;
+    std::array<double, kMaxT + 1> shape_{};
     uint64_t sizes_ = ~0ull;
     uint64_t sizes_hi_ = ~0ull;                               // allowed window sizes (bit t)
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> cost_{}, cost_n_{};   // round ms by context bucket and window size

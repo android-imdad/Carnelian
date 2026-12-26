@@ -1762,7 +1762,29 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce(
 
     if (d < head_dim) {
         float v = 0.0f;
-        for (int s = 0; s < n_sp; ++s) {
+        int s = 0;
+        // Issue 8 independent split loads in flight while preserving exact ascending fmaf order (0-bit diff).
+        for (; s + 7 < n_sp; s += 8) {
+            const float w0 = sw[s + 0], w1 = sw[s + 1], w2 = sw[s + 2], w3 = sw[s + 3];
+            const float w4 = sw[s + 4], w5 = sw[s + 5], w6 = sw[s + 6], w7 = sw[s + 7];
+            const float p0 = (w0 != 0.0f) ? part_o[(base + s + 0) * head_dim + d] : 0.0f;
+            const float p1 = (w1 != 0.0f) ? part_o[(base + s + 1) * head_dim + d] : 0.0f;
+            const float p2 = (w2 != 0.0f) ? part_o[(base + s + 2) * head_dim + d] : 0.0f;
+            const float p3 = (w3 != 0.0f) ? part_o[(base + s + 3) * head_dim + d] : 0.0f;
+            const float p4 = (w4 != 0.0f) ? part_o[(base + s + 4) * head_dim + d] : 0.0f;
+            const float p5 = (w5 != 0.0f) ? part_o[(base + s + 5) * head_dim + d] : 0.0f;
+            const float p6 = (w6 != 0.0f) ? part_o[(base + s + 6) * head_dim + d] : 0.0f;
+            const float p7 = (w7 != 0.0f) ? part_o[(base + s + 7) * head_dim + d] : 0.0f;
+            if (w0 != 0.0f) v = fmaf(p0, w0, v);
+            if (w1 != 0.0f) v = fmaf(p1, w1, v);
+            if (w2 != 0.0f) v = fmaf(p2, w2, v);
+            if (w3 != 0.0f) v = fmaf(p3, w3, v);
+            if (w4 != 0.0f) v = fmaf(p4, w4, v);
+            if (w5 != 0.0f) v = fmaf(p5, w5, v);
+            if (w6 != 0.0f) v = fmaf(p6, w6, v);
+            if (w7 != 0.0f) v = fmaf(p7, w7, v);
+        }
+        for (; s < n_sp; ++s) {
             const float ws = sw[s];
             if (ws != 0.0f) {
                 v = fmaf(part_o[(base + s) * head_dim + d], ws, v);

@@ -93,6 +93,10 @@ double median_of(std::vector<float> v) {
 
 static_assert(CostLearner::kMaxT == DraftPolicy::kMaxT && CostLearner::kCtxBuckets == DraftPolicy::kCtxBuckets, "one table shape");
 
+CostLearner::CostLearner() {
+    for (int t = 0; t <= kMaxT; ++t) shape_[(size_t) t] = kShape[t];
+}
+
 void CostLearner::add(int bucket, int t, double ms, double busy_age_s) {
     if (!(ms > 0.0) || !std::isfinite(ms)) return;
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
@@ -179,8 +183,8 @@ std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
             if (u > t && hi == 0) hi = u;
         }
         if (lo > 0 && hi > 0) return got[(size_t) lo] + (got[(size_t) hi] - got[(size_t) lo]) * (t - lo) / (double) (hi - lo);
-        if (hi > 0) return got[(size_t) hi] * kShape[t] / kShape[hi];
-        if (seen.size() < 2) return got[(size_t) lo] * kShape[t] / kShape[lo];
+        if (hi > 0) return got[(size_t) hi] * shape_[(size_t) t] / shape_[(size_t) hi];
+        if (seen.size() < 2) return got[(size_t) lo] * shape_[(size_t) t] / shape_[(size_t) lo];
         const int u2 = seen.back(), u1 = seen[seen.size() - 2], u0 = seen.front();
         const double slope = std::max({0.0, (got[(size_t) u2] - got[(size_t) u1]) / (double) (u2 - u1), (got[(size_t) u2] - got[(size_t) u0]) / (double) (u2 - u0)});
         return got[(size_t) u2] + slope * (t - u2);
@@ -460,9 +464,30 @@ void mark_learned_real(CostFile& cf) {
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {
+    for (int t = 0; t <= kMaxT; ++t) shape_[(size_t) t] = kShape[t];
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
+}
+
+void DraftPolicy::set_off_card_share(double frac) {
+    static const double res_row = [] {
+        const char* v = std::getenv("STRATA_SPEC_RESIDENT_ROW");
+        return (v != nullptr && v[0] != '\0') ? std::atof(v) : 0.098;
+    }();
+    shape_[0] = 0.0;
+    shape_[1] = 1.0;
+    if (!std::isfinite(res_row) || !(res_row > 0.0) || res_row > 10.0) {
+        for (int t = 2; t <= kMaxT; ++t) shape_[(size_t) t] = kShape[t];
+        learner_.set_shape(shape_);
+        return;
+    }
+    const double w = std::isfinite(frac) ? std::clamp(frac * 2.5, 0.0, 1.0) : 1.0;
+    for (int t = 2; t <= kMaxT; ++t) {
+        const double res = 1.0 + res_row * (double) (t - 1);
+        shape_[(size_t) t] = (1.0 - w) * res + w * kShape[t];
+    }
+    learner_.set_shape(shape_);
 }
 
 void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
@@ -518,10 +543,10 @@ double DraftPolicy::cost_ms(int t) const {
     for (int u = 1; u <= kMaxT; ++u)
         if (cost_n_[bk_][u] > 0) {
             const double w = std::min(cost_n_[bk_][u], 20.0);
-            num += w * cost_[bk_][u] * kShape[t] / kShape[u];
+            num += w * cost_[bk_][u] * shape_[(size_t) t] / shape_[(size_t) u];
             den += w;
         }
-    return den > 0 ? num / den : kShape[t];
+    return den > 0 ? num / den : shape_[(size_t) t];
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {

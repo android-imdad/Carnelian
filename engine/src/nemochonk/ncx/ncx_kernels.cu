@@ -816,12 +816,15 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         if (g_probe) g_probe("x_w2");
         return;
     }
-    if (!g_grouped_dp4a && launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
-    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if (!g_grouped_dp4a && !sm86q::g_w2_mx_col_any && !sm86q::g_w2_mx_col_only &&
+        launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if (!sm86q::g_w2_mx_col_any && !sm86q::g_w2_mx_col_only &&
+        launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
 #if defined(STRATA_USE_HIP)
-        if (g_cur_T >= 2 && g_cur_T <= 8 &&
+        if (!sm86q::g_w2_mx_col_any && !sm86q::g_w2_mx_col_only &&
+            g_cur_T >= 2 && g_cur_T <= 8 &&
             hipdedup::try_launch_dedup(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8)) {
             if (g_probe) g_probe("x_w2");
             return;
@@ -1348,6 +1351,61 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
 }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
+}
+
+// 16-byte compute-engine copy kernel: bypasses AMD SDMA global FIFO so tiny mapped host<->device
+// metadata copies (router ids, latent, pair tables) never stall behind async expert H2D promotions.
+__global__ void __launch_bounds__(256) k_carry_u4(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    const size_t n16 = nbytes >> 4;
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    for (size_t i = (size_t)threadIdx.x; i < n16; i += blockDim.x) d4[i] = s4[i];
+    const size_t tail0 = n16 << 4;
+    for (size_t i = tail0 + (size_t)threadIdx.x; i < nbytes; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void __launch_bounds__(256) k_carry_u1(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    for (size_t i = (size_t)threadIdx.x; i < nbytes; i += blockDim.x) dst[i] = src[i];
+}
+void launch_carry_bytes(void* dst, const void* src, size_t nbytes, cudaStream_t st) {
+    if (nbytes == 0 || !dst || !src) return;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+        k_carry_u4<<<1, 256, 0, st>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), nbytes);
+    } else {
+        k_carry_u1<<<1, 256, 0, st>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), nbytes);
+    }
+}
+
+// Repack row-major MXFP4 w2 [768, 4096] -> 6 stripes x 128 cells x 2176 B column-major layout (exact same size).
+__global__ void __launch_bounds__(128) k_mxfp4_w2_repack_col(const uint8_t* __restrict__ src_w2, uint8_t* __restrict__ dst_col) {
+    constexpr int ROWS = 768, COLS = 4096;
+    const int s = (int)blockIdx.x;  // stripe 0..5
+    const int b = (int)blockIdx.y;  // 32-col block 0..127
+    const int tid = (int)threadIdx.x;  // 0..127
+    const uint8_t* src_sb = src_w2 + (size_t)ROWS * (COLS >> 1);
+    uint8_t* cell = dst_col + ((size_t)s * 128u + (size_t)b) * 2176u;
+    cell[tid] = src_sb[(size_t)(s * 128 + tid) * 128u + (size_t)b];
+    const int j = tid & 63;
+    const int k_off = (tid >> 6) * 16;
+    const int row_lo = s * 128 + j;
+    const int row_hi = row_lo + 64;
+    const uint8_t* rlo = src_w2 + (size_t)row_lo * (COLS >> 1) + (size_t)b * 16u;
+    const uint8_t* rhi = src_w2 + (size_t)row_hi * (COLS >> 1) + (size_t)b * 16u;
+    #pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        const int k = k_off + kk;
+        const uint8_t blo = rlo[k >> 1];
+        const uint8_t bhi = rhi[k >> 1];
+        const uint8_t nlo = (k & 1) ? (blo >> 4) : (blo & 0xFu);
+        const uint8_t nhi = (k & 1) ? (bhi >> 4) : (bhi & 0xFu);
+        cell[128 + k * 64 + j] = (uint8_t)(nlo | (nhi << 4));
+    }
+}
+void launch_mxfp4_w2_repack_col(const uint8_t* src_w2, uint8_t* dst_col, cudaStream_t st) {
+    k_mxfp4_w2_repack_col<<<dim3(6, 128), 128, 0, st>>>(src_w2, dst_col);
+}
+void set_w2_mx_col_mode(bool any, bool only) {
+    sm86q::g_w2_mx_col_any = any;
+    sm86q::g_w2_mx_col_only = only;
 }
 
 // kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)

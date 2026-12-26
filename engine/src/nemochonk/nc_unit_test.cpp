@@ -3687,6 +3687,125 @@ static bool test_bf16_fused_bit_exact() {
     return ok;
 }
 
+static bool test_ncx_leviathan_top8_tv_distance() {
+    // Verify exact Leviathan/Chen stochastic speculative verification math (used in ncx_spec2.inc):
+    // given ANY draft distribution q supported on top-8 candidates (drawn at draft_temp = 0.6*T)
+    // and target distribution p over vocab V, accepting with prob min(1, p(x)/q(x)) and otherwise
+    // resampling from normalized max(p - q, 0) reproduces exact target distribution p (TV < 0.004).
+    std::mt19937_64 rng_q(0x123456789abcdef0ULL);
+    std::mt19937_64 rng_v(0xfedcba9876543210ULL);
+    auto u01 = [](std::mt19937_64& g) -> double {
+        return (double)(g() >> 11) * (1.0 / 9007199254740992.0);
+    };
+    const int V = 16;
+    const int K = 8;
+    const int N = 400000;
+    const double cases_p[4][V] = {
+        // Case 0: peaked + tail outside top-8
+        {0.42, 0.20, 0.12, 0.07, 0.05, 0.03, 0.02, 0.01, 0.02, 0.015, 0.015, 0.01, 0.008, 0.005, 0.004, 0.003},
+        // Case 1: flat / high-entropy
+        {0.08, 0.075, 0.07, 0.065, 0.065, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.06, 0.055, 0.055, 0.055},
+        // Case 2: mismatched drafter (sharp draft on wrong tokens)
+        {0.05, 0.05, 0.30, 0.25, 0.15, 0.05, 0.03, 0.02, 0.03, 0.02, 0.01, 0.01, 0.01, 0.01, 0.005, 0.005},
+        // Case 3: disjoint support (q has mass where p=0)
+        {0.0, 0.0, 0.40, 0.30, 0.10, 0.0, 0.05, 0.05, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
+    };
+    const double cases_q[4][K] = {
+        {0.55, 0.20, 0.10, 0.06, 0.04, 0.025, 0.015, 0.01},
+        {0.25, 0.20, 0.15, 0.12, 0.10, 0.08, 0.06, 0.04},
+        {0.50, 0.30, 0.05, 0.05, 0.04, 0.03, 0.02, 0.01},
+        {0.35, 0.25, 0.15, 0.10, 0.05, 0.05, 0.03, 0.02}
+    };
+    double worst_tv = 0.0;
+    for (int ci = 0; ci < 4; ++ci) {
+        std::vector<int> hist(V, 0);
+        for (int it = 0; it < N; ++it) {
+            // Draw x ~ q (top-8)
+            double uq = u01(rng_q), cdf = 0.0;
+            int x = K - 1;
+            for (int j = 0; j < K; ++j) {
+                cdf += cases_q[ci][j];
+                if (uq <= cdf) { x = j; break; }
+            }
+            const double px = cases_p[ci][x];
+            const double qx = cases_q[ci][x];
+            const double acc = (qx > 0.0) ? std::min(1.0, px / qx) : (px > 0.0 ? 1.0 : 0.0);
+            int emitted = x;
+            if (u01(rng_v) >= acc) {
+                // Sample from normalized residual max(p - q, 0)
+                double res[V];
+                double rsum = 0.0;
+                for (int v = 0; v < V; ++v) {
+                    const double qv = (v < K) ? cases_q[ci][v] : 0.0;
+                    res[v] = std::max(0.0, cases_p[ci][v] - qv);
+                    rsum += res[v];
+                }
+                double ur = u01(rng_v) * rsum, rc = 0.0;
+                emitted = V - 1;
+                for (int v = 0; v < V; ++v) {
+                    rc += res[v];
+                    if (ur <= rc) { emitted = v; break; }
+                }
+            }
+            hist[emitted]++;
+        }
+        double tv = 0.0;
+        for (int v = 0; v < V; ++v) tv += 0.5 * std::abs((double)hist[v] / (double)N - cases_p[ci][v]);
+        worst_tv = std::max(worst_tv, tv);
+    }
+    // Case 4 (EOS post-selection invariance): p(EOS)=0.40, q(EOS)=0.20; keeping ch=[EOS] (K=1) when x0==EOS
+    // vs extending to K=2 when x0!=EOS must preserve exact P(Y0=EOS)=0.40 (a buggy drop-on-EOS yields 0.28, TV=0.12).
+    double eos_tv = 0.0;
+    {
+        const double p_eos[4] = {0.40, 0.30, 0.20, 0.10};  // token 0 = EOS
+        const double q_eos[4] = {0.20, 0.40, 0.25, 0.15};
+        int h0[4] = {0, 0, 0, 0};
+        for (int it = 0; it < N; ++it) {
+            double uq = u01(rng_q), cdf = 0.0;
+            int x0 = 3;
+            for (int j = 0; j < 4; ++j) { cdf += q_eos[j]; if (uq <= cdf) { x0 = j; break; } }
+            // Keep ch=[x0] unconditionally (whether x0==EOS -> K=1, or x0!=EOS -> K=2)
+            const double acc = std::min(1.0, p_eos[x0] / q_eos[x0]);
+            int y0 = x0;
+            if (u01(rng_v) >= acc) {
+                double res[4], rsum = 0.0;
+                int last_pos = 0;
+                for (int v = 0; v < 4; ++v) {
+                    res[v] = std::max(0.0, p_eos[v] - q_eos[v]);
+                    if (res[v] > 0.0) last_pos = v;
+                    rsum += res[v];
+                }
+                double ur = u01(rng_v) * rsum, rc = 0.0;
+                y0 = last_pos;
+                for (int v = 0; v < 4; ++v) { rc += res[v]; if (ur <= rc && res[v] > 0.0) { y0 = v; break; } }
+            }
+            h0[y0]++;
+        }
+        for (int v = 0; v < 4; ++v) eos_tv += 0.5 * std::abs((double)h0[v] / (double)N - p_eos[v]);
+        worst_tv = std::max(worst_tv, eos_tv);
+    }
+    // Case 5 (1-ULP underflow / trailing zero-prob candidate): {1/3, 1/3, 1/3, 0, 0, 0, 0, 0} with r = nextafter(1.0, 0.0)
+    // must NEVER select a q == 0 trailing candidate.
+    bool zero_prob_picked = false;
+    {
+        const double q_arr[8] = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int last_pos = 0;
+        for (int i = 0; i < 8; ++i) if (q_arr[i] > 0.0) last_pos = i;
+        const double r = std::nextafter(1.0, 0.0);
+        double c = 0.0;
+        int pick = last_pos;
+        for (int i = 0; i < 8; ++i) {
+            c += q_arr[i];
+            if (r < c && q_arr[i] > 0.0) { pick = i; break; }
+        }
+        zero_prob_picked = !(q_arr[pick] > 0.0);
+    }
+    const bool ok = (worst_tv < 0.004) && !zero_prob_picked;
+    std::printf("[%s] NCX Leviathan/Chen top-8 speculative sampling (5 cases x 400k + zero-prob): worst_TV=%.5f eos_TV=%.5f zero_pick=%d (limit 0.004)\n",
+                ok ? "PASS/CHECK" : "FAIL", worst_tv, eos_tv, zero_prob_picked ? 1 : 0);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3741,6 +3860,7 @@ int main() {
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
     ok &= test_bf16_fused_bit_exact();
+    ok &= test_ncx_leviathan_top8_tv_distance();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

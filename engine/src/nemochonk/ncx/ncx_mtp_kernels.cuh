@@ -1038,7 +1038,9 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) z_part += __shfl_xor_sync(0xffffffffu, z_part, off);
     __shared__ float s_wz[16];
+    __shared__ int s_ctok[64];
     if (lane == 0) s_wz[warp] = z_part;
+    if (tid < n_cand) s_ctok[tid] = (int)d_dvocab[s_crow[tid]];
     __syncthreads();
 
     if (tid == 0) {
@@ -1052,6 +1054,53 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
         d_out->prob = prob;
         d_out->logit = best_ex;
         d_out->row = s_best_row;
+    }
+
+    // Extract top-8 unique finite exact-rescored candidates in warp 0 (32 lanes x 2 cands = 64 cands,
+    // 0 bytes private scratch, ~1 us via 5-step warp shuffle + 1-op duplicate masking).
+    if (warp == 0) {
+        int t0 = (lane < n_cand) ? s_ctok[lane] : -1;
+        float v0 = (lane < n_cand && t0 >= 0 && isfinite(s_exact[lane])) ? s_exact[lane] : -3.4e38f;
+        if (v0 <= -3.3e38f) t0 = -1;
+        const int c1 = lane + 32;
+        int t1 = (c1 < n_cand) ? s_ctok[c1] : -1;
+        float v1 = (c1 < n_cand && t1 >= 0 && isfinite(s_exact[c1])) ? s_exact[c1] : -3.4e38f;
+        if (v1 <= -3.3e38f) t1 = -1;
+
+        const int k_top = (n_cand < 8) ? n_cand : 8;
+        int actual_top = 0;
+        for (int k = 0; k < k_top; ++k) {
+            float bv = v0;
+            int btok = t0;
+            if (t1 >= 0 && (btok < 0 || v1 > bv || (v1 == bv && t1 < btok))) {
+                bv = v1;
+                btok = t1;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int ot = __shfl_xor_sync(0xffffffffu, btok, off);
+                if (ot >= 0 && (btok < 0 || ov > bv || (ov == bv && ot < btok))) {
+                    bv = ov;
+                    btok = ot;
+                }
+            }
+            if (btok < 0) break;
+            if (lane == 0) {
+                d_out->top_tok[actual_top] = btok;
+                d_out->top_logit[actual_top] = bv;
+            }
+            ++actual_top;
+            if (t0 == btok) { v0 = -3.4e38f; t0 = -1; }
+            if (t1 == btok) { v1 = -3.4e38f; t1 = -1; }
+        }
+        if (lane == 0) {
+            d_out->top_n = actual_top;
+            for (int k = actual_top; k < 8; ++k) {
+                d_out->top_tok[k] = 0;
+                d_out->top_logit[k] = -3.4e38f;
+            }
+        }
     }
 }
 

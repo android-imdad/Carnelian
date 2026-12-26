@@ -235,6 +235,7 @@ struct Spec2 {
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
+    bool fixed_deterministic = false;  // seed= mode: deterministic cost model (zero wall-clock branching)
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
@@ -329,11 +330,15 @@ struct Spec2 {
         static const double pr[4] = {0.42, 0.72, 0.88, 0.95};
         return pr[std::max(0, std::min(3, b))];
     }
-    bool fresh(int t) const { return t >= 1 && t <= 8 && cn[t] >= 2 && (tick - last[t]) < 96; }
+    bool fresh(int t) const {
+        if (fixed_deterministic) return true;
+        return t >= 1 && t <= 8 && cn[t] >= 2 && (tick - last[t]) < 96;
+    }
 
     // cost of a verify window of t rows (ms): piecewise linear interpolation/extrapolation from adjacent fresh measurements
     double cost(int t) const {
         t = std::max(1, std::min(8, t));
+        if (fixed_deterministic) return 7.5 * (1.0 + cfg.rho0 * (double)(t - 1));
         if (fresh(t)) return cw[t];
         int lo = 0, hi = 0, below = 0;
         for (int u = 1; u <= 8; ++u) {
@@ -352,6 +357,7 @@ struct Spec2 {
         return c1 * (1.0 + cfg.rho0 * (t - 1));
     }
     void measured(int t, double ms) {
+        if (fixed_deterministic) return;
         t = std::max(1, std::min(8, t));
         if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
         // Guard the EMA against single-sample OS / compositor preemption spikes (e.g. a 60ms blip poisoning cw[3] and locking out depth>=2).
@@ -487,12 +493,110 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
 
 // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
 // Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2..7 write tentative ring slots at mpos..mpos+5 without advancing mpos.
-static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
+// Proposal distribution for lossless stochastic speculative sampling (Leviathan et al. 2023 / Chen et al. 2023).
+// When sampling (T > 0), MTP drafts draw from top-8 exact-rescored logits at temp * draft_temp_scale (default 0.6),
+// and verification accepts with probability min(1, p(d)/q(d)) and resamples from normalized max(p - q, 0) on reject,
+// preserving the exact target probability distribution p(x) identically while raising acceptance streaks at T > 0.
+struct DraftDist {
+    int n = 0;
+    int ids[8] = {};
+    double q[8] = {};
+    double q_chosen = 1.0;
+    double prob_of(int tok) const {
+        for (int i = 0; i < n; ++i) if (ids[i] == tok) return q[i];
+        return 0.0;
+    }
+};
+
+struct SpecSampleCtx {
+    float temp = 0.f;
+    float draft_temp_scale = 0.6f;
+    std::mt19937_64* rng = nullptr;
+    std::mt19937_64 draft_rng;
+    std::function<int(int, int*, double*)> extract_dist;
+};
+
+static int draw_from_mtp_top8(const ncx::MtpProxyResult& pr, SpecSampleCtx& sctx, DraftDist& out_dist) {
+    out_dist = DraftDist{};
+    const int k = std::max(0, std::min(pr.top_n, 8));
+    const float dtemp = sctx.temp * sctx.draft_temp_scale;
+    if (k <= 1 || !(dtemp > 1e-6f)) {
+        out_dist.n = 1;
+        out_dist.ids[0] = pr.tok;
+        out_dist.q[0] = 1.0;
+        out_dist.q_chosen = 1.0;
+        return pr.tok;
+    }
+    // Deduplicate candidate token IDs and filter any non-finite logits defensively before softmax.
+    int u_ids[8];
+    double u_log[8];
+    int un = 0;
+    double mx = -1e300;
+    for (int i = 0; i < k; ++i) {
+        const int tk = pr.top_tok[i];
+        const double lv = (double)pr.top_logit[i];
+        if (tk < 0 || !std::isfinite(lv)) continue;
+        bool dup = false;
+        for (int j = 0; j < un; ++j) {
+            if (u_ids[j] == tk) {
+                if (lv > u_log[j]) u_log[j] = lv;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            u_ids[un] = tk;
+            u_log[un] = lv;
+            ++un;
+        }
+        if (lv > mx) mx = lv;
+    }
+    if (un <= 1 || !std::isfinite(mx)) {
+        out_dist.n = 1;
+        out_dist.ids[0] = (un == 1) ? u_ids[0] : pr.tok;
+        out_dist.q[0] = 1.0;
+        out_dist.q_chosen = 1.0;
+        return out_dist.ids[0];
+    }
+    double sum = 0.0;
+    for (int i = 0; i < un; ++i) {
+        out_dist.ids[i] = u_ids[i];
+        const double w = std::exp((u_log[i] - mx) / (double)dtemp);
+        out_dist.q[i] = (std::isfinite(w) && w > 0.0) ? w : 0.0;
+        sum += out_dist.q[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        out_dist.n = 1;
+        out_dist.ids[0] = pr.tok;
+        out_dist.q[0] = 1.0;
+        out_dist.q_chosen = 1.0;
+        return pr.tok;
+    }
+    out_dist.n = un;
+    int last_pos = 0;
+    for (int i = 0; i < un; ++i) {
+        out_dist.q[i] /= sum;
+        if (out_dist.q[i] > 0.0) last_pos = i;
+    }
+    const double r = std::uniform_real_distribution<double>(0.0, 1.0)(sctx.draft_rng);
+    double c = 0.0;
+    int pick = last_pos;
+    for (int i = 0; i < un; ++i) {
+        c += out_dist.q[i];
+        if (r < c && out_dist.q[i] > 0.0) { pick = i; break; }
+    }
+    out_dist.q_chosen = out_dist.q[pick];
+    return out_dist.ids[pick];
+}
+
+static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs,
+                      SpecSampleCtx* sctx = nullptr, std::vector<DraftDist>* ddists = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
     chain.clear();
     probs.clear();
+    if (ddists) ddists->clear();
 
     const double t_chain0 = now_s();
     ncx::MtpProxyResult pr1;
@@ -504,7 +608,13 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         pr1 = e.mtp_draft_step(&y_cur, p0, 0);
         m.mpos = p0 + 1;
     }
-    chain.push_back(pr1.tok);
+    int tok1 = pr1.tok;
+    if (sctx) {
+        DraftDist dd;
+        tok1 = draw_from_mtp_top8(pr1, *sctx, dd);
+        if (ddists) ddists->push_back(dd);
+    }
+    chain.push_back(tok1);
     probs.push_back(pr1.prob);
 
     const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
@@ -517,7 +627,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         if (chain.back() == EOS || probs.back() < m.dcut) break;
         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
         // under-draft when marginal verify + step cost is small relative to total cycle time.
-        const double spent_ms = 1e3 * (now_s() - t_chain0);
+        const double spent_ms = S.fixed_deterministic ? (0.25 + (double)(d - 1) * 0.20) : 1e3 * (now_s() - t_chain0);
         const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
         const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
         const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
@@ -525,8 +635,14 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
-        chain.push_back(pr.tok);
+        if (!S.fixed_deterministic) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        int tokd = pr.tok;
+        if (sctx) {
+            DraftDist dd;
+            tokd = draw_from_mtp_top8(pr, *sctx, dd);
+            if (ddists) ddists->push_back(dd);
+        }
+        chain.push_back(tokd);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
         run_cur *= S.mp_q(d, bd);
@@ -536,23 +652,26 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                       const std::function<int(int)>& sampler = nullptr, SpecSampleCtx* sctx = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
     emitted.clear();
     stop = false;
     const bool have_mtp = m.loaded && S.cfg.use_mtp;
-    const double c1 = S.cn[1] ? S.cw[1] : 7.5;
+    const bool stoch = (sctx != nullptr && sctx->temp * sctx->draft_temp_scale > 1e-6f);
+    const double c1 = S.fixed_deterministic ? S.cost(1) : (S.cn[1] ? S.cw[1] : 7.5);
     const double plain_rate = 1.0 / c1;
     ++S.st.cycles;
     ++S.tick;
     const double td0 = now_s();
     Spec2::Cand c_pred, c_look;
-    const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
-    if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
-    if (!calibrating && budget > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+    const bool calibrating = !S.fixed_deterministic && (S.cn[1] < 4 && S.st.cycles <= 8);  // the first cycles run plain: they measure the cost of a step
+    if (!calibrating && budget > 1 && S.cfg.max_t > 1) c_pred = S.cand_pred(plain_rate);
+    if (!calibrating && budget > 1 && S.cfg.max_t > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
+    std::vector<DraftDist> chain_dists;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
     bool mtp_cell_done = false;
@@ -569,72 +688,192 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c_look.toks;
         src = c_look.src;
         bin = c_look.bin;
-    } else if (have_mtp && !calibrating && budget > 1) {
+    } else if (have_mtp && !calibrating && budget > 1 && S.cfg.max_t > 1) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
-            std::vector<int> ch;
-            std::vector<float> pr;
-            const double t0 = now_s();
-            mtp_chain(S, y_cur, budget, ch, pr);
-            const double dt = 1e3 * (now_s() - t0);
-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
-            mtp_cell_done = true;
-            const int mtp_len = (int)ch.size();
-            // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
-            // extend it up to max_t - 1 with SuffixDrafter tokens at zero GPU draft cost!
-            if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
-                double joint = 1.0;
-                for (int i = 0; i < mtp_len; ++i) joint *= S.mp_q(i, Spec2::prob_bin(pr[(size_t)i]));
-                if (joint >= 0.45) {
-                    int ext[8];
-                    int ext_L = 0;
-                    const int room = std::min(S.cfg.max_t - 1, budget - 1) - mtp_len;
-                    const int ext_n = S.look.propose_after(S.H, ch.data(), mtp_len, room, ext, ext_L);
-                    if (ext_n > 0 && ext_L >= 5) {
-                        const float q_ext = (float)Spec2::bin_q(S.lb[Spec2::look_bin(ext_L)], Spec2::look_prior(Spec2::look_bin(ext_L)), 4.0);
-                        for (int j = 0; j < ext_n; ++j) {
-                            ch.push_back(ext[j]);
-                            pr.push_back(q_ext);
+            if (stoch) {
+                // Lossless pre-draw stochastic MTP drafting (Leviathan/Chen Theorem 1):
+                // EVERY keep/stop/source decision for step d is made strictly BEFORE drawing ch[d] from q_d,
+                // using only deterministic information given (H, ch[0..d-1], pr_d). Once ch[d] is drawn, it is
+                // NEVER discarded or retroactively truncated (including EOS), guaranteeing exact TV == 0.
+                const double t0 = now_s();
+                ncx::MtpProxyResult pr1;
+                if (m.anchor_ready) {
+                    pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
+                    m.anchor_ready = false;
+                } else {
+                    const int p0 = m.mpos;
+                    pr1 = e.mtp_draft_step(&y_cur, p0, 0);
+                    m.mpos = p0 + 1;
+                }
+                mtp_cell_done = true;
+                const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, budget - 1, 7}));
+                const int b0 = Spec2::prob_bin(pr1.prob);
+                double run_cur = S.mp_q(0, b0);
+                double E_cur = 1.0 + run_cur;
+                const double q_hi = S.best_chain_q();
+                const double dt1 = S.fixed_deterministic ? 0.25 : 1e3 * (now_s() - t0);
+                const double r1 = E_cur / (S.cost(2) + dt1);
+                const double r_pot = (max_d >= 2 && pr1.prob >= m.dcut)
+                    ? (E_cur + run_cur * q_hi) / (S.cost(3) + dt1 + S.mtp_step_ms)
+                    : r1;
+                const double r_mtp0 = std::max(r1, r_pot);
+                const double plain_with_dt1 = 1.0 / (c1 + dt1);
+                if (c_look.src >= 0 && c_look.rate > r_mtp0 && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
+                    chain = c_look.toks;
+                    src = c_look.src;
+                    bin = c_look.bin;
+                } else if (r_mtp0 > plain_with_dt1) {
+                    std::vector<int> ch;
+                    std::vector<float> pr;
+                    std::vector<DraftDist> dd;
+                    DraftDist dd0;
+                    const int tok1 = draw_from_mtp_top8(pr1, *sctx, dd0);
+                    ch.push_back(tok1);
+                    pr.push_back(pr1.prob);
+                    dd.push_back(dd0);
+                    S.last_b[0] = b0;
+                    for (int d = 1; d < max_d; ++d) {
+                        if (ch.back() == EOS || pr.back() < m.dcut) break;
+                        const double spent_ms = S.fixed_deterministic ? (0.25 + (double)(d - 1) * 0.20) : 1e3 * (now_s() - t0);
+                        const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
+                        const double r_next_est = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
+                        const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
+                        if (r_next_est <= r_cur && !probe_sz) break;
+                        const double ts = now_s();
+                        const int prev_tok = ch.back();
+                        const ncx::MtpProxyResult prd = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+                        if (!S.fixed_deterministic) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+                        const int bd = Spec2::prob_bin(prd.prob);
+                        const double qd = S.mp_q(d, bd);
+                        const double run_next = run_cur * qd;
+                        const double E_next = E_cur + run_next;
+                        const double dt_now = S.fixed_deterministic ? (0.25 + (double)d * 0.20) : 1e3 * (now_s() - t0);
+                        const double r_stop = E_cur / (S.cost(d + 1) + dt_now);
+                        const double r_keep = E_next / (S.cost(d + 2) + dt_now);
+                        const double r_la = (d + 1 < max_d && prd.prob >= m.dcut)
+                            ? (E_next + run_next * q_hi) / (S.cost(d + 3) + dt_now + S.mtp_step_ms)
+                            : 0.0;
+                        const bool probe_d = !S.fresh(d + 2) && (run_next >= 0.55);
+                        if (std::max(r_keep, r_la) <= r_stop && !probe_d) break;  // stop BEFORE drawing ch[d]
+                        DraftDist ddd;
+                        const int tokd = draw_from_mtp_top8(prd, *sctx, ddd);
+                        ch.push_back(tokd);
+                        pr.push_back(prd.prob);
+                        dd.push_back(ddd);
+                        S.last_b[d] = bd;
+                        run_cur = run_next;
+                        E_cur = E_next;
+                    }
+                    const double dt = S.fixed_deterministic ? (0.25 + (double)(ch.size() - 1) * 0.20) : 1e3 * (now_s() - t0);
+                    if (!S.fixed_deterministic) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+                    const int mtp_len = (int)ch.size();
+                    // Optional deterministic suffix tail extension AFTER unconditionally keeping all ch[0..mtp_len-1]
+                    if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
+                        if (run_cur >= 0.45) {
+                            int ext[8];
+                            int ext_L = 0;
+                            const int room = std::min(S.cfg.max_t - 1, budget - 1) - mtp_len;
+                            const int ext_n = S.look.propose_after(S.H, ch.data(), mtp_len, room, ext, ext_L);
+                            if (ext_n > 0 && ext_L >= 5) {
+                                const double q_ext = Spec2::bin_q(S.lb[Spec2::look_bin(ext_L)], Spec2::look_prior(Spec2::look_bin(ext_L)), 4.0);
+                                double best_r = E_cur / (S.cost(mtp_len + 1) + dt);
+                                double E_ext = E_cur, run_ext = run_cur;
+                                int best_ext = 0;
+                                for (int j = 0; j < ext_n; ++j) {
+                                    run_ext *= q_ext;
+                                    E_ext += run_ext;
+                                    const double r_ext = E_ext / (S.cost(mtp_len + j + 2) + dt);
+                                    if (r_ext > best_r) { best_r = r_ext; best_ext = j + 1; }
+                                }
+                                for (int j = 0; j < best_ext; ++j) {
+                                    ch.push_back(ext[j]);
+                                    DraftDist det;
+                                    det.n = 1; det.ids[0] = ext[j]; det.q[0] = 1.0; det.q_chosen = 1.0;
+                                    dd.push_back(det);
+                                }
+                            }
+                        }
+                    }
+                    chain = std::move(ch);
+                    chain_dists = std::move(dd);
+                    src = 2;
+                    S.last_mtp_len = mtp_len;
+                }
+            } else {
+                std::vector<int> ch;
+                std::vector<float> pr;
+                std::vector<DraftDist> dd;
+                const double t0 = now_s();
+                mtp_chain(S, y_cur, budget, ch, pr, sctx, sctx ? &dd : nullptr);
+                const double dt = S.fixed_deterministic
+                    ? (0.25 + (double)std::max(0, (int)ch.size() - 1) * 0.20)
+                    : 1e3 * (now_s() - t0);
+                if (!S.fixed_deterministic) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+                mtp_cell_done = true;
+                const int mtp_len = (int)ch.size();
+                // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
+                // extend it up to max_t - 1 with SuffixDrafter tokens at zero GPU draft cost!
+                if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
+                    double joint = 1.0;
+                    for (int i = 0; i < mtp_len; ++i) joint *= S.mp_q(i, Spec2::prob_bin(pr[(size_t)i]));
+                    if (joint >= 0.45) {
+                        int ext[8];
+                        int ext_L = 0;
+                        const int room = std::min(S.cfg.max_t - 1, budget - 1) - mtp_len;
+                        const int ext_n = S.look.propose_after(S.H, ch.data(), mtp_len, room, ext, ext_L);
+                        if (ext_n > 0 && ext_L >= 5) {
+                            const float q_ext = (float)Spec2::bin_q(S.lb[Spec2::look_bin(ext_L)], Spec2::look_prior(Spec2::look_bin(ext_L)), 4.0);
+                            for (int j = 0; j < ext_n; ++j) {
+                                ch.push_back(ext[j]);
+                                pr.push_back(q_ext);
+                                if (sctx) {
+                                    DraftDist det;
+                                    det.n = 1; det.ids[0] = ext[j]; det.q[0] = 1.0; det.q_chosen = 1.0;
+                                    dd.push_back(det);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
-            const double plain_with_dt = 1.0 / (c1 + dt);
-            double E = 1.0, run = 1.0, best = 0;
-            int k_best = 0;
-            for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
-                const int idx = k - 1;
-                double qk = 0.0;
-                if (idx < mtp_len) {
-                    const int b = Spec2::prob_bin(pr[(size_t)idx]);
-                    S.last_b[idx] = b;
-                    qk = S.mp_q(idx, b);
-                } else {
-                    qk = (double)pr[(size_t)idx];
+                // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
+                const double plain_with_dt = 1.0 / (c1 + dt);
+                double E = 1.0, run = 1.0, best = 0;
+                int k_best = 0;
+                for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
+                    const int idx = k - 1;
+                    double qk = 0.0;
+                    if (idx < mtp_len) {
+                        const int b = Spec2::prob_bin(pr[(size_t)idx]);
+                        S.last_b[idx] = b;
+                        qk = S.mp_q(idx, b);
+                    } else {
+                        qk = (double)pr[(size_t)idx];
+                    }
+                    run *= qk;
+                    E += run;
+                    const double r = E / (S.cost(k + 1) + dt);
+                    if (r > best) { best = r; k_best = k; }
                 }
-                run *= qk;
-                E += run;
-                const double r = E / (S.cost(k + 1) + dt);
-                if (r > best) { best = r; k_best = k; }
-            }
-            // Probe unmeasured window size k_best + 1 if joint survival is strong so T5/T6/T7 get measured
-            if (k_best > 0 && k_best < (int)ch.size() && k_best < S.cfg.max_t - 1 && !S.fresh(k_best + 2)) {
-                double jprob = 1.0;
-                for (int i = 0; i <= k_best; ++i) {
-                    jprob *= (i < mtp_len) ? S.mp_q(i, S.last_b[i]) : (double)pr[(size_t)i];
+                // Probe unmeasured window size k_best + 1 if joint survival is strong so T5/T6/T7 get measured
+                if (k_best > 0 && k_best < (int)ch.size() && k_best < S.cfg.max_t - 1 && !S.fresh(k_best + 2)) {
+                    double jprob = 1.0;
+                    for (int i = 0; i <= k_best; ++i) {
+                        jprob *= (i < mtp_len) ? S.mp_q(i, S.last_b[i]) : (double)pr[(size_t)i];
+                    }
+                    if (jprob >= 0.55) ++k_best;
                 }
-                if (jprob >= 0.55) ++k_best;
-            }
-            if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
-                chain = c_look.toks;
-                src = c_look.src;
-                bin = c_look.bin;
-            } else if (k_best > 0 && best > plain_with_dt) {
-                chain.assign(ch.begin(), ch.begin() + k_best);
-                src = 2;
-                S.last_mtp_len = std::min(k_best, mtp_len);
+                if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
+                    chain = c_look.toks;
+                    src = c_look.src;
+                    bin = c_look.bin;
+                } else if (k_best > 0 && best > plain_with_dt) {
+                    chain.assign(ch.begin(), ch.begin() + k_best);
+                    if (sctx && (int)dd.size() >= k_best) chain_dists.assign(dd.begin(), dd.begin() + k_best);
+                    src = 2;
+                    S.last_mtp_len = std::min(k_best, mtp_len);
+                }
             }
         }
     } else if (c_look.src >= 0) {
@@ -651,6 +890,14 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     }
     S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
+    if (chain_dists.size() > chain.size()) chain_dists.resize(chain.size());
+    if (sctx && chain_dists.size() < chain.size()) {
+        for (size_t i = chain_dists.size(); i < chain.size(); ++i) {
+            DraftDist det;
+            det.n = 1; det.ids[0] = chain[i]; det.q[0] = 1.0; det.q_chosen = 1.0;
+            chain_dists.push_back(det);
+        }
+    }
     const int K = (int)chain.size();
     // verify window [y_cur, chain...]
     const double tv0 = now_s();
@@ -665,13 +912,88 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.logits(0, 1);
         am[0] = sampler ? sampler(0) : e.argmax_row0();
     } else {
-        e.record_hist = true;
-        e.forward(vt.data(), K + 1);
-        e.record_hist = false;
+        struct SpecFlagsGuard {
+            Engine& eng;
+            ~SpecFlagsGuard() { eng.record_hist = false; eng.defer_spec_heat = false; }
+        };
+        {
+            SpecFlagsGuard guard{e};
+            e.record_hist = true;
+            e.defer_spec_heat = true;
+            e.spec_heat_log.clear();
+            e.forward(vt.data(), K + 1);
+        }
         e.logits(0, K + 1);
-        if (sampler) {
-            // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
-            // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
+        if (sctx && sctx->extract_dist && sctx->rng) {
+            // Exact Leviathan/Chen lossless speculative sampling:
+            // accept draft d with prob min(1, p(d)/q(d)); on reject draw bonus from normalized max(p - q, 0).
+            int p_ids[512];
+            double p_probs[512];
+            double res_p[512];
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            for (int r = 0; r <= K; ++r) {
+                const int m_cnt = sctx->extract_dist(r, p_ids, p_probs);
+                if (m_cnt <= 0) {
+                    int am_fb[8];
+                    e.argmax_rows(K + 1, am_fb);
+                    am[r] = am_fb[r];
+                    break;
+                }
+                if (r == K) {
+                    const double u = u01(*sctx->rng);
+                    double c = 0.0;
+                    int last_pos = 0;
+                    for (int i = 0; i < m_cnt; ++i) if (p_probs[i] > 0.0) last_pos = i;
+                    int pick = p_ids[last_pos];
+                    for (int i = 0; i < m_cnt; ++i) { c += p_probs[i]; if (u <= c && p_probs[i] > 0.0) { pick = p_ids[i]; break; } }
+                    am[r] = pick;
+                    break;
+                }
+                const int d_tok = chain[(size_t)r];
+                const DraftDist& dd = chain_dists[(size_t)r];
+                double pd = 0.0;
+                for (int i = 0; i < m_cnt; ++i) { if (p_ids[i] == d_tok) { pd = p_probs[i]; break; } }
+                const double qd = dd.q_chosen;
+                const bool accept = (pd > 0.0) && (pd >= qd || u01(*sctx->rng) * qd < pd);
+                if (accept) {
+                    if (d_tok == EOS) {
+                        am[r] = EOS;
+                        break;
+                    }
+                    ++n_acc;
+                    continue;
+                }
+                // Rejected: sample from normalized residual max(p(v) - q(v), 0)
+                double rsum = 0.0;
+                int last_res = -1;
+                for (int i = 0; i < m_cnt; ++i) {
+                    const double diff = p_probs[i] - dd.prob_of(p_ids[i]);
+                    res_p[i] = (diff > 0.0) ? diff : 0.0;
+                    if (res_p[i] > 0.0) last_res = i;
+                    rsum += res_p[i];
+                }
+                if (rsum > 0.0 && std::isfinite(rsum) && last_res >= 0) {
+                    const double u = u01(*sctx->rng) * rsum;
+                    double c = 0.0;
+                    int pick = p_ids[last_res];
+                    for (int i = 0; i < m_cnt; ++i) {
+                        c += res_p[i];
+                        if (u <= c && res_p[i] > 0.0) { pick = p_ids[i]; break; }
+                    }
+                    am[r] = pick;
+                } else {
+                    const double u = u01(*sctx->rng);
+                    double c = 0.0;
+                    int last_pos = 0;
+                    for (int i = 0; i < m_cnt; ++i) if (p_probs[i] > 0.0) last_pos = i;
+                    int pick = p_ids[last_pos];
+                    for (int i = 0; i < m_cnt; ++i) { c += p_probs[i]; if (u <= c && p_probs[i] > 0.0) { pick = p_ids[i]; break; } }
+                    am[r] = pick;
+                }
+                break;
+            }
+        } else if (sampler) {
+            // Target Direct Sample Match fallback
             for (int r = 0; r <= K; ++r) {
                 am[r] = sampler(r);
                 if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
@@ -689,7 +1011,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+    if (K > 0) {
+        e.commit_spec_heat(n_acc + 1);
+        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+    }
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
@@ -723,7 +1048,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 b.dr = 0.98 * b.dr + 1;
             }
             // MTP cycle rate against plain (draft time included)
-            const double cyc_ms = ms + S.mtp_draft_ms;
+            const double cyc_ms = S.fixed_deterministic
+                ? (S.cost(K + 1) + 0.25 + (double)std::max(0, S.last_mtp_len - 1) * 0.20)
+                : (ms + S.mtp_draft_ms);
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         }

@@ -75,6 +75,12 @@ bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st);
+// 16-byte compute-engine copy bypassing AMD SDMA global FIFO for small mapped host<->device transfers
+void launch_carry_bytes(void* dst, const void* src, size_t nbytes, cudaStream_t st);
+// Repack row-major MXFP4 w2 [768, 4096] into zero-overhead 128-row column-major stripes (EXP_FLAG_W2_MX_COL = 4u)
+constexpr uint16_t EXP_FLAG_W2_MX_COL = 4u;
+void launch_mxfp4_w2_repack_col(const uint8_t* src_w2, uint8_t* dst_col, cudaStream_t st);
+void set_w2_mx_col_mode(bool any, bool only);
 void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st);
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st);
 void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
@@ -183,10 +189,13 @@ struct MtpActBlk32 {
     float s;          // d * sum(q)
 };
 struct MtpProxyResult {
-    int32_t tok;      // exact argmax token id in [0..VOCAB-1]
-    float prob;       // calibrated top-1 softmax probability
-    float logit;      // exact logit of best token
-    int32_t row;      // proxy row index
+    int32_t tok;          // exact argmax token id in [0..VOCAB-1]
+    float prob;           // calibrated top-1 softmax probability
+    float logit;          // exact logit of best token
+    int32_t row;          // proxy row index
+    int32_t top_n;        // number of top exact-rescored candidates populated (<= 8)
+    int32_t top_tok[8];   // descending top exact-rescored token ids
+    float top_logit[8];   // descending exact logits matching top_tok[]
 };
 struct MtpLmHeadView {
     int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)

@@ -469,6 +469,10 @@ struct Engine {
             h_tab_all = nullptr;
             h_tab_all_pinned = false;
         }
+        if (h_lat_m) { (void)cudaFreeHost(h_lat_m); h_lat_m = nullptr; d_lat_m = nullptr; }
+        if (h_ids) { (void)cudaFreeHost(h_ids); h_ids = nullptr; d_ids_m = nullptr; }
+        if (h_tab_ring) { (void)cudaFreeHost(h_tab_ring); h_tab_ring = nullptr; d_tab_ring_m = nullptr; }
+        if (h_pairs_ring) { (void)cudaFreeHost(h_pairs_ring); h_pairs_ring = nullptr; d_pairs_ring_m = nullptr; }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -537,7 +541,9 @@ struct Engine {
     bf16* d_lm_scratch = nullptr;   // lm_head dequant scratch (only when more than 8 logit rows are asked)
     ncx::ExpDesc* d_tab = nullptr;  // [512] per-group table in POOL mode
     ncx::ExpDesc* h_tab_ring = nullptr;  // sp-moe: pinned staging rings of the decode-step table / pair list (see pool_group)
+    ncx::ExpDesc* d_tab_ring_m = nullptr;
     int* h_pairs_ring = nullptr;
+    int* d_pairs_ring_m = nullptr;
     int ring_i = 0;
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
@@ -653,6 +659,7 @@ struct Engine {
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
+    int32_t* d_ids_m = nullptr;     // mapped device pointer for h_ids (bypasses SDMA FIFO on HIP)
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
@@ -758,7 +765,42 @@ struct Engine {
     float* d_ycpu_m = nullptr;
     int* h_cpidx_m = nullptr;
     int* d_cpidx_m = nullptr;
+    uint16_t* h_lat_m = nullptr;  // mapped pinned latent D2H buffer for decode_like (T <= 8)
+    uint16_t* d_lat_m = nullptr;
     bool cpu_mapped = std::getenv("NCX_CPU_MAPPED") == nullptr || std::atoi(std::getenv("NCX_CPU_MAPPED")) != 0;
+    // Opt-in compute-engine carry kernel (NCX_GPU_CARRY=1); off by default because mapped WC host reads
+    // of h_ids/h_lat_m regress multi-row speculative verify on RX 7900 XTX (+0.21 ms/cycle).
+    bool gpu_carry_on = std::getenv("NCX_GPU_CARRY") != nullptr && std::atoi(std::getenv("NCX_GPU_CARRY")) != 0;
+    // Accepted-only expert hotness tracking during speculative verification windows (zero pollution from rejected drafts)
+    struct SpecHeatEntry { int moe_slot; int row; int e; };
+    std::vector<SpecHeatEntry> spec_heat_log;
+    bool defer_spec_heat = false;
+    void commit_spec_heat(int n_accepted_rows) {
+        if (spec_heat_log.empty() || tier.heat.empty()) { spec_heat_log.clear(); return; }
+        const int nr = std::max(1, n_accepted_rows);
+        heat_rows += nr;
+        if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+        // Deduplicate per (moe_slot, e) across accepted rows [0 .. nr-1] so heat matches touched-per-layer scale (zero heap allocs).
+        uint8_t seen[NEXP] = {};
+        int cur_slot = -1;
+        int touched_slot[NEXP];
+        int n_touched = 0;
+        auto flush_slot = [&]() {
+            for (int i = 0; i < n_touched; ++i) seen[(size_t)touched_slot[i]] = 0;
+            n_touched = 0;
+        };
+        for (const auto& it : spec_heat_log) {
+            if (it.row >= nr) continue;
+            if (it.moe_slot != cur_slot) { flush_slot(); cur_slot = it.moe_slot; }
+            if (it.e >= 0 && it.e < NEXP && !seen[(size_t)it.e]) {
+                seen[(size_t)it.e] = 1;
+                touched_slot[n_touched++] = it.e;
+                const size_t g = (size_t)it.moe_slot * NEXP + (size_t)it.e;
+                if (g < tier.heat.size()) tier.heat[g] += 1.0f;
+            }
+        }
+        spec_heat_log.clear();
+    }
     int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
@@ -1570,6 +1612,8 @@ struct Engine {
         bf16 *h_prev = nullptr, *out_b = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
         cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
         bool mtp_graphs_on = true;
+        bool w2_mx_col_any = false;
+        bool w2_mx_col_only = false;
         bool mtp_dual_stream = true;
         float dcut = 0.35f;
         uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
@@ -1961,9 +2005,25 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
-    CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
-    CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
-    CK(cudaMallocHost(&h_pairs_ring, (size_t)16 * 128 * sizeof(int)));
+    {
+        const size_t ids_b = (size_t)std::max(Tmax, pp_max) * TOPK * 4;
+        const size_t tab_b = (size_t)16 * NEXP * sizeof(ncx::ExpDesc);
+        const size_t pair_b = (size_t)16 * 128 * sizeof(int);
+        auto alloc_mapped = [&](auto** hp, auto** dp, size_t nb) {
+            if (gpu_carry_on &&
+                cudaHostAlloc((void**)hp, nb, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer((void**)dp, *hp, 0) == cudaSuccess) {
+                return;
+            }
+            (void)cudaGetLastError();
+            if (*hp) { (void)cudaFreeHost(*hp); *hp = nullptr; }
+            *dp = nullptr;
+            CK(cudaMallocHost(hp, nb));
+        };
+        alloc_mapped(&h_ids, &d_ids_m, ids_b);
+        alloc_mapped(&h_tab_ring, &d_tab_ring_m, tab_b);
+        alloc_mapped(&h_pairs_ring, &d_pairs_ring_m, pair_b);
+    }
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
@@ -2838,6 +2898,14 @@ void Engine::setup_experts() {
                     cudaHostAlloc((void**)&h_cpidx_m, nm * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_cpidx_m, h_cpidx_m, 0) != cudaSuccess) {
                     (void)cudaGetLastError();
                     cpu_mapped = false;
+                }
+            }
+            if (gpu_carry_on) {
+                if (cudaHostAlloc((void**)&h_lat_m, (size_t)8 * LAT * 2, cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**)&d_lat_m, h_lat_m, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    if (h_lat_m) { (void)cudaFreeHost(h_lat_m); h_lat_m = nullptr; }
+                    d_lat_m = nullptr;
                 }
             }
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
@@ -4011,7 +4079,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
     // A filtered pool may have just one slot large enough for a miss. Multi-row
     // decode can then issue more groups than the 16 entries of the pinned ring.
-    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16);
+    const bool ring = (T <= 8) && h_tab_ring != nullptr && (T == 1 || tier.nhot_active >= 16 || (tier.nhot_active == 0 && tier.nscratch >= 16));
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -4035,8 +4103,13 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
-    CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    if (ring && gpu_carry_on && d_tab_ring_m && d_pairs_ring_m) {
+        ncx::launch_carry_bytes(d_tab, d_tab_ring_m + (size_t)ring_i * NEXP, (size_t)NEXP * sizeof(ncx::ExpDesc), st);
+        ncx::launch_carry_bytes(d_pairs, d_pairs_ring_m + (size_t)ring_i * 128, (size_t)npairs * 4, st);
+    } else {
+        CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    }
 #if defined(STRATA_USE_HIP)
     if (pack.is_gguf) {
         const auto& dm = h_tab_meta[(size_t)base_g];
@@ -4090,8 +4163,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tab_flush(l.moe_slot);
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
-        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (decode_like && gpu_carry_on && d_ids_m) {
+            ncx::launch_carry_bytes(d_ids_m, d_topk_ids, (size_t)P * 4, st);
+        } else {
+            CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+        }
+        if (use_cpu) {
+            if (decode_like && gpu_carry_on && d_lat_m) {
+                ncx::launch_carry_bytes(d_lat_m, d_latent, (size_t)T * LAT * 2, st);
+            } else {
+                CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+            }
+        }
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
@@ -4129,11 +4212,19 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     if (T > 1 && T <= 8) { w_pairs += P; w_uniq += (long)pp.touched.size(); }
     if (decode_like && (pool_heat || async_promo)) {
-        if (l.moe_slot == 0) {
-            heat_rows += T;
-            if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+        if (defer_spec_heat) {
+            for (int p = 0; p < P; ++p) {
+                const int e = h_ids[p];
+                if (peer && peer_own1[(size_t)(base_g + e)]) continue;
+                spec_heat_log.push_back({l.moe_slot, p / TOPK, e});
+            }
+        } else {
+            if (l.moe_slot == 0) {
+                heat_rows += T;
+                if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+            }
+            for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
         }
-        for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
     std::vector<int> resident, missing, cpu_list;
     if (use_cpu && async_promo) {
@@ -4230,7 +4321,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        const uint16_t* lat_src = (decode_like && gpu_carry_on && d_lat_m) ? h_lat_m : h_lat.data();
+        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(lat_src[(size_t)i]);
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
@@ -4459,6 +4551,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 
 void Engine::reset() {
     if (pp_on) pp_end();
+    defer_spec_heat = false;
+    spec_heat_log.clear();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);

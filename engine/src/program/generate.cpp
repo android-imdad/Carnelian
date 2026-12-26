@@ -22174,6 +22174,7 @@ int main(int argc, char** argv) {
             return (o.batch / o.batch_groups) * pm_slot_rows() <= batch_max_t();
         }();
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
+        double policy_off_card_share = 0.0;
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
@@ -22193,6 +22194,10 @@ int main(int argc, char** argv) {
                     slots_all += remote_experts[(size_t) r].resident();
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
+            const int64_t total_experts_all = g.n_layers * g.n_expert;
+            if (total_experts_all > 0) {
+                policy_off_card_share = std::clamp(1.0 - (double) slots_all / (double) total_experts_all, 0.0, 1.0);
+            }
 #ifdef STRATA_WITH_LOOP
             std::string loop_info_s;
             if (strata::kernels::loop_adapter().loaded()) {
@@ -22464,6 +22469,8 @@ int main(int argc, char** argv) {
                          shadow_codec.encode != nullptr ? "on" : "off");
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
+        policy.set_off_card_share(policy_off_card_share);
+        policy_idle.set_off_card_share(policy_off_card_share);
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
         std::unordered_map<uint64_t, DraftBandit> bandit;
@@ -23051,6 +23058,7 @@ int main(int argc, char** argv) {
         };
         std::vector<BatchSfxProbe> batch_sfx_probe(bs.size());
         strata::spec::DraftPolicy batch_sfx_policy(std::max(2, (int) strata::kernels::kVerifyMaxT));
+        batch_sfx_policy.set_off_card_share(policy_off_card_share);
         batch_sfx_policy.set_robust(true);
         if (batch_sfx_on) {
             batch_sfx.reserve(bs.size());
@@ -25966,6 +25974,7 @@ int main(int argc, char** argv) {
                          pmtp_rows_per_slot);
         }
         strata::spec::DraftPolicy bpolicy(std::max(2, pmtp_rows_per_slot));
+        bpolicy.set_off_card_share(policy_off_card_share);
         bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
         int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
         // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read, windows sent ahead through an idle group
@@ -38372,6 +38381,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
                          cli_bpe_codec.ready() ? "on" : "off");
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
+        {
+            const int64_t cli_total_exp = g.n_layers * g.n_expert;
+            double cli_off_card_share = 0.0;
+            if (cli_total_exp > 0) {
+                int64_t cli_slots = (int64_t) xcache.slots();
+                for (const auto& stp : stages) cli_slots += (int64_t) stp->cache.slots();
+                cli_off_card_share = std::clamp(1.0 - (double) cli_slots / (double) cli_total_exp, 0.0, 1.0);
+            }
+            policy.set_off_card_share(cli_off_card_share);
+        }
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // STRATA_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted

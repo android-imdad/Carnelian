@@ -2003,10 +2003,178 @@ __device__ __forceinline__ void df2_mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0
 
 #endif
 
-#if STRATA_DF2_TC_SM80 || STRATA_DF2_WMMA_GFX12
+#if STRATA_DF2_TC_SM80 || STRATA_DF2_WMMA_GFX12 || STRATA_DF2_WMMA_GFX11
 // Exact bit-parallel conversion of four 4-bit unsigned nibbles q in [0..15] (in bytes 0..3) to signed int8 (q - 8) in [-8..7].
 __device__ __forceinline__ uint32_t df2_u4x4_to_s8x4(uint32_t q) {
     return (q & 0x07070707u) | ((~q & 0x08080808u) * 0x1Fu);
+}
+#endif
+
+#if STRATA_DF2_WMMA_GFX11
+using df2_i8x16_g11_t = int __attribute__((ext_vector_type(4)));
+using df2_i32x8_g11_t = int __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ df2_i32x8_g11_t df2_wmma_s8_g11(df2_i8x16_g11_t a, df2_i8x16_g11_t b, df2_i32x8_g11_t c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Native RDNA3 / RDNA3.5 (gfx1100..gfx1152) Wave32 INT8 WMMA DFlash2 GEMM:
+// 128-thread CTA (4 waves) owns 16 output rows x ncols <= MAXC columns, splits 16 K-blocks of 32 across 4 waves.
+// On gfx11, both wave halves (hi=0,1) pass all 16 K-elements per 16x16x16 WMMA and own interleaved output rows (2*k + hi).
+// Target output remains 100% bit-exact because every drafted token is verified against exact target logits.
+template <bool Q4, int MAXC>
+__global__ void __launch_bounds__(128) gemm_tc_gfx11_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                            const float* __restrict__ xd, int n_in, int ncols) {
+#if STRATA_DF2_WMMA_GFX11
+    constexpr int kNTiles = (MAXC + 15) / 16;
+    __shared__ __align__(8) int8_t s_xq[MAXC][520];
+    __shared__ float s_xd[MAXC][17];
+    __shared__ float s_out[4][16][MAXC + 1];
+
+    const int c0 = (int) blockIdx.y * MAXC;
+    if (c0 >= ncols) return;
+    const int nc = (ncols - c0 < MAXC) ? (ncols - c0) : MAXC;
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+
+    const int row_g = (int) blockIdx.x * 16;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0  = row_g - sg.row0;
+    const int nb    = n_in >> 5;
+    const int steps = nb >> 4;
+
+    const uint8_t* base_q0 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* base_q1 = base_q0 + (size_t) 8 * (Q4 ? (n_in >> 1) : n_in);
+    const __half*  base_d0 = sg.d + (size_t) row0 * nb;
+    const __half*  base_d1 = base_d0 + (size_t) 8 * nb;
+
+    const uint8_t* my_q = (l16 < 8) ? base_q0 : base_q1;
+    const __half*  my_d = (l16 < 8) ? base_d0 : base_d1;
+    const int row_in_8  = l16 & 7;
+
+    float acc[kNTiles][8];
+#pragma unroll
+    for (int ct = 0; ct < kNTiles; ++ct) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[ct][k] = 0.f;
+    }
+    const int n_in_i4 = n_in >> 4;
+    const int4* __restrict__ xq4 = reinterpret_cast<const int4*>(xq + (size_t) c0 * (size_t) n_in);
+    const float* __restrict__ xd_c = xd + (size_t) c0 * (size_t) nb;
+
+    for (int st = 0; st < steps; ++st) {
+        const int tot_i4 = nc * 32;
+        for (int i = tid; i < tot_i4; i += 128) {
+            const int c  = i >> 5;
+            const int k4 = i & 31;
+            const int4 v = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            *reinterpret_cast<int2*>(&s_xq[c][k4 * 16])     = make_int2(v.x, v.y);
+            *reinterpret_cast<int2*>(&s_xq[c][k4 * 16 + 8]) = make_int2(v.z, v.w);
+        }
+        const int tot_d = nc * 16;
+        for (int i = tid; i < tot_d; i += 128) {
+            const int c  = i >> 4;
+            const int bi = i & 15;
+            s_xd[c][bi] = xd_c[(size_t) c * nb + st * 16 + bi];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int bi = warp + s * 4;
+            df2_i8x16_g11_t fa0, fa1;
+            if constexpr (Q4) {
+                const uint4 w4 = *reinterpret_cast<const uint4*>(
+                    my_q + (size_t) st * 2048 + (size_t) row_in_8 * 256 + (size_t) bi * 16);
+                fa0 = df2_i8x16_g11_t{
+                    (int) df2_u4x4_to_s8x4(w4.x & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4((w4.x >> 4) & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4(w4.y & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4((w4.y >> 4) & 0x0F0F0F0Fu)
+                };
+                fa1 = df2_i8x16_g11_t{
+                    (int) df2_u4x4_to_s8x4(w4.z & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4((w4.z >> 4) & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4(w4.w & 0x0F0F0F0Fu),
+                    (int) df2_u4x4_to_s8x4((w4.w >> 4) & 0x0F0F0F0Fu)
+                };
+            } else {
+                const uint8_t* p = my_q + (size_t) st * 4096 + (size_t) row_in_8 * 512 + (size_t) bi * 32;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(p);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(p + 16);
+                fa0 = df2_i8x16_g11_t{(int) v0.x, (int) v0.y, (int) v0.z, (int) v0.w};
+                fa1 = df2_i8x16_g11_t{(int) v1.x, (int) v1.y, (int) v1.z, (int) v1.w};
+            }
+            const float dw_my = __half2float(my_d[(size_t) st * 128 + (size_t) row_in_8 * 16 + bi]);
+            float dw[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dw[k] = __shfl_sync(0xFFFFFFFFu, dw_my, 2 * k + hi);
+            }
+#pragma unroll
+            for (int ct = 0; ct < kNTiles; ++ct) {
+                const int col = ct * 16 + l16;
+                int2 b00 = make_int2(0, 0), b01 = make_int2(0, 0), b10 = make_int2(0, 0), b11 = make_int2(0, 0);
+                if (col < nc) {
+                    b00 = *reinterpret_cast<const int2*>(&s_xq[col][bi * 32 + 0]);
+                    b01 = *reinterpret_cast<const int2*>(&s_xq[col][bi * 32 + 8]);
+                    b10 = *reinterpret_cast<const int2*>(&s_xq[col][bi * 32 + 16]);
+                    b11 = *reinterpret_cast<const int2*>(&s_xq[col][bi * 32 + 24]);
+                }
+                df2_i32x8_g11_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+                dot = df2_wmma_s8_g11(fa0, df2_i8x16_g11_t{b00.x, b00.y, b01.x, b01.y}, dot);
+                dot = df2_wmma_s8_g11(fa1, df2_i8x16_g11_t{b10.x, b10.y, b11.x, b11.y}, dot);
+                const float dx = (col < nc) ? s_xd[col][bi] : 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    acc[ct][k] = fmaf(dw[k] * dx, (float) dot[k], acc[ct][k]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ct = 0; ct < kNTiles; ++ct) {
+        const int col = ct * 16 + l16;
+        if (col < nc) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s_out[warp][2 * k + hi][col] = acc[ct][k];
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr int kColShift = (MAXC == 8) ? 3 : ((MAXC == 16) ? 4 : 5);
+    constexpr int kColMask  = MAXC - 1;
+    for (int i = tid; i < 16 * MAXC; i += 128) {
+        const int r = i >> kColShift;
+        const int c = i & kColMask;
+        if (c < nc) {
+            sg.y[(size_t) (c0 + c) * sg.n_out + row0 + r] =
+                (s_out[0][r][c] + s_out[1][r][c]) + (s_out[2][r][c] + s_out[3][r][c]);
+        }
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
+#endif
+}
+
+static int df2_gfx11_wmma_gemm_mode() {
+    // 0: off, 1: all ncols (including <=8), 2: ncols > 8 only (default: full 16-col WMMA tiles only;
+    // ncols <= 8 keeps STRATA_DF2_NT=1 dp4a which is faster on half-filled tiles on gfx1100).
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_DF2_GFX11_WMMA_GEMM");
+        if (v == nullptr || v[0] == '\0') return 2;
+        return std::atoi(v);
+    }();
+    return mode;
 }
 #endif
 
@@ -3697,6 +3865,30 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             }
             return;
         }
+        if (g_gemm_variant == 0 && (rows & 15) == 0 && (n_in & 511) == 0 &&
+            df2_gfx11_wmma_gemm_mode() > 0 && df2_attn_wmma_enabled()) {
+            if (ncols <= 16) {
+                if (mats[0].q4) {
+                    gemm_tc_gfx11_kernel<true, 16><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(
+                        segs, xqp, xd, n_in, ncols);
+                    check("gemm4_tc_gfx11_c16");
+                } else {
+                    gemm_tc_gfx11_kernel<false, 16><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(
+                        segs, xqp, xd, n_in, ncols);
+                    check("gemm8_tc_gfx11_c16");
+                }
+            } else {
+                const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 31) / 32));
+                if (mats[0].q4) {
+                    gemm_tc_gfx11_kernel<true, 32><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    check("gemm4_tc_gfx11_c32");
+                } else {
+                    gemm_tc_gfx11_kernel<false, 32><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+                    check("gemm8_tc_gfx11_c32");
+                }
+            }
+            return;
+        }
 #endif
         const int nb = n_in / 32;
         for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -3739,6 +3931,12 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_GEMM_WMMA_C8", false)) {
             gemm_tc_gfx12_kernel<true, 8><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
             check("gemm4_tc_gfx12_c8");
+            return;
+        }
+        if (g_gemm_variant == 0 && tune4 == 0 && df2_gfx11_wmma_gemm_mode() == 1 && df2_attn_wmma_enabled() &&
+            ncols >= 4 && (rows & 15) == 0 && (n_in & 511) == 0) {
+            gemm_tc_gfx11_kernel<true, 8><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm4_tc_gfx11_c8");
             return;
         }
         if (g_gemm_variant == 0 && tune4 == 0 && df2_attn_wmma_g12_enabled() && (rows % 4) == 0) {
@@ -3809,6 +4007,14 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
                         : tune == 0               ? (rows % 32 == 0 ? 1 : 2)
                         : tune >= 2 && tune <= 26 ? tune
                                                   : df2_q8_auto(rows);
+#if defined(__HIP_PLATFORM_AMD__)
+    if (g_gemm_variant == 0 && tune == 1 && df2_gfx11_wmma_gemm_mode() == 1 && df2_attn_wmma_enabled() &&
+        ncols >= 4 && (rows & 15) == 0 && (n_in & 511) == 0) {
+        gemm_tc_gfx11_kernel<false, 8><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+        check("gemm8_tc_gfx11_c8");
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     static const bool df2_nt8 = [] { const char* e = std::getenv("STRATA_DF2_NT"); return e && e[0] == '1'; }();
     if (df2_nt8 && variant == 20) {

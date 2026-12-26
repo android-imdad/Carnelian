@@ -202,6 +202,34 @@ bool Engine::load_dmtp(const std::string& path) {
             n_loaded_exp = NEXP;
             m.d_res_mask = nullptr;
         }
+        // Opt-in in-place column-major zero-skipping MXFP4 w2 (NCX_MX_COL=1); off by default on RX 7900 XTX
+        // because 60 CTAs (6 stripes x 10 pairs) under-occupies 96 CUs vs k_w2q's 480 CTAs (-2.3 tok/s on spec2).
+        m.w2_mx_col_any = false;
+        m.w2_mx_col_only = false;
+        const bool want_mx_col = (std::getenv("NCX_MX_COL") != nullptr && std::atoi(std::getenv("NCX_MX_COL")) != 0);
+        if (want_mx_col && ncx::g_expert_i8 > 0 && xs.aq && xs.as) {
+            constexpr size_t MX_W2_BYTES = (size_t)LAT * (size_t)(IDIM / 2 + IDIM / 32);  // 1,671,168 B
+            uint8_t* d_col_tmp = nullptr;
+            if (cudaMalloc(&d_col_tmp, MX_W2_BYTES) == cudaSuccess) {
+                int n_col = 0;
+                for (size_t i = 0; i < tab.size(); ++i) {
+                    if (!tab[i].base || tab[i].c2 != ncx::C_MXFP4 || (tab[i].flags & 2u) != 0u) continue;
+                    const ncx::Expert& x = m.pack.experts[i];
+                    if ((size_t)x.bytes < (size_t)tab[i].w2off + MX_W2_BYTES) continue;
+                    uint8_t* w2p = m.d_sec4 + (size_t)(tab[i].base - m.d_sec4) + (size_t)tab[i].w2off;
+                    ncx::launch_mxfp4_w2_repack_col(w2p, d_col_tmp, st);
+                    CK(cudaMemcpyAsync(w2p, d_col_tmp, MX_W2_BYTES, cudaMemcpyDeviceToDevice, st));
+                    tab[i].flags |= ncx::EXP_FLAG_W2_MX_COL;
+                    ++n_col;
+                }
+                CK(cudaStreamSynchronize(st));
+                (void)cudaFree(d_col_tmp);
+                m.w2_mx_col_any = (n_col > 0);
+                m.w2_mx_col_only = (n_col > 0 && n_col == n_loaded_exp);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
@@ -354,9 +382,14 @@ void Engine::mtp_begin_request(const int* prompt, int n) {
 void Engine::mtp_note_tokens(const int* toks, int n) {
     Mtp& m = mtp;
     if (!m.loaded) return;
+    constexpr size_t kEarlyFlush = (size_t)(Mtp::PROXY_CTX - Mtp::PROXY_PROMPT - 8);
     for (int i = 0; i < n; ++i) {
         const int tok = toks[i];
         if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
+        if (m.pend_rows.size() >= kEarlyFlush) {
+            mtp_flush_ctx();
+            CK(cudaStreamSynchronize(st));  // ensure pinned h_ctx_rows/h_ctx_toks H2D finishes before next flush reuses them
+        }
         const int slot = Mtp::PROXY_PROMPT + (m.ctx_reply_cursor++ & (Mtp::PROXY_CTX - Mtp::PROXY_PROMPT - 1));
         if (m.ctx_ids[(size_t)slot] >= 0) m.in_sub[(size_t)m.ctx_ids[(size_t)slot]] = 0;
         m.in_sub[(size_t)tok] = 2;
@@ -369,13 +402,51 @@ void Engine::mtp_note_tokens(const int* toks, int n) {
 void Engine::mtp_flush_ctx() {
     Mtp& m = mtp;
     if (!m.loaded || m.pend_rows.empty()) return;
-    const int n = (int)std::min<size_t>(m.pend_rows.size(), (size_t)Mtp::PROXY_CTX);
-    std::memcpy(m.h_ctx_rows, m.pend_rows.data(), (size_t)n * sizeof(int32_t));
-    std::memcpy(m.h_ctx_toks, m.pend_toks.data(), (size_t)n * sizeof(int32_t));
-    CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), m.d_ctx_rows, m.d_ctx_toks, n,
-                                    m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
+    // Fast path for small batches (normal decode emits 1-8 tokens; rows are strictly unique within <120 tokens):
+    // deduplicate in-place on stack with zero heap allocations and zero 512-entry memset overhead.
+    const size_t raw_n = m.pend_rows.size();
+    int32_t uniq_rows[Mtp::PROXY_CTX];
+    int32_t uniq_toks[Mtp::PROXY_CTX];
+    int u_cnt = 0;
+    if (raw_n <= 16) {
+        for (size_t i = 0; i < raw_n; ++i) {
+            const int32_t row = m.pend_rows[i];
+            int found = -1;
+            for (int j = 0; j < u_cnt; ++j) if (uniq_rows[j] == row) { found = j; break; }
+            if (found >= 0) {
+                uniq_toks[found] = m.pend_toks[i];
+            } else {
+                uniq_rows[u_cnt] = row;
+                uniq_toks[u_cnt] = m.pend_toks[i];
+                ++u_cnt;
+            }
+        }
+    } else {
+        int32_t last_for_slot[Mtp::PROXY_CTX];
+        for (int i = 0; i < Mtp::PROXY_CTX; ++i) last_for_slot[i] = -1;
+        for (size_t i = 0; i < raw_n; ++i) {
+            const int32_t row = m.pend_rows[i];
+            const int slot = row - Mtp::PROXY_BASE;
+            if (slot >= 0 && slot < Mtp::PROXY_CTX) {
+                if (last_for_slot[slot] >= 0) {
+                    uniq_toks[last_for_slot[slot]] = m.pend_toks[i];
+                } else {
+                    last_for_slot[slot] = u_cnt;
+                    uniq_rows[u_cnt] = row;
+                    uniq_toks[u_cnt] = m.pend_toks[i];
+                    ++u_cnt;
+                }
+            }
+        }
+    }
+    if (u_cnt > 0) {
+        std::memcpy(m.h_ctx_rows, uniq_rows, (size_t)u_cnt * sizeof(int32_t));
+        std::memcpy(m.h_ctx_toks, uniq_toks, (size_t)u_cnt * sizeof(int32_t));
+        CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)u_cnt * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)u_cnt * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), m.d_ctx_rows, m.d_ctx_toks, u_cnt,
+                                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
+    }
     m.pend_rows.clear();
     m.pend_toks.clear();
 }
@@ -438,7 +509,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(false);
+        ncx::set_w2_mx_col_mode(m.w2_mx_col_any, m.w2_mx_col_only);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
+        ncx::set_w2_mx_col_mode(false, false);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
@@ -470,7 +543,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(false);
+        ncx::set_w2_mx_col_mode(m.w2_mx_col_any, m.w2_mx_col_only);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+        ncx::set_w2_mx_col_mode(false, false);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
@@ -565,7 +640,9 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::set_gguf_iq_experts(false);
+    ncx::set_w2_mx_col_mode(m.w2_mx_col_any, m.w2_mx_col_only);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+    ncx::set_w2_mx_col_mode(false, false);
     ncx::set_gguf_iq_experts(pack.is_gguf);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);

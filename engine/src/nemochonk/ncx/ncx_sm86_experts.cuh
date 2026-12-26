@@ -493,6 +493,7 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // see k_w1q
+    if ((d.flags & EXP_FLAG_W2_MX_COL) != 0u) return;  // handled by k_w2q_mx_col (column-major zero-skipping MXFP4)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c2 == DC_S3) init_s3_lut(lut);
     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
@@ -574,7 +575,124 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     }
 }
 
+// Column-major zero-skipping MXFP4 w2 kernel (EXP_FLAG_W2_MX_COL = 4u).
+// Layout: 6 stripes of 128 rows x 128 cells of 32 columns (2176 B/cell, exact same footprint as row-major DC_MX):
+//   cell[0..127]       = 128 UE8M0 scales for rows [s*128 .. s*128+127] in block b
+//   cell[128 + k*64+j] = low nibble row (s*128+j), high nibble row (s*128+64+j) for col (b*32+k), j in 0..63.
+// Exploits ~83-86% ReLU^2 activation sparsity via 1-instruction wave-uniform __ballot_sync nonzero masks,
+// skipping zero columns with exact INT32 dot products and 64-byte coalesced column loads.
+template <bool X16>
+__global__ void __launch_bounds__(256) k_w2q_mx_col(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                                                    const int8_t* __restrict__ aq, const float* __restrict__ asc,
+                                                    float* __restrict__ y, int p_off = 0) {
+    constexpr int ROWS = 768, COLS = 4096;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
+    const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr || (d.flags & EXP_FLAG_W2_MX_COL) == 0u) return;
+
+    __shared__ __align__(16) int8_t xq[COLS];
+    __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
+    __shared__ float xsc[32];
+    __shared__ float s_red[8][128];
+
+    const int tid = (int)threadIdx.x;
+    const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+    *reinterpret_cast<uint4*>(xq + tid * 16) = *reinterpret_cast<const uint4*>(ap + tid * 16);
+    if constexpr (X16) *reinterpret_cast<uint4*>(xr + tid * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + tid * 16);
+    if (tid < 32) xsc[tid] = asc[(size_t)p * 32 + tid];
+    __syncthreads();
+
+    const int s = (int)blockIdx.x;  // stripe 0..5 (128 rows each)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint8_t* base = d.base + d.w2off + (size_t)s * (128u * 2176u);
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int b = warp; b < 128; b += 8) {
+        const uint8_t xh_l = (uint8_t)xq[b * 32 + lane];
+        const uint8_t xl_l = X16 ? (uint8_t)xr[b * 32 + lane] : 0u;
+        uint32_t nz = __ballot_sync(0xffffffffu, (xh_l | xl_l) != 0u);
+        if (nz == 0u) continue;
+
+        const uint8_t* cell = base + (size_t)b * 2176u;
+        const uint32_t e0 = cell[2 * lane];
+        const uint32_t e1 = cell[2 * lane + 1];
+        const uint32_t e2 = cell[2 * lane + 64];
+        const uint32_t e3 = cell[2 * lane + 65];
+        const uint8_t* col_base = cell + 128 + 2 * lane;
+
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        while (nz != 0u) {
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            uint32_t xh4 = 0u, xl4 = 0u;
+            int k0 = __ffs((int)nz) - 1; nz &= nz - 1u;
+            w0 = (uint32_t)(*reinterpret_cast<const uint16_t*>(col_base + (size_t)k0 * 64u));
+            xh4 = (uint32_t)(uint8_t)xq[b * 32 + k0];
+            if constexpr (X16) xl4 = (uint32_t)(uint8_t)xr[b * 32 + k0];
+            if (nz != 0u) {
+                int k1 = __ffs((int)nz) - 1; nz &= nz - 1u;
+                w1 = (uint32_t)(*reinterpret_cast<const uint16_t*>(col_base + (size_t)k1 * 64u));
+                xh4 |= (uint32_t)(uint8_t)xq[b * 32 + k1] << 8;
+                if constexpr (X16) xl4 |= (uint32_t)(uint8_t)xr[b * 32 + k1] << 8;
+            }
+            if (nz != 0u) {
+                int k2 = __ffs((int)nz) - 1; nz &= nz - 1u;
+                w2 = (uint32_t)(*reinterpret_cast<const uint16_t*>(col_base + (size_t)k2 * 64u));
+                xh4 |= (uint32_t)(uint8_t)xq[b * 32 + k2] << 16;
+                if constexpr (X16) xl4 |= (uint32_t)(uint8_t)xr[b * 32 + k2] << 16;
+            }
+            if (nz != 0u) {
+                int k3 = __ffs((int)nz) - 1; nz &= nz - 1u;
+                w3 = (uint32_t)(*reinterpret_cast<const uint16_t*>(col_base + (size_t)k3 * 64u));
+                xh4 |= (uint32_t)(uint8_t)xq[b * 32 + k3] << 24;
+                if constexpr (X16) xl4 |= (uint32_t)(uint8_t)xr[b * 32 + k3] << 24;
+            }
+            const uint32_t r0_n = (w0 & 0xFu) | ((w1 & 0xFu) << 4) | ((w2 & 0xFu) << 8) | ((w3 & 0xFu) << 12);
+            const uint32_t r2_n = ((w0 >> 4) & 0xFu) | (((w1 >> 4) & 0xFu) << 4) | (((w2 >> 4) & 0xFu) << 8) | (((w3 >> 4) & 0xFu) << 12);
+            const uint32_t r1_n = ((w0 >> 8) & 0xFu) | (((w1 >> 8) & 0xFu) << 4) | (((w2 >> 8) & 0xFu) << 8) | (((w3 >> 8) & 0xFu) << 12);
+            const uint32_t r3_n = ((w0 >> 12) & 0xFu) | (((w1 >> 12) & 0xFu) << 4) | (((w2 >> 12) & 0xFu) << 8) | (((w3 >> 12) & 0xFu) << 12);
+            const int m0 = mx4_i8(r0_n), m1 = mx4_i8(r1_n), m2 = mx4_i8(r2_n), m3 = mx4_i8(r3_n);
+            s0 = __dp4a(m0, (int)xh4, s0);
+            s1 = __dp4a(m1, (int)xh4, s1);
+            s2 = __dp4a(m2, (int)xh4, s2);
+            s3 = __dp4a(m3, (int)xh4, s3);
+            if constexpr (X16) {
+                t0 = __dp4a(m0, (int)xl4, t0);
+                t1 = __dp4a(m1, (int)xl4, t1);
+                t2 = __dp4a(m2, (int)xl4, t2);
+                t3 = __dp4a(m3, (int)xl4, t3);
+            }
+        }
+        const float xs = xsc[b >> 2];
+        auto scale_add = [&](int sh, int sl, uint32_t e, float& acc) {
+            const float fs = X16 ? fmaf((float)sh, 256.0f, (float)sl) : (float)sh;
+            const float we = (e == 255u) ? 0.f : 0.5f * __uint_as_float(e << 23);
+            acc = fmaf(fs * we, xs, acc);
+        };
+        scale_add(s0, t0, e0, acc0);
+        scale_add(s1, t1, e1, acc1);
+        scale_add(s2, t2, e2, acc2);
+        scale_add(s3, t3, e3, acc3);
+    }
+
+    s_red[warp][2 * lane]      = acc0;
+    s_red[warp][2 * lane + 1]  = acc1;
+    s_red[warp][2 * lane + 64] = acc2;
+    s_red[warp][2 * lane + 65] = acc3;
+    __syncthreads();
+
+    if (tid < 128) {
+        float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid]
+                  + s_red[4][tid] + s_red[5][tid] + s_red[6][tid] + s_red[7][tid];
+        y[(size_t)p * ROWS + s * 128 + tid] = sum;
+    }
+}
+
 // mode: g_expert_mode (kbench: 1 = first matrix only, 2 = second only); i8: 1 = int8 activations, 2 = 16-bit (two int8 planes)
+inline bool g_w2_mx_col_any = false;
+inline bool g_w2_mx_col_only = false;
 inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                            ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
 #if defined(STRATA_USE_HIP)
@@ -601,6 +719,11 @@ inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, in
     if (mode != 1) {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
+            if (g_w2_mx_col_any || g_w2_mx_col_only) {
+                if (i8 >= 2) k_w2q_mx_col<true><<<dim3(6, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, sc.y, p0);
+                else k_w2q_mx_col<false><<<dim3(6, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, sc.y, p0);
+                if (g_w2_mx_col_only) continue;
+            }
 #if defined(STRATA_USE_HIP)
             if (mx_u4 & 2) {
                 if (i8 >= 2) k_w2q<2, true, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
