@@ -289,13 +289,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        bool q6_packed_ok = false;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            q6_packed_ok = strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
             strata::kernels::vhead_bitplane_enabled() &&
-            !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::kqp_amd_active())) {
+            !(type_ == 14 && q6_packed_ok && !strata::core::kqp_amd_active())) {
 #ifdef STRATA_RTX30_CUDA
             (void) ensure_bitplane(1536ull << 20);
 #else  // not STRATA_RTX30_CUDA: the base text

@@ -2790,6 +2790,81 @@ static bool test_tekken_available_tools_placement() {
     return pass;
 }
 
+static bool test_tekken_bpe_heap_exact() {
+    TekkenTokenizer tok;
+    tok.vocab_size = 1300;
+    tok.num_special_tokens = 1000;
+    tok.id_to_bytes.assign((size_t)tok.vocab_size, "");
+    tok.is_control.assign((size_t)tok.vocab_size, false);
+    int next_rank = 0;
+    auto add_tok = [&](const std::string& bytes) {
+        int r = next_rank++;
+        tok.bytes_to_rank[bytes] = r;
+        tok.id_to_bytes[(size_t)(tok.num_special_tokens + r)] = bytes;
+    };
+    for (int b = 0; b < 256; ++b) add_tok(std::string(1, (char)b));
+    // Add overlapping multi-byte merges with ties & chains to exercise O(L log L) heap (n > 32)
+    for (const char* s : {"aa", "ab", "ba", "bb", "aaa", "aab", "aba", "abb", "aaaa", "abab", "aabb", "abba", "aaab", "baba",
+                          "hello", "he", "ll", "lo", "hel", "hell", "world", "wo", "rl", "ld", "wor", "worl",
+                          "\xe4\xbd\xa0", "\xe5\xa5\xbd", "\xe4\xbd\xa0\xe5\xa5\xbd", "\xe4\xb8\x96\xe7\x95\x8c"}) {
+        add_tok(s);
+    }
+    tok.rebuild_fast_tables();
+
+    // Brute-force O(L^2) reference matching original bpe_encode_piece semantics
+    auto ref_bpe = [&](const std::string& piece) -> std::vector<int> {
+        std::vector<int> out;
+        if (piece.empty()) return out;
+        auto direct = tok.bytes_to_rank.find(piece);
+        if (direct != tok.bytes_to_rank.end()) {
+            out.push_back(tok.num_special_tokens + direct->second);
+            return out;
+        }
+        struct Part { size_t start, len; int rank; };
+        std::vector<Part> parts;
+        for (size_t i = 0; i < piece.size(); ++i) parts.push_back({i, 1, INT_MAX});
+        auto prank = [&](size_t idx) -> int {
+            if (idx + 1 >= parts.size()) return INT_MAX;
+            auto it = tok.bytes_to_rank.find(piece.substr(parts[idx].start, parts[idx].len + parts[idx + 1].len));
+            return it == tok.bytes_to_rank.end() ? INT_MAX : it->second;
+        };
+        for (size_t i = 0; i + 1 < parts.size(); ++i) parts[i].rank = prank(i);
+        while (parts.size() > 1) {
+            int br = INT_MAX; size_t bi = 0;
+            for (size_t i = 0; i + 1 < parts.size(); ++i) if (parts[i].rank < br) { br = parts[i].rank; bi = i; }
+            if (br == INT_MAX) break;
+            parts[bi].len += parts[bi + 1].len;
+            parts.erase(parts.begin() + (ptrdiff_t)(bi + 1));
+            if (bi > 0) parts[bi - 1].rank = prank(bi - 1);
+            parts[bi].rank = prank(bi);
+        }
+        for (const auto& pt : parts) {
+            auto it = tok.bytes_to_rank.find(piece.substr(pt.start, pt.len));
+            out.push_back(it != tok.bytes_to_rank.end() ? (tok.num_special_tokens + it->second) : TekkenTokenizer::ID_UNK);
+        }
+        return out;
+    };
+
+    std::vector<std::string> pieces = {
+        std::string(127, 'a'),
+        std::string(128, 'a'),
+        "ababaabbababaabbababaabbababaabbababaabbababaabbababaabbababaabb",
+        "helloworldhelloworldhelloworldhelloworldhelloworldhelloworld",
+        "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c"
+        "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c",
+    };
+    bool pass = true;
+    for (const auto& p : pieces) {
+        std::vector<int> got;
+        tok.bpe_encode_piece(p, got);
+        std::vector<int> want = ref_bpe(p);
+        if (got != want) pass = false;
+    }
+    std::printf("[%s] Tekken O(L log L) BPE heap matches O(L^2) reference bit-exact (%zu pieces)\n",
+                pass ? "PASS/CHECK" : "FAIL", pieces.size());
+    return pass;
+}
+
 static bool test_f32_to_bf16_cpu() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
@@ -3620,6 +3695,7 @@ int main() {
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
+    ok &= test_tekken_bpe_heap_exact();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();

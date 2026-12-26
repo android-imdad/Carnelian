@@ -392,15 +392,35 @@ def experts_loading_words(args: list, size: str) -> str:
 
 def conversation_slots(engine) -> int | None:
     """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
-    before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
+    before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported.
+    When continuous batching (--parallel / --batch / --slots > 1) is active, widen to at least 2*parallel
+    (capped at 256) so concurrent chats do not evict each other from PromptEncoder."""
     args = engine.spawn[1] if hasattr(engine, "spawn") else []
+    conv: int | None = None
     if "--conversation-cache-slots" in args[:-1]:
         try:
-            return int(args[args.index("--conversation-cache-slots") + 1])
+            conv = int(args[args.index("--conversation-cache-slots") + 1])
         except ValueError:
             pass
-    slots = (getattr(engine, "info", None) or {}).get("conversation_cache_slots")
-    return slots if isinstance(slots, int) else None
+    info = getattr(engine, "info", None) or {}
+    if conv is None:
+        v = info.get("conversation_cache_slots")
+        if isinstance(v, int) and not isinstance(v, bool):
+            conv = v
+    par = 0
+    for flag in ("--parallel", "--batch", "--slots"):
+        if flag in args[:-1]:
+            try:
+                par = max(par, int(args[args.index(flag) + 1]))
+            except ValueError:
+                pass
+    for key in ("slots", "parallel", "batch_slots", "total_slots"):
+        v = info.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and v > par:
+            par = v
+    if par > 1:
+        return min(256, max(par * 2, conv or 0))
+    return conv
 
 
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:

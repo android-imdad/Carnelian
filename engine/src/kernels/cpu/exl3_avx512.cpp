@@ -22,14 +22,16 @@ namespace {
 struct Tables {
     alignas(64) uint8_t idx[17][16][64];
     alignas(64) uint32_t shr[17][16][16];
+    uint64_t hi_sel[17][16];   // for K2 = 9..16 (tile_bytes 144..256): bit j == 1 iff idx[K2][r][j] >= 128
 };
 Tables g_tab;
 std::once_flag g_tab_once[17];
 
 void build(int K2) {
-    if (K2 < 1 || K2 > 8) return;
+    if (K2 < 1 || K2 > 16) return;
     std::call_once(g_tab_once[K2], [K2]() {
         const int nbytes = 16 * K2, nbits = 8 * nbytes;
+        for (int r = 0; r < 16; ++r) g_tab.hi_sel[K2][r] = 0ull;
         for (int p = 0; p < 256; ++p) {
             const int r = ((p / 8) % 4) * 2 + (p & 1) + 8 * ((p / 2) & 1);
             const int c = p / 32 + 8 * ((p / 4) & 1);
@@ -45,6 +47,9 @@ void build(int K2) {
             ix[1] = at(b0 + 2);
             ix[2] = at(b0 + 1);
             ix[3] = at(b0);
+            for (int k = 0; k < 4; ++k) {
+                if (ix[k] >= 128) g_tab.hi_sel[K2][r] |= (1ull << (4 * c + k));
+            }
             g_tab.shr[K2][r][c] = (uint32_t) (16 - off);
         }
     });
@@ -117,7 +122,10 @@ void prep_avx512(const Mat& m, const float* x, Act& a) {
 void block_avx512(const Mat& m, const Act* const* a, int nt, int b, float* const* y) {
     build(m.K2);
     const int tn_per = m.n / 16, tile_bytes = 16 * m.K2;
-    const __mmask64 hi_mask = tile_bytes > 64 ? (~0ull >> (128 - tile_bytes)) : 0;
+    const bool wide = tile_bytes > 128;   // K2 in 9..16 (4.5..8.0 bpw): 144..256 byte tiles span up to 4 ZMM regs
+    const __mmask64 m1 = tile_bytes >= 128 ? ~0ull : (tile_bytes > 64 ? (~0ull >> (128 - tile_bytes)) : 0ull);
+    const __mmask64 m2 = tile_bytes >= 192 ? ~0ull : (tile_bytes > 128 ? (~0ull >> (192 - tile_bytes)) : 0ull);
+    const __mmask64 m3 = tile_bytes >= 256 ? ~0ull : (tile_bytes > 192 ? (~0ull >> (256 - tile_bytes)) : 0ull);
     const __m512i bswap = _mm512_set4_epi32(0x0C0D0E0F, 0x08090A0B, 0x04050607, 0x00010203);
     const __m512i mul1 = _mm512_set1_epi32((int) exl3::kMul1), lo16 = _mm512_set1_epi32(0xFFFF);
     const __m512i ones = _mm512_set1_epi32(0x01010101);
@@ -128,6 +136,7 @@ void block_avx512(const Mat& m, const Act* const* a, int nt, int b, float* const
         for (int tc = 0; tc < 8; ++tc) _mm512_store_ps(acc[t][tc], _mm512_setzero_ps());
     const uint8_t (*idx)[64] = g_tab.idx[m.K2];
     const uint32_t (*shr)[16] = g_tab.shr[m.K2];
+    const uint64_t* hi_sel = g_tab.hi_sel[m.K2];
     for (int j = 0; j < m.k / 128; ++j) {
         for (int t = 0; t < nt; ++t)
             for (int tc = 0; tc < 8; ++tc) _mm512_store_si512(I[t][tc], _mm512_setzero_si512());
@@ -136,12 +145,25 @@ void block_avx512(const Mat& m, const Act* const* a, int nt, int b, float* const
             for (int tc = 0; tc < 8; ++tc) {
                 const uint8_t* tp = row0 + (size_t) tc * tile_bytes;
                 const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(tp), bswap);
-                const __m512i s1 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(hi_mask, tp + 64), bswap);
+                const __m512i s1 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m1, tp + 64), bswap);
                 __m512i w[16];
-                for (int r = 0; r < 16; ++r) {
-                    const __m512i d = _mm512_permutex2var_epi8(s0, _mm512_load_si512(idx[r]), s1);
-                    const __m512i st = _mm512_and_si512(_mm512_srlv_epi32(d, _mm512_load_si512(shr[r])), lo16);
-                    w[r] = _mm512_mullo_epi32(st, mul1);
+                if (!wide) {
+                    for (int r = 0; r < 16; ++r) {
+                        const __m512i d = _mm512_permutex2var_epi8(s0, _mm512_load_si512(idx[r]), s1);
+                        const __m512i st = _mm512_and_si512(_mm512_srlv_epi32(d, _mm512_load_si512(shr[r])), lo16);
+                        w[r] = _mm512_mullo_epi32(st, mul1);
+                    }
+                } else {
+                    const __m512i s2 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m2, tp + 128), bswap);
+                    const __m512i s3 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m3, tp + 192), bswap);
+                    for (int r = 0; r < 16; ++r) {
+                        const __m512i ix = _mm512_load_si512(idx[r]);
+                        const __m512i d0 = _mm512_permutex2var_epi8(s0, ix, s1);
+                        const __m512i d1 = _mm512_permutex2var_epi8(s2, ix, s3);
+                        const __m512i d  = _mm512_mask_mov_epi8(d0, (__mmask64) hi_sel[r], d1);
+                        const __m512i st = _mm512_and_si512(_mm512_srlv_epi32(d, _mm512_load_si512(shr[r])), lo16);
+                        w[r] = _mm512_mullo_epi32(st, mul1);
+                    }
                 }
                 if (q15) {   // the codebook index explicitly (its four bytes summed), then s q by one vpdpwssd per token
                     for (int r = 0; r < 16; ++r) w[r] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w[r], ones);

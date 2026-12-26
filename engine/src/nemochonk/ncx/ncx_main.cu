@@ -463,6 +463,7 @@ struct Engine {
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
         if (arch_ready) (void)cudaDeviceSynchronize();
+        if (h_tab_all) { (void)cudaFreeHost(h_tab_all); h_tab_all = nullptr; h_tab_all_n = 0; }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -544,7 +545,8 @@ struct Engine {
     std::vector<char> tl_rec;
     double tl_acc[4] = {0, 0, 0, 0};
     long tl_n = 0;
-    std::vector<ncx::ExpDesc> h_tab_all;
+    ncx::ExpDesc* h_tab_all = nullptr;
+    size_t h_tab_all_n = 0;
     std::vector<char> tab_dirty;
 #if defined(STRATA_USE_HIP)
     // sp-hip 12-19: on the R9700 (Compact, bench 4096 + 128) the early launch costs decode 76.0 -> 27.5 tok/s (gen with short prompts 74 -> 72.7): off by default on HIP, NCX_EARLY=1 turns it on
@@ -563,9 +565,9 @@ struct Engine {
         }
     }
     void tab_flush(int slot) {
-        if (!d_tab_all || !tab_dirty[(size_t)slot]) return;
+        if (!d_tab_all || !h_tab_all || !tab_dirty[(size_t)slot]) return;
         tab_build_layer(slot);
-        CK(cudaMemcpyAsync(d_tab_all + (size_t)slot * NEXP, h_tab_all.data() + (size_t)slot * NEXP, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_tab_all + (size_t)slot * NEXP, h_tab_all + (size_t)slot * NEXP, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
         tab_dirty[(size_t)slot] = 0;
     }
     int* d_pairs = nullptr;         // pair list scratch
@@ -3129,9 +3131,12 @@ void Engine::setup_experts() {
     slot_promo_gen.assign((size_t)tier.nslots, 0);
     if (early_on && !peer) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
-        h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        if (h_tab_all) { CK(cudaFreeHost(h_tab_all)); h_tab_all = nullptr; h_tab_all_n = 0; }
+        CK(cudaMallocHost(&h_tab_all, total_experts * sizeof(ncx::ExpDesc)));
+        h_tab_all_n = total_experts;
+        for (size_t i = 0; i < total_experts; ++i) h_tab_all[i] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
-        CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_tab_all, h_tab_all, total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
     // Zero-sync Tier-1 direct-mapped pinned RAM: when 100% of experts fit in VRAM hot slots + device-mapped pinned RAM,
     // populate a static d_exp table so decode/verify (T<=8) runs with ZERO host ev_ids syncs and unlocks hipGraph capture!

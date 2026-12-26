@@ -4739,6 +4739,266 @@ __global__ void k_argmax(const float* __restrict__ logits, int32_t* __restrict__
     }
 }
 
+struct BatchSampleParam {
+    float inv_temp;   // <= 0.0f means greedy argmax
+    int32_t top_k;    // <= 0 or >= vocab means disabled
+    float top_p;      // >= 1.0f means disabled
+    float min_p;      // <= 0.0f means disabled
+    double u_draw;    // uniform [0, 1) draw from slot's std::mt19937_64
+};
+
+struct BatchSampleCand {
+    int32_t id;
+    float val;        // scaled logit (logits[id] - max_l) * inv_temp
+};
+
+struct BatchSampleMeta {
+    int32_t greedy_id;
+    int32_t count;
+    int32_t overflow;
+    float max_l;
+    double sum_all;
+    double fsum_all;
+};
+
+static constexpr int kBatchSampleCap = 2048;
+
+__device__ __forceinline__ double bs_warp_sum_f64(double v) {
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const uint64_t b = static_cast<uint64_t>(__double_as_longlong(v));
+        const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(b), d);
+        const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(b >> 32), d);
+        v += __longlong_as_double(static_cast<long long>((static_cast<uint64_t>(hi) << 32) | lo));
+    }
+    return v;
+}
+
+// Bit-exact GPU batched sampling pre-extractor (Grid: B_run, Block: 256).
+// Eliminates B_run x full-vocab D2H copies, B_run stream syncs, and B_run x O(V log V) CPU sorts
+// while preserving exact sample_from_logits semantics (overflow falls back cleanly to full-row CPU).
+__global__ void __launch_bounds__(256) k_batch_sample_extract(
+    const float* __restrict__ logits,
+    const BatchSampleParam* __restrict__ params,
+    BatchSampleMeta* __restrict__ metas,
+    BatchSampleCand* __restrict__ cands_all,
+    int vocab) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* lr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    const BatchSampleParam p = params[row];
+
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ double s_dred[8];
+    __shared__ int32_t s_cnt[256];
+    __shared__ float s_mass[256];
+    __shared__ int32_t s_cut_bin;
+    __shared__ int32_t s_overflow;
+    __shared__ int32_t s_out_cnt;
+    __shared__ float s_max_l;
+    __shared__ double s_sum_all;
+
+    // Pass 1: exact row max + lowest-index argmax (coalesced float4)
+    float best_v = -INFINITY;
+    int32_t best_i = vocab;
+    const int v4 = vocab >> 2;
+    const float4* lr4 = reinterpret_cast<const float4*>(lr);
+    for (int i4 = tid; i4 < v4; i4 += 256) {
+        const float4 q = lr4[i4];
+        const int base = i4 << 2;
+        if (!isnan(q.x) && (q.x > best_v || (q.x == best_v && base + 0 < best_i))) { best_v = q.x; best_i = base + 0; }
+        if (!isnan(q.y) && (q.y > best_v || (q.y == best_v && base + 1 < best_i))) { best_v = q.y; best_i = base + 1; }
+        if (!isnan(q.z) && (q.z > best_v || (q.z == best_v && base + 2 < best_i))) { best_v = q.z; best_i = base + 2; }
+        if (!isnan(q.w) && (q.w > best_v || (q.w == best_v && base + 3 < best_i))) { best_v = q.w; best_i = base + 3; }
+    }
+    for (int i = (v4 << 2) + tid; i < vocab; i += 256) {
+        const float v = lr[i];
+        if (!isnan(v) && (v > best_v || (v == best_v && i < best_i))) { best_v = v; best_i = i; }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, d);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, d);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[warp] = best_v; s_idx[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = s_val[0];
+        int32_t fi = s_idx[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_val[w] > fv || (s_val[w] == fv && s_idx[w] < fi)) { fv = s_val[w]; fi = s_idx[w]; }
+        }
+        s_max_l = fv;
+        s_overflow = (!isfinite(fv) || fi >= vocab) ? 1 : 0;
+        s_out_cnt = 0;
+        if (p.inv_temp <= 0.0f) {
+            BatchSampleMeta m{};
+            m.greedy_id = (fi >= 0 && fi < vocab) ? fi : 0;
+            m.count = 0;
+            m.overflow = 0;
+            m.max_l = fv;
+            m.sum_all = 0.0;
+            m.fsum_all = 0.0;
+            metas[row] = m;
+        }
+    }
+    __syncthreads();
+    if (p.inv_temp <= 0.0f) return;
+    if (s_overflow) {
+        if (tid == 0) {
+            BatchSampleMeta m{};
+            m.greedy_id = 0;
+            m.count = 0;
+            m.overflow = 1;
+            m.max_l = s_max_l;
+            m.sum_all = 0.0;
+            m.fsum_all = 0.0;
+            metas[row] = m;
+        }
+        return;
+    }
+
+    const float max_l = s_max_l;
+    const float inv_t = p.inv_temp;
+    s_cnt[tid] = 0;
+    s_mass[tid] = 0.0f;
+    __syncthreads();
+
+    // Pass 2: exact double partition sum + 256-bin histogram over scaled logits in [-25.5, 0]
+    double local_sum = 0.0;
+    int32_t local_nan = 0;
+    auto bin_of = [](float x) -> int {
+        if (x >= 0.0f) return 0;
+        if (x <= -25.4f) return 255;
+        return static_cast<int>(-x * 10.0f);
+    };
+    auto accum_p2 = [&](float v) {
+        if (isnan(v)) { local_nan = 1; return; }
+        const float x = (v - max_l) * inv_t;
+        const float e = expf(x);
+        local_sum += static_cast<double>(e);
+        const int b = bin_of(x);
+        atomicAdd(&s_cnt[b], 1);
+        atomicAdd(&s_mass[b], e);
+    };
+    for (int i4 = tid; i4 < v4; i4 += 256) {
+        const float4 q = lr4[i4];
+        accum_p2(q.x);
+        accum_p2(q.y);
+        accum_p2(q.z);
+        accum_p2(q.w);
+    }
+    for (int i = (v4 << 2) + tid; i < vocab; i += 256) {
+        accum_p2(lr[i]);
+    }
+    if (local_nan) atomicOr(&s_overflow, 1);
+    local_sum = bs_warp_sum_f64(local_sum);
+    if (lane == 0) s_dred[warp] = local_sum;
+    __syncthreads();
+
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < 8; ++w) tot += s_dred[w];
+        s_sum_all = tot;
+        if (!isfinite(tot) || tot <= 0.0) s_overflow = 1;
+        if (!s_overflow) {
+            int cut = 255;
+            if (p.top_k > 0 && p.top_k < vocab) {
+                int32_t cc = 0;
+                for (int b = 0; b < 256; ++b) {
+                    cc += s_cnt[b];
+                    if (cc >= p.top_k) { cut = b; break; }
+                }
+            } else if (p.min_p > 0.0f) {
+                const float min_x = logf(p.min_p) - 1e-3f;
+                cut = (min_x >= 0.0f) ? 0 : ((min_x <= -25.4f) ? 255 : (static_cast<int>(-min_x * 10.0f) + 1));
+                if (cut > 255) cut = 255;
+            } else {
+                const double frac = (p.top_p < 1.0f) ? static_cast<double>(p.top_p) : p.u_draw;
+                const double target = frac * tot * 1.001 + 1e-4;
+                double cm = 0.0;
+                for (int b = 0; b < 256; ++b) {
+                    cm += static_cast<double>(s_mass[b]);
+                    if (cm >= target) { cut = (b < 255) ? (b + 1) : 255; break; }
+                }
+            }
+            int32_t est = 0;
+            for (int b = 0; b <= cut; ++b) est += s_cnt[b];
+            s_cut_bin = cut;
+            if (est <= 0 || est > kBatchSampleCap) s_overflow = 1;
+        }
+    }
+    __syncthreads();
+
+    if (s_overflow) {
+        if (tid == 0) {
+            BatchSampleMeta m{};
+            m.greedy_id = 0;
+            m.count = 0;
+            m.overflow = 1;
+            m.max_l = max_l;
+            m.sum_all = s_sum_all;
+            m.fsum_all = 0.0;
+            metas[row] = m;
+        }
+        return;
+    }
+
+    // Pass 3: extract guaranteed prefix superset (b <= cut_bin) + exact full-vocab float-rounded sum if pure softmax
+    const int cut_bin = s_cut_bin;
+    const double inv_sum = 1.0 / s_sum_all;
+    const bool need_fsum = (p.top_k <= 0 || p.top_k >= vocab) && (p.min_p <= 0.0f) && (p.top_p >= 1.0f);
+    BatchSampleCand* out_c = cands_all + static_cast<size_t>(row) * static_cast<size_t>(kBatchSampleCap);
+    double local_fsum = 0.0;
+    auto accum_p3 = [&](int idx, float v) {
+        const float x = (v - max_l) * inv_t;
+        if (need_fsum) {
+            const float pn = static_cast<float>(static_cast<double>(expf(x)) * inv_sum);
+            local_fsum += static_cast<double>(pn);
+        }
+        if (bin_of(x) <= cut_bin) {
+            const int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < kBatchSampleCap) {
+                out_c[pos] = BatchSampleCand{idx, x};
+            }
+        }
+    };
+    for (int i4 = tid; i4 < v4; i4 += 256) {
+        const float4 q = lr4[i4];
+        const int base = i4 << 2;
+        accum_p3(base + 0, q.x);
+        accum_p3(base + 1, q.y);
+        accum_p3(base + 2, q.z);
+        accum_p3(base + 3, q.w);
+    }
+    for (int i = (v4 << 2) + tid; i < vocab; i += 256) {
+        accum_p3(i, lr[i]);
+    }
+    if (need_fsum) {
+        local_fsum = bs_warp_sum_f64(local_fsum);
+        if (lane == 0) s_dred[warp] = local_fsum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double ftot = 0.0;
+        if (need_fsum) {
+            for (int w = 0; w < 8; ++w) ftot += s_dred[w];
+        }
+        BatchSampleMeta m{};
+        m.greedy_id = -1;
+        m.count = (s_out_cnt <= kBatchSampleCap) ? s_out_cnt : kBatchSampleCap;
+        m.overflow = (s_out_cnt > kBatchSampleCap) ? 1 : 0;
+        m.max_l = max_l;
+        m.sum_all = s_sum_all;
+        m.fsum_all = ftot;
+        metas[row] = m;
+    }
+}
+
 __global__ void k_dflash_conv(const float* __restrict__ x, const float* __restrict__ delta,
                               const float* __restrict__ base, float* __restrict__ y,
                               int rows, int H, int side) {

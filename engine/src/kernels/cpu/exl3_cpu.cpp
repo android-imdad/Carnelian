@@ -149,7 +149,7 @@ void prep(const Mat& m, const float* x, Act& a) {
 }
 
 void block(const Mat& m, const Act* const* a, int nt, int b, float* const* y) {
-    if (isa() == 2 && m.K2 >= 1 && m.K2 <= 8) { block_avx512(m, a, nt, b, y); return; }
+    if (isa() == 2 && m.K2 >= 1 && m.K2 <= 16) { block_avx512(m, a, nt, b, y); return; }
     const int tn_per = m.n / 16, tile_bytes = 16 * m.K2;
     float acc[8][128];
     for (int t = 0; t < nt; ++t)

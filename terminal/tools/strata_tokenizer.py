@@ -21,10 +21,12 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+import heapq
 import json
 import pathlib
 import sys
 import threading
+import unicodedata
 
 import regex
 
@@ -49,6 +51,7 @@ def bytes_to_unicode() -> dict[int, str]:
 
 BYTE_TO_UNICODE = bytes_to_unicode()
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
+_LATIN1_TO_BPE = str.maketrans({b: BYTE_TO_UNICODE[b] for b in range(256)})
 
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
 # `.ref/llama.cpp/src/llama-vocab.cpp` L396, `case LLAMA_VOCAB_PRE_TYPE_QWEN35`.  The commented-out line
@@ -394,37 +397,44 @@ class Tokenizer:
         scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
         in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
         no longer the ones it was pushed with is stale and skipped."""
-        import heapq
         parts = list(word)
         n = len(parts)
         nxt = list(range(1, n)) + [-1]
         prv = list(range(-1, n - 1))
-        ranks = self.ranks
+        ranks_get = self.ranks.get
+        heappop = heapq.heappop
+        heappush = heapq.heappush
         heap = []
+        heap_append = heap.append
         for i in range(n - 1):
-            r = ranks.get((parts[i], parts[i + 1]))
+            a = parts[i]
+            b = parts[i + 1]
+            r = ranks_get((a, b))
             if r is not None:
-                heap.append((r, i, parts[i], parts[i + 1]))
+                heap_append((r, i, a, b))
         heapq.heapify(heap)
         while heap:
-            r, i, left, right = heapq.heappop(heap)
+            r, i, left, right = heappop(heap)
             j = nxt[i]
             if parts[i] != left or j < 0 or parts[j] != right:
                 continue                                # stale: one of its symbols has merged since
-            parts[i] = left + right
+            merged = left + right
+            parts[i] = merged
             parts[j] = None                             # j is gone: i takes its place in the list
             k = nxt[j]
             nxt[i] = k
             if k >= 0:
                 prv[k] = i
-                r2 = ranks.get((parts[i], parts[k]))
+                pk = parts[k]
+                r2 = ranks_get((merged, pk))
                 if r2 is not None:
-                    heapq.heappush(heap, (r2, i, parts[i], parts[k]))
+                    heappush(heap, (r2, i, merged, pk))
             p = prv[i]
             if p >= 0:
-                r2 = ranks.get((parts[p], parts[i]))
+                pp = parts[p]
+                r2 = ranks_get((pp, merged))
                 if r2 is not None:
-                    heapq.heappush(heap, (r2, p, parts[p], parts[i]))
+                    heappush(heap, (r2, p, pp, merged))
         return [s for s in parts if s is not None]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
@@ -437,27 +447,44 @@ class Tokenizer:
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
         if self.nfc:
-            import unicodedata
             text = unicodedata.normalize("NFC", text)
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
+        cache_get = cache.get
+        ids = self.ids
+        ids_get = ids.get
+        ignore_merges = self.ignore_merges
+        bpe = self._bpe
+        out_extend = out.extend
+        max_len = self.PIECE_CACHE_MAX_LEN
+        max_cache = self.PIECE_CACHE_MAX
+        trans = _LATIN1_TO_BPE
         for piece in self._split(text):
-            got = cache.get(piece)
+            got = cache_get(piece)
             if got is None:
-                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                if self.ignore_merges and mapped in self.ids:
-                    got = [self.ids[mapped]]
-                else:
-                    got = []
-                    for tok in self._bpe(mapped):
-                        i = self.ids.get(tok)
+                mapped = piece.encode("utf-8").decode("latin1").translate(trans)
+                if ignore_merges:
+                    direct = ids_get(mapped)
+                    if direct is not None:
+                        got = [direct]
+                if got is None:
+                    if len(mapped) == 1:
+                        i = ids_get(mapped)
                         if i is None:
-                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                        got.append(i)
-                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % mapped)
+                        got = [i]
+                    else:
+                        got = []
+                        got_append = got.append
+                        for tok in bpe(mapped):
+                            i = ids_get(tok)
+                            if i is None:
+                                raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                            got_append(i)
+                if len(piece) <= max_len and len(cache) < max_cache:
                     cache[piece] = got
-            out.extend(got)
+            out_extend(got)
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:

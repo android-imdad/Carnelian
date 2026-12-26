@@ -952,11 +952,39 @@ int vhead_rows_cap() {
 #endif
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+bool hip_vhead_wmma_arch_ok() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return false;
+    }
+    static int cache[64] = {};
+    if (cache[dev] != 0) return cache[dev] == 1;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+        (void) hipGetLastError();
+        cache[dev] = -1;
+        return false;
+    }
+    const char* g = prop.gcnArchName;
+    const bool ok = g != nullptr &&
+                    (std::strncmp(g, "gfx1100", 7) == 0 || std::strncmp(g, "gfx1101", 7) == 0 ||
+                     std::strncmp(g, "gfx1102", 7) == 0 || std::strncmp(g, "gfx1103", 7) == 0 ||
+                     std::strncmp(g, "gfx1150", 7) == 0 || std::strncmp(g, "gfx1151", 7) == 0 ||
+                     std::strncmp(g, "gfx1152", 7) == 0 || std::strncmp(g, "gfx1200", 7) == 0 ||
+                     std::strncmp(g, "gfx1201", 7) == 0);
+    cache[dev] = ok ? 1 : -1;
+    return ok;
+}
+#endif
+
 }  // namespace
 
 bool vhead_bitplane_supported() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    return strata::core::r9700_q4_active() || strata::core::kqp_r9700_active() || strata::core::kqp_strix_active();
+    return strata::core::r9700_q4_active() || strata::core::kqp_r9700_active() ||
+           strata::core::kqp_strix_active() || hip_vhead_wmma_arch_ok();
 #else
     return current_cc() >= 80;
 #endif

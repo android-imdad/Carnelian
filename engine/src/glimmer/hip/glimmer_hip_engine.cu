@@ -460,6 +460,9 @@ struct DeviceWorkspace {
     int32_t* d_prefill_slot_ids = nullptr; // [kMaxChunk] paged prefill slot ids
     int32_t* d_prefill_slot_pos = nullptr; // [kMaxChunk] paged prefill positions
     int32_t* d_batch_argmax = nullptr;   // [64] fixed decode argmax output
+    kernels::BatchSampleParam* d_bs_params = nullptr;  // [64] batched GPU sampler params
+    kernels::BatchSampleMeta* d_bs_meta = nullptr;     // [64] batched GPU sampler metadata
+    kernels::BatchSampleCand* d_bs_cands = nullptr;    // [64 * kBatchSampleCap] compact extracted candidates
 
     // Split-KV + TC16 Split-K scratch
     float* kv_part_o = nullptr;
@@ -539,7 +542,7 @@ private:
     std::vector<void*> ptrs_;
 };
 
-int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& opts, std::mt19937_64& rng) {
+int32_t sample_from_logits_u(const float* logits, int vocab, const SampleOptions& opts, double u_draw) {
     if (opts.temperature <= 0.0f) {
         int best = 0;
         float best_v = logits[0];
@@ -550,7 +553,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     }
     struct Cand { int id; float p; };
     std::vector<Cand> cands;
-    cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
+    cands.reserve(static_cast<size_t>(vocab));
 
     float max_l = logits[0];
     for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
@@ -592,14 +595,98 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 
     double final_sum = 0.0;
     for (const auto& c : cands) final_sum += c.p;
-    std::uniform_real_distribution<double> dist(0.0, final_sum);
-    const double r = dist(rng);
+    const double r = u_draw * final_sum;
     double acc = 0.0;
     for (const auto& c : cands) {
         acc += c.p;
         if (acc >= r) return c.id;
     }
     return cands.back().id;
+}
+
+int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& opts, std::mt19937_64& rng) {
+    if (opts.temperature <= 0.0f) return sample_from_logits_u(logits, vocab, opts, 0.0);
+    const double u_draw = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    return sample_from_logits_u(logits, vocab, opts, u_draw);
+}
+
+// Finishes sampling from GPU-extracted compact candidate list (bit-exact with sample_from_logits_u).
+// Returns true and writes out_tok on success; returns false if overflow/tail requires exact full-row fallback.
+bool sample_from_extracted(const kernels::BatchSampleMeta& meta,
+                           const kernels::BatchSampleCand* raw_cands,
+                           int vocab, const SampleOptions& opts, double u_draw,
+                           int32_t& out_tok) {
+    if (opts.temperature <= 0.0f) {
+        out_tok = meta.greedy_id;
+        return true;
+    }
+    if (meta.overflow != 0 || meta.count <= 0) return false;
+    struct Cand { int id; float p; };
+    std::vector<Cand> cands(static_cast<size_t>(meta.count));
+    for (int i = 0; i < meta.count; ++i) {
+        cands[static_cast<size_t>(i)] = {raw_cands[i].id, raw_cands[i].val};
+    }
+    const bool use_topk = (opts.top_k > 0 && opts.top_k < vocab);
+    if (use_topk) {
+        if (meta.count < opts.top_k) return false;
+        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
+        cands.resize(static_cast<size_t>(opts.top_k));
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+
+    double sum = 0.0;
+    if (use_topk) {
+        for (auto& c : cands) {
+            c.p = std::exp(c.p);
+            sum += c.p;
+        }
+    } else {
+        for (auto& c : cands) c.p = std::exp(c.p);
+        sum = meta.sum_all;
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return false;
+    const double inv_sum = 1.0 / sum;
+    for (auto& c : cands) c.p = static_cast<float>(c.p * inv_sum);
+
+    if (opts.min_p > 0.0f && !cands.empty()) {
+        const float thresh = opts.min_p * cands[0].p;
+        size_t keep = 1;
+        while (keep < cands.size() && cands[keep].p >= thresh) ++keep;
+        cands.resize(keep);
+    }
+    if (opts.top_p < 1.0f && !cands.empty()) {
+        double cum = 0.0;
+        size_t keep = 0;
+        bool reached = false;
+        for (; keep < cands.size(); ++keep) {
+            cum += cands[keep].p;
+            if (cum >= opts.top_p) { ++keep; reached = true; break; }
+        }
+        if (!use_topk && !reached) return false;
+        cands.resize(std::max<size_t>(1, keep));
+    }
+
+    double final_sum = 0.0;
+    const bool pure_softmax = (!use_topk && opts.min_p <= 0.0f && opts.top_p >= 1.0f);
+    if (pure_softmax) {
+        final_sum = meta.fsum_all;
+        if (!(final_sum > 0.0) || !std::isfinite(final_sum)) return false;
+    } else {
+        for (const auto& c : cands) final_sum += c.p;
+    }
+    const double r = u_draw * final_sum;
+    double acc = 0.0;
+    for (const auto& c : cands) {
+        acc += c.p;
+        if (acc >= r) {
+            out_tok = c.id;
+            return true;
+        }
+    }
+    if (pure_softmax) return false;  // Tail draw past cut_bin -> exact full-row fallback
+    out_tok = cands.back().id;
+    return true;
 }
 
 // Pre-scan GGUF tensor byte counts so plan_glimmer_placement() gets exact per-layer sizes before GPU upload.
@@ -748,6 +835,9 @@ struct GlimmerEngine::Impl {
     PinnedBuf<int32_t> h_slot_ids;
     PinnedBuf<int32_t> h_slot_pos;
     PinnedBuf<int32_t> h_batch_tokens;
+    PinnedBuf<kernels::BatchSampleParam> h_bs_params;
+    PinnedBuf<kernels::BatchSampleMeta> h_bs_meta;
+    PinnedBuf<kernels::BatchSampleCand> h_bs_cands;
     std::vector<int32_t> h_prefill_slot_ids;
     std::vector<int32_t> h_prefill_slot_pos;
 
@@ -2196,6 +2286,9 @@ struct GlimmerEngine::Impl {
         h_slot_ids.reset();
         h_slot_pos.reset();
         h_batch_tokens.reset();
+        h_bs_params.reset();
+        h_bs_meta.reset();
+        h_bs_cands.reset();
         h_df_cands.reset();
         h_df_cand_cnt.reset();
         h_df_gate.reset();
@@ -3514,6 +3607,83 @@ struct GlimmerEngine::Impl {
         return h_out_ids.get()[0];
     }
 
+    void ensure_batch_sample_bufs(int td) {
+        auto& w = ws[td];
+        if (!w.d_bs_params) {
+            w.d_bs_params = w.alloc<kernels::BatchSampleParam>(64);
+            w.d_bs_meta   = w.alloc<kernels::BatchSampleMeta>(64);
+            w.d_bs_cands  = w.alloc<kernels::BatchSampleCand>(64u * static_cast<size_t>(kernels::kBatchSampleCap));
+            rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
+        }
+        if (!h_bs_params.get()) {
+            h_bs_params.alloc(64);
+            h_bs_meta.alloc(64);
+            h_bs_cands.alloc(64u * static_cast<size_t>(kernels::kBatchSampleCap));
+        }
+    }
+
+    void sample_rows_gpu(int base_row, int n_rows,
+                         const SampleOptions* const* row_opts,
+                         std::mt19937_64* const* row_rngs,
+                         int32_t* out_tokens) {
+        const int td = model.num_gpus - 1;
+        auto& w = ws[td];
+        const int vocab = model.cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        ensure_batch_sample_bufs(td);
+
+        double u_draws[64];
+        for (int i = 0; i < n_rows; ++i) {
+            const SampleOptions& opts = *row_opts[i];
+            kernels::BatchSampleParam bp{};
+            if (opts.temperature <= 0.0f) {
+                bp.inv_temp = 0.0f;
+                u_draws[i] = 0.0;
+            } else {
+                bp.inv_temp = 1.0f / opts.temperature;
+                u_draws[i] = std::uniform_real_distribution<double>(0.0, 1.0)(*row_rngs[i]);
+            }
+            bp.top_k = opts.top_k;
+            bp.top_p = opts.top_p;
+            bp.min_p = opts.min_p;
+            bp.u_draw = u_draws[i];
+            h_bs_params.get()[i] = bp;
+        }
+
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_bs_params, h_bs_params.get(),
+            static_cast<size_t>(n_rows) * sizeof(kernels::BatchSampleParam),
+            cudaMemcpyHostToDevice, w.stream));
+        kernels::k_batch_sample_extract<<<static_cast<unsigned>(n_rows), 256, 0, w.stream>>>(
+            w.logits + static_cast<size_t>(base_row) * static_cast<size_t>(vocab),
+            w.d_bs_params, w.d_bs_meta, w.d_bs_cands, vocab);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            h_bs_meta.get(), w.d_bs_meta,
+            static_cast<size_t>(n_rows) * sizeof(kernels::BatchSampleMeta),
+            cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            h_bs_cands.get(), w.d_bs_cands,
+            static_cast<size_t>(n_rows) * static_cast<size_t>(kernels::kBatchSampleCap) * sizeof(kernels::BatchSampleCand),
+            cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+
+        for (int i = 0; i < n_rows; ++i) {
+            int32_t tok = 0;
+            const auto& meta = h_bs_meta.get()[i];
+            const auto* cands = h_bs_cands.get() + static_cast<size_t>(i) * static_cast<size_t>(kernels::kBatchSampleCap);
+            if (!sample_from_extracted(meta, cands, vocab, *row_opts[i], u_draws[i], tok)) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_logits.data(),
+                    w.logits + static_cast<size_t>(base_row + i) * static_cast<size_t>(vocab),
+                    static_cast<size_t>(vocab) * sizeof(float),
+                    cudaMemcpyDeviceToHost, w.stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                tok = sample_from_logits_u(h_logits.data(), vocab, *row_opts[i], u_draws[i]);
+            }
+            out_tokens[i] = tok;
+        }
+    }
+
     int32_t next_token(int row_idx, const SampleOptions& opts, std::mt19937_64& rng) {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
@@ -3536,13 +3706,11 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             return h_out_ids.get()[0];
         }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            h_logits.data(),
-            w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
-            static_cast<size_t>(model.cfg.vocab_size) * sizeof(float),
-            cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        return sample_from_logits(h_logits.data(), model.cfg.vocab_size, opts, rng);
+        const SampleOptions* op = &opts;
+        std::mt19937_64* rp = &rng;
+        int32_t tok = 0;
+        sample_rows_gpu(row_idx, 1, &op, &rp, &tok);
+        return tok;
     }
 
     std::vector<int32_t> verify_tokens_greedy(int count) {
@@ -4672,14 +4840,21 @@ struct GlimmerEngine::Impl {
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         } else {
+            const SampleOptions* row_opts[64];
+            std::mt19937_64* row_rngs[64];
+            bool prev_pen = false;
             for (int i = 0; i < B_run; ++i) {
                 const int s = step_slots[static_cast<size_t>(i)];
                 auto& st = batch_slots_state[static_cast<size_t>(s)];
                 if (st.opts.penalties_active()) {
+                    if (prev_pen) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
                     apply_penalties_gpu(i, 1, st.pen_hist, nullptr, st.opts);
+                    prev_pen = true;
                 }
-                h_batch_tokens.get()[i] = next_token(i, st.opts, st.rng);
+                row_opts[i] = &st.opts;
+                row_rngs[i] = &st.rng;
             }
+            sample_rows_gpu(0, B_run, row_opts, row_rngs, h_batch_tokens.get());
         }
 
         // 4. Advance slot state, emit BatchSlotStep, and defer-release finished slots.

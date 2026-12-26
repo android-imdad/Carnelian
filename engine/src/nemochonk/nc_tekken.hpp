@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <queue>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -44,10 +46,86 @@ struct TekkenTokenizer {
     static constexpr int ID_SETTINGS = 36;     // [MODEL_SETTINGS]
     static constexpr int ID_SETTINGS_END = 37; // [/MODEL_SETTINGS]
 
+    struct SvHash {
+        using is_transparent = void;
+        static inline uint64_t hash_sv(std::string_view sv) noexcept {
+            uint64_t h = 14695981039346656037ull;
+            for (unsigned char c : sv) {
+                h ^= (uint64_t)c;
+                h *= 1099511628211ull;
+            }
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdull;
+            h ^= h >> 33;
+            return h ? h : 1ull;
+        }
+        size_t operator()(std::string_view sv) const noexcept { return (size_t)hash_sv(sv); }
+        size_t operator()(const std::string& s) const noexcept { return (size_t)hash_sv(s); }
+    };
+    struct SvEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
+    struct FlatRankSlot {
+        uint64_t hash = 0;
+        int32_t tid = -1;
+    };
+
     std::vector<std::string> id_to_bytes;
     std::vector<bool> is_control;
-    std::unordered_map<std::string, int> bytes_to_rank;
+    std::unordered_map<std::string, int, SvHash, SvEq> bytes_to_rank;
     std::unordered_map<std::string, int> special_to_id;
+    std::vector<FlatRankSlot> flat_ranks_;
+    size_t flat_mask_ = 0;
+    std::array<int, 256> byte_rank_{};
+    bool fast_tables_ready_ = false;
+
+    void rebuild_fast_tables() {
+        byte_rank_.fill(INT_MAX);
+        flat_ranks_.clear();
+        flat_mask_ = 0;
+        fast_tables_ready_ = false;
+        if (bytes_to_rank.empty()) return;
+        size_t cap = 16;
+        while (cap < bytes_to_rank.size() * 2 + 16) cap <<= 1;
+        flat_ranks_.assign(cap, FlatRankSlot{});
+        flat_mask_ = cap - 1;
+        for (const auto& kv : bytes_to_rank) {
+            const int tid = num_special_tokens + kv.second;
+            if (tid < 0 || (size_t)tid >= id_to_bytes.size() || id_to_bytes[(size_t)tid] != kv.first) {
+                flat_ranks_.clear();
+                flat_mask_ = 0;
+                return;
+            }
+            if (kv.first.size() == 1) {
+                byte_rank_[(uint8_t)kv.first[0]] = kv.second;
+            }
+            const uint64_t h = SvHash::hash_sv(kv.first);
+            size_t idx = (size_t)h & flat_mask_;
+            while (flat_ranks_[idx].hash != 0) idx = (idx + 1) & flat_mask_;
+            flat_ranks_[idx] = {h, (int32_t)tid};
+        }
+        fast_tables_ready_ = true;
+    }
+
+    inline int find_rank(std::string_view sv) const noexcept {
+        if (fast_tables_ready_) {
+            if (sv.size() == 1) return byte_rank_[(uint8_t)sv[0]];
+            const uint64_t h = SvHash::hash_sv(sv);
+            size_t idx = (size_t)h & flat_mask_;
+            while (true) {
+                const FlatRankSlot& slot = flat_ranks_[idx];
+                if (slot.hash == 0) return INT_MAX;
+                if (slot.hash == h && id_to_bytes[(size_t)slot.tid] == sv) {
+                    return (int)slot.tid - num_special_tokens;
+                }
+                idx = (idx + 1) & flat_mask_;
+            }
+        }
+        auto it = bytes_to_rank.find(sv);
+        return it == bytes_to_rank.end() ? INT_MAX : it->second;
+    }
 
     static std::string json_escape_str(const std::string& in) {
         std::string out;
@@ -322,6 +400,7 @@ struct TekkenTokenizer {
             skip_ws(pos);
             if (pos < data.size() && data[pos] == ',') ++pos;
         }
+        rebuild_fast_tables();
         return !bytes_to_rank.empty();
     }
 
@@ -442,60 +521,138 @@ struct TekkenTokenizer {
         return i + 1;
     }
 
-    void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
-        if (piece.empty()) return;
-        auto direct = bytes_to_rank.find(piece);
-        if (direct != bytes_to_rank.end()) {
-            out.push_back(num_special_tokens + direct->second);
+    void bpe_encode_piece(std::string_view piece, std::vector<int>& out) const {
+        const size_t n = piece.size();
+        if (n == 0) return;
+        const int direct = find_rank(piece);
+        if (direct != INT_MAX) {
+            out.push_back(num_special_tokens + direct);
             return;
         }
-        struct Part { size_t start; size_t len; int rank; };
-        std::vector<Part> parts;
-        parts.reserve(piece.size() + 1);
-        for (size_t i = 0; i < piece.size(); ++i) {
-            parts.push_back({i, 1, INT_MAX});
+        if (n == 1) {
+            const int br = find_rank(piece);
+            out.push_back(br != INT_MAX ? (num_special_tokens + br) : ID_UNK);
+            return;
         }
-        auto pair_rank = [&](size_t idx) -> int {
-            if (idx + 1 >= parts.size()) return INT_MAX;
-            std::string merged = piece.substr(parts[idx].start, parts[idx].len + parts[idx + 1].len);
-            auto it = bytes_to_rank.find(merged);
-            return it == bytes_to_rank.end() ? INT_MAX : it->second;
-        };
-        for (size_t i = 0; i + 1 < parts.size(); ++i) parts[i].rank = pair_rank(i);
 
-        while (parts.size() > 1) {
-            int best_rank = INT_MAX;
-            size_t best_idx = 0;
-            for (size_t i = 0; i + 1 < parts.size(); ++i) {
-                if (parts[i].rank < best_rank) {
-                    best_rank = parts[i].rank;
-                    best_idx = i;
-                }
-            }
-            if (best_rank == INT_MAX) break;
-            parts[best_idx].len += parts[best_idx + 1].len;
-            parts.erase(parts.begin() + (ptrdiff_t)(best_idx + 1));
-            if (best_idx > 0) parts[best_idx - 1].rank = pair_rank(best_idx - 1);
-            parts[best_idx].rank = pair_rank(best_idx);
-        }
-        for (const auto& pt : parts) {
-            std::string sub = piece.substr(pt.start, pt.len);
-            auto it = bytes_to_rank.find(sub);
-            if (it != bytes_to_rank.end()) {
-                out.push_back(num_special_tokens + it->second);
+        auto emit_span = [&](std::string_view sub) {
+            const int r = find_rank(sub);
+            if (r != INT_MAX) {
+                out.push_back(num_special_tokens + r);
             } else {
                 for (unsigned char b : sub) {
-                    std::string sb(1, (char)b);
-                    auto bit = bytes_to_rank.find(sb);
-                    out.push_back(bit != bytes_to_rank.end() ? (num_special_tokens + bit->second) : ID_UNK);
+                    const char ch = (char)b;
+                    const int br = find_rank(std::string_view(&ch, 1));
+                    out.push_back(br != INT_MAX ? (num_special_tokens + br) : ID_UNK);
                 }
             }
+        };
+
+        // Fast zero-allocation stack path for typical word pieces (<= 32 bytes).
+        if (n <= 32) {
+            uint32_t p_start[32];
+            uint32_t p_len[32];
+            int p_rank[32];
+            size_t cnt = n;
+            for (size_t i = 0; i < n; ++i) {
+                p_start[i] = (uint32_t)i;
+                p_len[i] = 1u;
+                p_rank[i] = (i + 1 < n) ? find_rank(piece.substr(i, 2)) : INT_MAX;
+            }
+            while (cnt > 1) {
+                int best_rank = INT_MAX;
+                size_t best_idx = 0;
+                for (size_t i = 0; i + 1 < cnt; ++i) {
+                    if (p_rank[i] < best_rank) {
+                        best_rank = p_rank[i];
+                        best_idx = i;
+                    }
+                }
+                if (best_rank == INT_MAX) break;
+                p_len[best_idx] += p_len[best_idx + 1];
+                for (size_t i = best_idx + 1; i + 1 < cnt; ++i) {
+                    p_start[i] = p_start[i + 1];
+                    p_len[i] = p_len[i + 1];
+                    p_rank[i] = p_rank[i + 1];
+                }
+                --cnt;
+                if (best_idx > 0) {
+                    p_rank[best_idx - 1] = find_rank(piece.substr(p_start[best_idx - 1],
+                                                                  (size_t)p_len[best_idx - 1] + p_len[best_idx]));
+                }
+                p_rank[best_idx] = (best_idx + 1 < cnt)
+                    ? find_rank(piece.substr(p_start[best_idx], (size_t)p_len[best_idx] + p_len[best_idx + 1]))
+                    : INT_MAX;
+            }
+            for (size_t i = 0; i < cnt; ++i) {
+                emit_span(piece.substr(p_start[i], p_len[i]));
+            }
+            return;
         }
+
+        // O(L log L) doubly-linked list + min-heap keyed by (rank, leftmost byte pos).
+        // Strictly equivalent to repeated lowest-rank leftmost scan: a node's start byte
+        // never changes and its len strictly increases on every merge (or becomes 0 when absorbed),
+        // so (len[i] == c.len_i && j >= 0 && len[j] == c.len_j) is exact staleness detection.
+        std::vector<size_t> len(n, 1u);
+        std::vector<ptrdiff_t> nxt(n);
+        std::vector<ptrdiff_t> prv(n);
+        for (size_t i = 0; i < n; ++i) {
+            nxt[i] = (i + 1 < n) ? (ptrdiff_t)(i + 1) : -1;
+            prv[i] = (ptrdiff_t)i - 1;
+        }
+        struct Cand {
+            int rank;
+            size_t pos;
+            size_t len_i;
+            size_t len_j;
+            bool operator>(const Cand& o) const noexcept {
+                return rank != o.rank ? rank > o.rank : pos > o.pos;
+            }
+        };
+        std::vector<Cand> heap_buf;
+        heap_buf.reserve(n);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const int r = find_rank(piece.substr(i, 2));
+            if (r != INT_MAX) heap_buf.push_back({r, i, 1u, 1u});
+        }
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq(
+            std::greater<Cand>{}, std::move(heap_buf));
+
+        while (!pq.empty()) {
+            const Cand c = pq.top();
+            pq.pop();
+            const size_t i = c.pos;
+            const ptrdiff_t j = nxt[i];
+            if (len[i] != c.len_i || j < 0 || len[(size_t)j] != c.len_j) continue;
+            len[i] += len[(size_t)j];
+            len[(size_t)j] = 0;
+            const ptrdiff_t k = nxt[(size_t)j];
+            nxt[i] = k;
+            if (k >= 0) {
+                prv[(size_t)k] = (ptrdiff_t)i;
+                const int r = find_rank(piece.substr(i, len[i] + len[(size_t)k]));
+                if (r != INT_MAX) pq.push({r, i, len[i], len[(size_t)k]});
+            }
+            const ptrdiff_t p = prv[i];
+            if (p >= 0) {
+                const int r = find_rank(piece.substr((size_t)p, len[(size_t)p] + len[i]));
+                if (r != INT_MAX) pq.push({r, (size_t)p, len[(size_t)p], len[i]});
+            }
+        }
+        for (ptrdiff_t i = 0; i >= 0; i = nxt[(size_t)i]) {
+            if (len[(size_t)i] > 0) emit_span(piece.substr((size_t)i, len[(size_t)i]));
+        }
+    }
+
+    void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
+        bpe_encode_piece(std::string_view(piece), out);
     }
 
     std::vector<int> encode_plain(const std::string& text) const {
         std::vector<int> out;
         if (text.empty()) return out;
+        out.reserve(text.size() / 3 + 16);
         std::vector<uint32_t> cps;
         std::vector<size_t> byte_offs;
         decode_utf8_codepoints(text, cps, byte_offs);
@@ -506,7 +663,7 @@ struct TekkenTokenizer {
             if (next_i <= i) next_i = i + 1;
             size_t b0 = byte_offs[i];
             size_t b1 = byte_offs[next_i];
-            bpe_encode_piece(text.substr(b0, b1 - b0), out);
+            bpe_encode_piece(std::string_view(text.data() + b0, b1 - b0), out);
             i = next_i;
         }
         return out;
@@ -740,6 +897,7 @@ struct TekkenTokenizer {
                 if (rank >= 0) bytes_to_rank[dec] = rank;
             }
         }
+        rebuild_fast_tables();
         return true;
     }
 
