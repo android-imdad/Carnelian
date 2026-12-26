@@ -3,10 +3,6 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-nemochonk-ultra-card.svg" alt="NemoChonk-Nano-95B-A7B-Ultra on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact quality card" width="100%" />
-</p>
-
-<p align="center">
   <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
 </p>
 
@@ -27,10 +23,21 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.9`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + bit-exact Wave32 prefill), **NemoChonk-Nano-95B-A7B-Ultra** (`strata-nemochonk` + **DMTP-5** + Linux sysfs external-VRAM auto-deduction), **Hy4.1-Flash** (`strata-hy4`), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
+> **Carnelian** (`2026.12.10`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding, **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + bit-exact Wave32 prefill), **NemoChonk-Nano-95B-A7B** (`Ultra` & `GSQ-RCO-IQ3_S` via `strata-nemochonk` + **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + Linux RDNA3 `auto`-VRAM reserve), **Hy4.1-Flash** (`strata-hy4`), **stackable PEFT & GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs.
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.9</b> — Upstream Strata v0.2.43 sync (engine 0.1.95), Muse-Glimmer gfx1100 prefill kernels &amp; 3-pass CVF hardening</summary>
+<summary><b>What's New in Carnelian 2026.12.10</b> — NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S bit-exact HIP kernels &amp; Linux RDNA3 auto-VRAM reserve</summary>
+
+- **`2026.12.10` (26 Dec 2026) — `NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S` bit-exact `gfx1100` HIP kernels &amp; Linux RDNA3 `auto`-VRAM reserve (`92d8abfcd`, `05501acec`):**
+  - **Bit-exact HIP IQ, BF16 &amp; wide-step optimizations (`0` VGPR spills across all modified kernels; `1,600 / 1,600` greedy tokens identical to stock across `prompts_chat8`, `8/8` `spec2` identical):**
+    - `ncx_hip_iq.cuh`: Wave32 half-wave `load_iq_ifrag` split (`hh=0/1` + `__shfl_xor_sync(..., 16)`), 3-bucket `NT_M ∈ {1,2,4}` + `RPT` (`0` W2 WMMA private-stack spills), superblock header hoisting, aligned `uint2`/`uint16` loads + `Q4_K` `sa` hoist, 1-barrier full-K LDS activation staging (`k_gemv_iq_fullk_hip` &amp; `k_gdp_in_iq6_fullk_hip`), and LDS LUT caching for `iq3s_grid` / `iq3xxs_grid` across expert `W1`/`W2` decode and WMMA prefill.
+    - `ncx_kernels.{hpp,cu}` &amp; `ncx_main.cu`: enabled fused 6-way HIP GDP `w_in` (`NCX_HIP_IQ6`, collapsing 192–224 launches to 32) and `prebaked` `use_wstep` for GGUF (`ws_div_add` preserving single-`fdiv` + `fadd` parity across `NREADS==2` on AMDGPU), plus `Spec2::measured()` EMA outlier clamping in `ncx_spec2.inc`.
+    - `nc_kernels.{cuh,cu}` &amp; `nc_trunk_fused.inc`: bit-exact fused multi-output BF16 GEMVs (`nc_bf16_gate_down`, `22` VGPRs; `nc_bf16_linear_multi`, `24` VGPRs) and `M=1..8` `nc_rmsnorm_up_fused_m` (`29–59` VGPRs for `M=1..4`, `rnu_exact_div_add`), backed by permanent `test_bf16_fused_bit_exact` (`byte_diff=(0,0,0)`) in `nc_unit_test.cpp`.
+  - **Linux RDNA3 `auto`-VRAM reserve fix (`ncx_main.cu`):** added a `1.05 GiB` Linux discrete HIP `auto`-VRAM reserve floor (`>= 16 GiB` cards; `0.65 GiB` below; `NCX_HIP_RESERVE_MIB` overrideable; never alters explicit `--vram-gib` or `--vram-reserve-mib`) to keep `amdgpu` TTM out of PCIe GTT spill during post-READY `rocBLAS`/`hipBLASLt` + GGUF scratch allocation.
+  - **Qualified RX 7900 XTX (`gfx1100`, ROCm 10.2, `n=3` paired interleaved @ `--vram-gib 22.5 --ram-gib 26.0 --ctx 32768`, `0` SSD reads, `0.09G` GTT):**
+    - **Built-in bit-exact defaults:** `spec2` plain `86.2 → 108.2 tok/s` (**`+25.5%`**), DMTP-5 `140.4 → 164.0 tok/s` (**`+16.8%`**, `8/8` id; live `auto` VRAM **`164.6 tok/s`**), `bench` `pp4k` `1,780 → 1,906 tok/s` (**`+7.1%`**), `pp16k` `1,857 → 2,022 tok/s` (**`+8.8%`**), `decode 200` `88.14 → 112.42 tok/s` (**`+27.5%`**; live `auto` VRAM **`1,898 / 2,010 / 112.28 tok/s`**).
+    - **Opt-in prefill stack** (`NCX_HIP_GDP_WY=1 NCX_HIP_WY_FUSE=1 NCX_HIP_MQA_WMMA=1 NCX_PP_CHUNK=8192`): `pp4k` **`2,441 tok/s`** (`+37.1%`), `pp16k` **`2,841 tok/s`** (`+53.0%`; live `auto` VRAM **`2,907 tok/s`**), `spec2` **`165.7 tok/s`**, `decode 200` **`113.37 tok/s`**.
+    - **32K needle retrieval gate (`29,648` tokens inside `--ctx 32768`, passkey at ~15K depth):** exact recall PASS on stock, bit-exact default (`auto` VRAM, **100% bit-exact with stock**), and opt-in stack (`2,824 tok/s`, `0` swap delta).
 
 - **`2026.12.9` (26 Dec 2026) — Upstream Strata `v0.2.43` sync (engine `0.1.95`), `strata-glimmer` `gfx1100` prefill kernels, and 3-pass adversarial CVF hardening:**
   - **Muse-Glimmer `gfx1100` prefill kernels committed (`7228caa29`):** landed the bit-exact `128×256` / `128×128` Wave32 BF16 WMMA GEMMs, `256 MiB` tile dequant panel, vectorized SWA/global FA2, and `chunk=4096` planner (0 VGPR spills across `gfx1031;gfx1100;gfx1151;gfx1201`).
