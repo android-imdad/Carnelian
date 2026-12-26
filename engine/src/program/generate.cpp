@@ -11497,6 +11497,7 @@ int main(int argc, char** argv) {
     // note in `pinned.cu`.
     strata::core::FileExpertSource src;
     bool io_pf_by_default = false;   // the Linux file-tier defaults turned io prefetch on (no STRATA_IO_PREFETCH given)
+    WarmJoin local_warm_join;        // join g_warm_thr before main() unwinds local GPU objects and HIP runtime static destructors
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
         int dev = 0;
@@ -12191,9 +12192,9 @@ int main(int argc, char** argv) {
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
     int64_t post_cache_non_pf_b = 0;  // mtp_bind + late_alloc_b (non-prefill post-cache needs)
     bool pf_alias_nb_ring_set = false;
+    // Ensure background GEMM library warm-up finished before expert-cache allocation / VRAM probing (also when --expert-cache N >= 0).
+    if (g_warm_thr.joinable()) g_warm_thr.join();
     if (o.expert_cache < 0) {
-        // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
-        if (g_warm_thr.joinable()) g_warm_thr.join();
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
         if (free_b == 0 && o.prefill_head_alias) {
