@@ -959,22 +959,23 @@ bool hip_vhead_wmma_arch_ok() {
         (void) hipGetLastError();
         return false;
     }
-    static int cache[64] = {};
-    if (cache[dev] != 0) return cache[dev] == 1;
+    static std::atomic<int> cache[64]{};
+    const int cached = cache[dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached == 1;
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
         (void) hipGetLastError();
-        cache[dev] = -1;
         return false;
     }
     const char* g = prop.gcnArchName;
-    const bool ok = g != nullptr &&
-                    (std::strncmp(g, "gfx1100", 7) == 0 || std::strncmp(g, "gfx1101", 7) == 0 ||
-                     std::strncmp(g, "gfx1102", 7) == 0 || std::strncmp(g, "gfx1103", 7) == 0 ||
-                     std::strncmp(g, "gfx1150", 7) == 0 || std::strncmp(g, "gfx1151", 7) == 0 ||
-                     std::strncmp(g, "gfx1152", 7) == 0 || std::strncmp(g, "gfx1200", 7) == 0 ||
-                     std::strncmp(g, "gfx1201", 7) == 0);
-    cache[dev] = ok ? 1 : -1;
+    auto is_arch = [](const char* name, const char* pat) -> bool {
+        return name != nullptr && std::strncmp(name, pat, 7) == 0 &&
+               (name[7] == '\0' || name[7] == ':' || name[7] == '-');
+    };
+    const bool ok = is_arch(g, "gfx1100") || is_arch(g, "gfx1101") || is_arch(g, "gfx1102") ||
+                    is_arch(g, "gfx1103") || is_arch(g, "gfx1150") || is_arch(g, "gfx1151") ||
+                    is_arch(g, "gfx1152") || is_arch(g, "gfx1200") || is_arch(g, "gfx1201");
+    cache[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
     return ok;
 }
 #endif

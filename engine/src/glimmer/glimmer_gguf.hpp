@@ -266,8 +266,16 @@ public:
             if (p != MAP_FAILED) {
                 data_ = static_cast<const uint8_t*>(p);
                 mapped_ = true;
+#ifdef MADV_SEQUENTIAL
+                (void)::madvise(p, static_cast<size_t>(size_), MADV_SEQUENTIAL);
+#endif
             }
         }
+#ifdef POSIX_FADV_SEQUENTIAL
+        if (!mapped_ && size_ > 0) {
+            (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+        }
+#endif
         return true;
 #endif
     }

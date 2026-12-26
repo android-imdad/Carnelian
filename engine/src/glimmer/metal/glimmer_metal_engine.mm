@@ -3266,6 +3266,10 @@ void GlimmerEngine::batch_cancel(int slot) {
     }
 }
 
+void GlimmerEngine::set_batch_prefill_yield(std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> cb) {
+    (void)cb;
+}
+
 int GlimmerEngine::batch_active_count() const {
     return impl_->active_slot_count();
 }

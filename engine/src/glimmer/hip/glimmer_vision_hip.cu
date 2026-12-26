@@ -136,7 +136,9 @@ __global__ void __launch_bounds__(256) bf16_gemm_tiled(
 
 // One ViT encoder layer's bidirectional multi-head self-attention (single-pass online softmax):
 // 8-lane sub-group owns one (head, query), splitting head_dim <= 128 across 8 lanes x 16 elems.
-__global__ void __launch_bounds__(256) attn_heads_kernel(
+// Cooperatively tiles TILE_K=16 K/V rows per head into LDS (16 KiB, coalesced global bursts,
+// 32x fewer global K/V reads) while keeping identical per-key accumulation order (0 bit diffs).
+__global__ void __launch_bounds__(256, 2) attn_heads_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K,
     const float* __restrict__ V,
@@ -144,9 +146,13 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
     int P, int H, int D, float scale) {
     constexpr int LQ = 8;
     constexpr int E = 16;
-    const int lane = static_cast<int>(threadIdx.x) & (LQ - 1);
-    const int t = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / LQ) +
-                  (static_cast<int>(threadIdx.x) / LQ);
+    constexpr int TILE_K = 16;
+    __shared__ float sk[TILE_K][128];
+    __shared__ float sv[TILE_K][128];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & (LQ - 1);
+    const int t = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / LQ) + (tid / LQ);
     const bool active = (t < P);
     const int tt = active ? t : 0;
     const int d0 = static_cast<int>(blockIdx.y) * D;
@@ -156,39 +162,56 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
     float o[E];
 #pragma unroll
     for (int i = 0; i < E; ++i) {
-        q[i] = (lane + LQ * i < D) ? qp[lane + LQ * i] : 0.f;
+        const int idx = lane + LQ * i;
+        q[i] = (idx < D) ? qp[idx] : 0.f;
         o[i] = 0.f;
     }
 
-    auto dot = [&](const float* row) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) s = fmaf(q[i], row[lane + LQ * i], s);
-        }
-#pragma unroll
-        for (int off = LQ / 2; off > 0; off >>= 1) {
-            s += __shfl_xor(s, off, LQ);
-        }
-        return s * scale;
-    };
-
+    const int c_lane = tid & 31;
+    const int r_base = tid >> 5; // 0..7
     float mx = -3.402823466e+38f;
     float sum = 0.f;
-    for (int s = 0; s < P; ++s) {
-        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
-        const float mx_new = fmaxf(mx, d);
-        const float alpha = (mx > -1e30f) ? expf(mx - mx_new) : 0.f;
-        const float w = expf(d - mx_new);
-        sum = sum * alpha + w;
-        const float* row = V + static_cast<size_t>(s) * static_cast<size_t>(H) + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) {
-                o[i] = fmaf(w, row[lane + LQ * i], o[i] * alpha);
+    for (int s0 = 0; s0 < P; s0 += TILE_K) {
+        const int cnt = (s0 + TILE_K <= P) ? TILE_K : (P - s0);
+#pragma unroll 1
+        for (int r = r_base; r < cnt; r += 8) {
+            const size_t row_off = static_cast<size_t>(s0 + r) * static_cast<size_t>(H) + d0;
+            const float* kr = K + row_off;
+            const float* vr = V + row_off;
+#pragma unroll 1
+            for (int c = c_lane; c < D; c += 32) {
+                sk[r][c] = kr[c];
+                sv[r][c] = vr[c];
             }
         }
-        mx = mx_new;
+        __syncthreads();
+
+        for (int ks = 0; ks < cnt; ++ks) {
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const int idx = lane + LQ * i;
+                if (idx < D) s = fmaf(q[i], sk[ks][idx], s);
+            }
+#pragma unroll
+            for (int off = LQ / 2; off > 0; off >>= 1) {
+                s += __shfl_xor(s, off, LQ);
+            }
+            const float d = s * scale;
+            const float mx_new = fmaxf(mx, d);
+            const float alpha = (mx > -1e30f) ? expf(mx - mx_new) : 0.f;
+            const float w = expf(d - mx_new);
+            sum = sum * alpha + w;
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const int idx = lane + LQ * i;
+                if (idx < D) {
+                    o[i] = fmaf(w, sv[ks][idx], o[i] * alpha);
+                }
+            }
+            mx = mx_new;
+        }
+        __syncthreads();
     }
 
     const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
@@ -196,7 +219,8 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
         float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
 #pragma unroll
         for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i] * inv;
+            const int idx = lane + LQ * i;
+            if (idx < D) op[idx] = o[i] * inv;
         }
     }
 }

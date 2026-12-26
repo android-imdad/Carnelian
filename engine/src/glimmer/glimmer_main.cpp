@@ -94,6 +94,24 @@ public:
         q_.pop_front();
         return true;
     }
+    // Extract queued BYIELD, STOP, and BSTOP lines anywhere in q_ without disturbing other commands
+    // (prevents BSTOP from head-of-line blocking STOP or starving during long BGEN prefills).
+    void poll_batch_controls(bool& out_stop, std::vector<std::string>& out_bstops) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto it = q_.begin(); it != q_.end(); ) {
+            if (is_byield_command(*it)) {
+                it = q_.erase(it);
+            } else if (*it == "STOP") {
+                out_stop = true;
+                it = q_.erase(it);
+            } else if (it->rfind("BSTOP ", 0) == 0) {
+                out_bstops.push_back(std::move(*it));
+                it = q_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
 private:
     void read() {
@@ -374,33 +392,44 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         st = ServeBatchSlot{};
     };
 
+    auto run_one_batch_step = [&]() -> bool {
+        std::vector<BatchSlotStep> steps;
+        const bool stepped = engine.batch_step(steps);
+        for (const auto& step : steps) {
+            if (step.slot < 0 || step.slot >= n_slots) continue;
+            auto& st = slots[static_cast<size_t>(step.slot)];
+            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+            st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
+            const bool is_eos = !st.ignore_eos &&
+                                (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+            if (step.finished || is_eos) {
+                const char* reason = is_eos ? "stop"
+                                   : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                if (!step.finished && is_eos) {
+                    engine.batch_cancel(step.slot);
+                }
+                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
+                std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
+                st = ServeBatchSlot{};
+            }
+        }
+        if (!steps.empty()) std::fflush(stdout);
+        return stepped;
+    };
+
+    int prefill_yield_steps = 1;
+    if (const char* ys = std::getenv("GLIMMER_PREFILL_YIELD_STEPS")) {
+        const int v = std::atoi(ys);
+        if (v >= 0 && v <= 16) prefill_yield_steps = v;
+    }
+
     while (true) {
         const bool batch_busy = (engine.batch_active_count() > 0);
         bool have_line = false;
         if (batch_busy) {
             have_line = in->try_next(line, eof_seen);
             if (!have_line) {
-                std::vector<BatchSlotStep> steps;
-                const bool stepped = engine.batch_step(steps);
-                for (const auto& step : steps) {
-                    if (step.slot < 0 || step.slot >= n_slots) continue;
-                    auto& st = slots[static_cast<size_t>(step.slot)];
-                    std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                    st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
-                    const bool is_eos = !st.ignore_eos &&
-                                        (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                    if (step.finished || is_eos) {
-                        const char* reason = is_eos ? "stop"
-                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                        if (!step.finished && is_eos) {
-                            engine.batch_cancel(step.slot);
-                        }
-                        const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
-                        std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                        st = ServeBatchSlot{};
-                    }
-                }
-                if (!steps.empty()) std::fflush(stdout);
+                const bool stepped = run_one_batch_step();
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
@@ -423,9 +452,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             return 0;
         }
         if (line == "STOP") {
-            for (int s = 0; s < n_slots; ++s) {
-                if (slots[static_cast<size_t>(s)].active) cancel_slot(s, "cancel");
-            }
+            // STOP cancels only an in-flight control-line request (solo GEN or admitting BGEN),
+            // never already-admitted decoding batch slots (which use BSTOP <slot>; QUIT cancels all).
             continue;
         }
         if (is_byield_command(line)) {
@@ -476,13 +504,72 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                bool bgen_cancelled = false;
+                const auto t_bgen_start = std::chrono::steady_clock::now();
+                auto drain_bgen_controls = [&]() {
+                    bool stop_seen = false;
+                    std::vector<std::string> bstops;
+                    in->poll_batch_controls(stop_seen, bstops);
+                    if (stop_seen) bgen_cancelled = true;
+                    for (const auto& bl : bstops) {
+                        int bslot = -1;
+                        std::string bperr;
+                        if (!parse_bstop_command(bl, bslot, bperr) || bslot >= n_slots) {
+                            std::printf("ERR BSTOP requires valid <slot>\n");
+                            std::fflush(stdout);
+                            continue;
+                        }
+                        if (bslot == bg.slot) {
+                            bgen_cancelled = true;
+                        } else {
+                            cancel_slot(bslot, "cancel");
+                        }
+                    }
+                };
+                struct YieldGuard {
+                    GlimmerEngine& eng;
+                    ~YieldGuard() { eng.set_batch_prefill_yield(nullptr); }
+                } yield_guard{engine};
+                engine.set_batch_prefill_yield([&](int pp_done, int pp_total, int pp_reused,
+                                                   const std::function<void()>& sync_stream) -> bool {
+                    drain_bgen_controls();
+                    if (bgen_cancelled) return false;
+                    bool did_step = false;
+                    for (int y = 0; y < prefill_yield_steps && engine.batch_active_count() > 0; ++y) {
+                        if (!run_one_batch_step()) break;
+                        did_step = true;
+                    }
+                    if (!did_step && sync_stream) sync_stream();
+                    const double ems = elapsed_ms_since(t_bgen_start);
+                    const int worked = std::max(0, pp_done - pp_reused);
+                    const double tps = (ems > 0.0) ? (worked * 1000.0 / ems) : 0.0;
+                    emit_pp(pp_done, pp_total, ems, tps);
+                    std::fflush(stdout);
+                    return true;
+                });
                 const bool admitted = engine.batch_admit(
                     bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
                     first_tok, done, prompt_ms, reused, berr);
                 if (!admitted) {
+                    if (bgen_cancelled) {
+                        emit_done8(0, r.ids.size(), elapsed_ms_since(t_bgen_start), 0.0, "cancel", 0, 0, reused);
+                        std::printf("BADM %d 0\n", bg.slot);
+                        std::fflush(stdout);
+                        continue;
+                    }
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
                     std::fprintf(stderr, "[glimmer] BGEN slot %d rejected: %s\n", bg.slot, msg.c_str());
                     std::printf("ERR BGEN: %s\n", msg.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                // Check for a late STOP / BSTOP <bg.slot> that arrived during the final chunk or T=1 step.
+                drain_bgen_controls();
+                if (bgen_cancelled) {
+                    if (!done) engine.batch_cancel(bg.slot);
+                    emit_done8(0, r.ids.size(), elapsed_ms_since(t_bgen_start), 0.0, "cancel", 0, 0, reused);
+                    std::printf("BADM %d 0\n", bg.slot);
+                    slots[static_cast<size_t>(bg.slot)] = ServeBatchSlot{};
                     std::fflush(stdout);
                     continue;
                 }

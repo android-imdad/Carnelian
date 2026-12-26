@@ -50,7 +50,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
     if (bitplane_ != nullptr) return true;
     if (host_ != nullptr || weights_ == nullptr) return false;
     if (!(type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14)) return false;
-    if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) return false;
+    if (type_ == 14 && q6_packed_) return false;
     const char* env_vh = std::getenv("STRATA_VHEAD_BITPLANE");
     if (env_vh != nullptr && env_vh[0] == '0') return false;
     if (!strata::kernels::vhead_bitplane_supported()) return false;
@@ -122,6 +122,7 @@ void NativeHead::unload() {
     bytes_ = 0;
     n_in_ = n_out_ = 0;
     type_ = -1;
+    q6_packed_ = false;
     device_ = -1;
 }
 
@@ -289,14 +290,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        bool q6_packed_ok = false;
+        q6_packed_ = false;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            q6_packed_ok = strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            q6_packed_ = strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
             strata::kernels::vhead_bitplane_enabled() &&
-            !(type_ == 14 && q6_packed_ok && !strata::core::kqp_amd_active())) {
+            !(type_ == 14 && q6_packed_ && !strata::core::kqp_amd_active())) {
 #ifdef STRATA_RTX30_CUDA
             (void) ensure_bitplane(1536ull << 20);
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -321,7 +322,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             mf::instance().path("head", "output.weight", true,
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::gguf_type_name((uint32_t) type_) +
-                                    (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
+                                    (type_ == 14 && q6_packed_ ? ", repacked (STRATA_Q6_PACKED)" : "") +
                                     (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")) ? ", repacked (STRATA_Q8_SM60)" : ""));
         }
         return true;
@@ -332,7 +333,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && q6_packed_) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;

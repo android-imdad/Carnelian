@@ -213,6 +213,11 @@ public:
     // Cancel and release an active slot cleanly (deferred page release post-sync).
     void batch_cancel(int slot);
 
+    // Optional callback invoked between paged prefill chunks inside batch_admit() so active decode slots
+    // can be interleaved and PP progress / cancellation can be handled. Return true to continue, false to abort.
+    // Call `sync_stream()` before emitting PP timing if the callback does not invoke batch_step().
+    void set_batch_prefill_yield(std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> cb);
+
     // Number of currently active batch slots.
     int batch_active_count() const;
 

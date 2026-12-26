@@ -4774,9 +4774,9 @@ __device__ __forceinline__ double bs_warp_sum_f64(double v) {
     return v;
 }
 
-// Bit-exact GPU batched sampling pre-extractor (Grid: B_run, Block: 256).
+// Fast GPU batched sampling pre-extractor (Grid: B_run, Block: 256).
 // Eliminates B_run x full-vocab D2H copies, B_run stream syncs, and B_run x O(V log V) CPU sorts
-// while preserving exact sample_from_logits semantics (overflow falls back cleanly to full-row CPU).
+// while preserving sample_from_logits semantics (overflow falls back cleanly to full-row CPU).
 __global__ void __launch_bounds__(256) k_batch_sample_extract(
     const float* __restrict__ logits,
     const BatchSampleParam* __restrict__ params,
@@ -4801,10 +4801,10 @@ __global__ void __launch_bounds__(256) k_batch_sample_extract(
     __shared__ float s_max_l;
     __shared__ double s_sum_all;
 
-    // Pass 1: exact row max + lowest-index argmax (coalesced float4)
+    // Pass 1: exact row max + lowest-index argmax (coalesced float4 when 16-byte aligned)
     float best_v = -INFINITY;
     int32_t best_i = vocab;
-    const int v4 = vocab >> 2;
+    const int v4 = ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0u) ? (vocab >> 2) : 0;
     const float4* lr4 = reinterpret_cast<const float4*>(lr);
     for (int i4 = tid; i4 < v4; i4 += 256) {
         const float4 q = lr4[i4];
@@ -4833,7 +4833,7 @@ __global__ void __launch_bounds__(256) k_batch_sample_extract(
             if (s_val[w] > fv || (s_val[w] == fv && s_idx[w] < fi)) { fv = s_val[w]; fi = s_idx[w]; }
         }
         s_max_l = fv;
-        s_overflow = (!isfinite(fv) || fi >= vocab) ? 1 : 0;
+        s_overflow = (!isfinite(fv) || fi >= vocab || !isfinite(p.inv_temp)) ? 1 : 0;
         s_out_cnt = 0;
         if (p.inv_temp <= 0.0f) {
             BatchSampleMeta m{};
@@ -4872,13 +4872,14 @@ __global__ void __launch_bounds__(256) k_batch_sample_extract(
     double local_sum = 0.0;
     int32_t local_nan = 0;
     auto bin_of = [](float x) -> int {
-        if (x >= 0.0f) return 0;
+        if (!(x < 0.0f)) return 0;
         if (x <= -25.4f) return 255;
         return static_cast<int>(-x * 10.0f);
     };
     auto accum_p2 = [&](float v) {
         if (isnan(v)) { local_nan = 1; return; }
         const float x = (v - max_l) * inv_t;
+        if (isnan(x)) { local_nan = 1; return; }
         const float e = expf(x);
         local_sum += static_cast<double>(e);
         const int b = bin_of(x);

@@ -2988,6 +2988,12 @@ class IncrementalPrompts(unittest.TestCase):
         self.assertEqual(self.lazy_service(["--parallel", "16"]).prompts.keep, 32)
         self.assertEqual(self.lazy_service(["--batch", "64"]).prompts.keep, 128)
         self.assertEqual(self.lazy_service(["--parallel", "16", "--conversation-cache-slots", "40"]).prompts.keep, 40)
+        # Edge cases: explicit > auto cap preserved, auto cap at 128, =form, last-flag-wins, INFO slots not doubled
+        self.assertEqual(self.lazy_service(["--parallel", "16", "--conversation-cache-slots=300"]).prompts.keep, 300)
+        self.assertEqual(self.lazy_service(["--parallel=200"]).prompts.keep, 128)
+        self.assertEqual(self.lazy_service(["--parallel", "16", "--parallel", "1"]).prompts.keep, 4)
+        self.assertEqual(self.lazy_service(["--parallel", "1"]).prompts.keep, 4)
+        self.assertEqual(self.lazy_service([], slots=8).prompts.keep, 4)
 
     def test_without_a_slot_setting_four_prompts_are_kept(self):
         svc = self.service()

@@ -1461,6 +1461,9 @@ struct GlimmerEngine::Impl {
     int n_global_layers = 0;
     std::vector<int> global_layer_idx; // [n_layers] -> 0..n_global_layers-1 or -1 for SWA
     int batch_prefill_chunk = 256;
+    int batch_prefill_yield_tokens = 256;
+    int admitting_slot = -1;
+    std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> batch_prefill_yield_cb;
     int batch_swa_cap = 2304;
     int max_pages_per_slot = 0;
     int64_t total_phys_pages = 0;
@@ -2217,6 +2220,12 @@ struct GlimmerEngine::Impl {
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
             batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
+            if (const char* yt = std::getenv("GLIMMER_PREFILL_YIELD_TOKENS")) {
+                const int v = std::atoi(yt);
+                batch_prefill_yield_tokens = (v <= 0) ? 0 : v;
+            } else {
+                batch_prefill_yield_tokens = 256;
+            }
             const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
                                             ? std::max(batch_prefill_chunk, 2048)
                                             : batch_prefill_chunk;
@@ -7119,7 +7128,7 @@ struct GlimmerEngine::Impl {
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
             if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+                !batch_slots_state[0].active && admitting_slot != 0 && kv_pool.active_pages[0] > 0) {
                 // Reclaim idle cached solo slot-0 pages so batch admission never OOMs (#11186).
                 release_solo_paged_slot0();
                 invalidate_cache();
@@ -7696,21 +7705,48 @@ struct GlimmerEngine::Impl {
 
         const bool pen_on = opts.penalties_active();
         const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+        struct AdmitSlotGuard {
+            Impl& self;
+            int slot;
+            bool committed = false;
+            AdmitSlotGuard(Impl& s, int sl) : self(s), slot(sl) { self.admitting_slot = sl; }
+            void disarm() noexcept { committed = true; }
+            ~AdmitSlotGuard() noexcept {
+                self.admitting_slot = -1;
+                if (!committed) {
+                    self.kv_pool.release_from(slot, 0, self.batch_fence);
+                    (void)cudaSetDevice(0);
+                    (void)cudaStreamSynchronize(self.ws[0].stream);
+                    self.kv_pool.complete_release(self.batch_fence);
+                    auto& sst = self.batch_slots_state[static_cast<size_t>(slot)];
+                    sst.all_tokens.clear();
+                    sst.pos = 0;
+                    sst.swa_oldest = 0;
+                    sst.active = false;
+                }
+            }
+        } admit_guard(*this, slot);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        int since_yield = 0;
+        auto sync_prefill_stream = [&]() {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        };
         for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
-                kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-                kv_pool.complete_release(batch_fence);
-                st.all_tokens.clear();
-                st.pos = 0;
-                st.swa_oldest = 0;
-                st.active = false;
                 return false;
+            }
+            since_yield += chunk;
+            if (batch_prefill_yield_cb && batch_prefill_yield_tokens > 0 &&
+                (off + chunk < prefix_end) && since_yield >= batch_prefill_yield_tokens) {
+                since_yield = 0;
+                if (!batch_prefill_yield_cb(off + chunk, n_prompt, reused, sync_prefill_stream)) {
+                    out_err = "cancelled";
+                    return false;
+                }
             }
         }
         {
@@ -7763,6 +7799,7 @@ struct GlimmerEngine::Impl {
             st.last_token = tok;
             st.decode_start_s = now_sec();
             st.all_tokens.push_back(tok);
+            admit_guard.disarm();
         } else {
             st.active = false;
             kv_pool.release_from(slot, 0, batch_fence);
@@ -7770,6 +7807,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
+            admit_guard.disarm();
         }
         return true;
     }
@@ -9230,6 +9268,10 @@ bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {
 
 void GlimmerEngine::batch_cancel(int slot) {
     impl_->batch_cancel_impl(slot);
+}
+
+void GlimmerEngine::set_batch_prefill_yield(std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> cb) {
+    impl_->batch_prefill_yield_cb = std::move(cb);
 }
 
 int GlimmerEngine::batch_active_count() const {

@@ -155,7 +155,7 @@ void block_avx512(const Mat& m, const Act* const* a, int nt, int b, float* const
                     }
                 } else {
                     const __m512i s2 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m2, tp + 128), bswap);
-                    const __m512i s3 = _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m3, tp + 192), bswap);
+                    const __m512i s3 = m3 ? _mm512_shuffle_epi8(_mm512_maskz_loadu_epi8(m3, tp + 192), bswap) : _mm512_setzero_si512();
                     for (int r = 0; r < 16; ++r) {
                         const __m512i ix = _mm512_load_si512(idx[r]);
                         const __m512i d0 = _mm512_permutex2var_epi8(s0, ix, s1);

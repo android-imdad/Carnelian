@@ -2803,11 +2803,25 @@ static bool test_tekken_bpe_heap_exact() {
         tok.id_to_bytes[(size_t)(tok.num_special_tokens + r)] = bytes;
     };
     for (int b = 0; b < 256; ++b) add_tok(std::string(1, (char)b));
-    // Add overlapping multi-byte merges with ties & chains to exercise O(L log L) heap (n > 32)
-    for (const char* s : {"aa", "ab", "ba", "bb", "aaa", "aab", "aba", "abb", "aaaa", "abab", "aabb", "abba", "aaab", "baba",
+    // Add reversed-rank merges (longer merge gets strictly lower rank than constituent neighbor merges)
+    // and overlapping multi-byte merges with ties & chains to exercise O(L log L) heap (n > 32) and edge cases
+    for (const char* s : {"xy", "yz", "xyz", "wx", "wxyz",
+                          "aa", "ab", "ba", "bb", "aaa", "aab", "aba", "abb", "aaaa", "abab", "aabb", "abba", "aaab", "baba",
                           "hello", "he", "ll", "lo", "hel", "hell", "world", "wo", "rl", "ld", "wor", "worl",
                           "\xe4\xbd\xa0", "\xe5\xa5\xbd", "\xe4\xbd\xa0\xe5\xa5\xbd", "\xe4\xb8\x96\xe7\x95\x8c"}) {
         add_tok(s);
+    }
+    // Give "wxyz" a lower rank than "yz" to test reversed-rank left/right neighbor re-insertion
+    {
+        const int r_low = 260;
+        const int r_hi  = tok.bytes_to_rank["wxyz"];
+        if (r_hi > r_low) {
+            std::string old_low = tok.id_to_bytes[(size_t)(tok.num_special_tokens + r_low)];
+            tok.bytes_to_rank["wxyz"] = r_low;
+            tok.bytes_to_rank[old_low] = r_hi;
+            tok.id_to_bytes[(size_t)(tok.num_special_tokens + r_low)] = "wxyz";
+            tok.id_to_bytes[(size_t)(tok.num_special_tokens + r_hi)] = old_low;
+        }
     }
     tok.rebuild_fast_tables();
 
@@ -2845,9 +2859,20 @@ static bool test_tekken_bpe_heap_exact() {
         return out;
     };
 
+    std::string with_nul(40, 'a');
+    with_nul[10] = '\0';
+    with_nul[25] = (char)0xFF;
+    std::string wxyz_chain;
+    for (int i = 0; i < 20; ++i) wxyz_chain += "wxyz";
     std::vector<std::string> pieces = {
+        "",
+        "a",
+        std::string(32, 'a'),
+        std::string(33, 'a'),
         std::string(127, 'a'),
         std::string(128, 'a'),
+        with_nul,
+        wxyz_chain,
         "ababaabbababaabbababaabbababaabbababaabbababaabbababaabbababaabb",
         "helloworldhelloworldhelloworldhelloworldhelloworldhelloworld",
         "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c"
@@ -2859,6 +2884,12 @@ static bool test_tekken_bpe_heap_exact() {
         tok.bpe_encode_piece(p, got);
         std::vector<int> want = ref_bpe(p);
         if (got != want) pass = false;
+    }
+    // Verify string-literal overload resolution (no ambiguity)
+    {
+        std::vector<int> lit_got;
+        tok.bpe_encode_piece("helloworld", lit_got);
+        if (lit_got != ref_bpe("helloworld")) pass = false;
     }
     std::printf("[%s] Tekken O(L log L) BPE heap matches O(L^2) reference bit-exact (%zu pieces)\n",
                 pass ? "PASS/CHECK" : "FAIL", pieces.size());

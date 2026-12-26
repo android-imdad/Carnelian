@@ -442,6 +442,7 @@ constexpr float NEG = -1e30f;
 //                    each wave handles 16 of the 64 cols (thread owns 4 heads x 2 cols), accumulating across all 8 chunks (512 cols) in registers!
 // Total LDS: sQ (18.7 KB) + sKV (8.7 KB) + sP (2.3 KB) + s_m/s_l (0.5 KB) = 30.2 KB (2 blocks/WGP on RDNA2).
 // Partial layout for S > 1 is identical to k_attend_wmma so k_combine works unchanged.
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
                                                       float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
     const int rt = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
@@ -453,6 +454,7 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
     __shared__ int s_slot[64];
     __shared__ uint8_t s_valid[64];
     __shared__ float s_m[16][4], s_l[16][4];
+    __shared__ float s_q8sc[64];
 
     {
         const _Float16* qsrc = reinterpret_cast<const _Float16*>(qa) + ((size_t)t * NH + h0) * MLA_ROW;
@@ -461,7 +463,8 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
             *reinterpret_cast<uint4*>(&sQ[r * QP + c]) = *reinterpret_cast<const uint4*>(qsrc + (size_t)r * MLA_ROW + c);
         }
     }
-    const int pos = a.p0 + t;
+    const int p0_use = a.p0_dev ? *a.p0_dev : a.p0;
+    const int pos = mla_query_pos(a, t, p0_use);
     const int mode = a.mode;
     int lo = 0, lo_al = 0, nk;
     if (mode == MLA_CAUSAL) nk = pos + 1;
@@ -471,9 +474,14 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         nk = pos - lo_al + 1;
     } else nk = a.nkeys[t];
     const int ntiles = (nk + FBK - 1) / FBK;
-    const int tb = sp * tps, te = min(ntiles, tb + tps);
+    int tps_use = tps;
+    if (mode == MLA_CAUSAL && (a.p0_dev || a.M <= 16)) {
+        tps_use = (ntiles + S - 1) / S;
+    }
+    const int tb = sp * tps_use, te = min(ntiles, tb + tps_use);
     const int32_t* klist = a.keys + (size_t)t * a.kmax;
     const _Float16* rows = reinterpret_cast<const _Float16*>(cache);
+    const uint8_t* rows_q8 = reinterpret_cast<const uint8_t*>(cache);
 
     // Within each wave (32 lanes = 4 head-groups x 8 col/key-groups):
     //   hg = lane >> 3 (0..3) -> 4 heads h_loc = hg*4 + 0..3
@@ -502,7 +510,10 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
             bool v = ie < nk;
             if (mode == MLA_WINDOW) v = v && (lo_al + ie >= lo);
             int sl = 0;
-            if (ie < nk) sl = mode == MLA_CAUSAL ? (a.ring > 0 ? ie % a.ring : ie) : (mode == MLA_WINDOW ? (lo_al + ie) % a.ring : klist[ie]);
+            if (ie < nk) {
+                const int lp = mode == MLA_CAUSAL ? ie : (mode == MLA_WINDOW ? lo_al + ie : klist[ie]);
+                sl = mla_tree_slot(a, t, lp);
+            }
             s_slot[tid] = sl;
             s_valid[tid] = v ? 1 : 0;
         }
@@ -516,14 +527,65 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         const int k_idx0 = 16 * w + kg * 2;
         const int k_idx1 = k_idx0 + 1;
         for (int d0 = 0; d0 < MLA_ROW; d0 += 64) {
-            // 128 threads load 64 keys x 64 halves (512 uint4 loads = 4 per thread)
+            if constexpr (KV_Q8) {
+                if (d0 < 512) {
+                    const int sg = d0 >> 6;
+                    if (tid < 64) {
+                        s_q8sc[tid] = s_valid[tid]
+                            ? __half2float(reinterpret_cast<const __half*>(rows_q8 + (size_t)s_slot[tid] * MLA_ROW_Q8_BYTES + 512)[sg])
+                            : 0.0f;
+                    }
+                    __syncthreads();
+                    // 64 keys x 64 int8 = 256 uint4 loads (2 per thread)
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int idx = tid + l * 128;  // 0..511 -> key = idx >> 3 (0..63), c8 = (idx & 7) * 8
-                const int k = idx >> 3, c8 = (idx & 7) * 8;
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + d0 + c8);
-                *reinterpret_cast<uint4*>(&sKV[k * 68 + c8]) = v;
+                    for (int l = 0; l < 2; ++l) {
+                        const int idx = tid + l * 128;
+                        const int k = idx >> 2, c16 = (idx & 3) * 16;
+                        const float qsc = s_q8sc[k];
+                        uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
+                        if (s_valid[k]) q4 = *reinterpret_cast<const uint4*>(rows_q8 + (size_t)s_slot[k] * MLA_ROW_Q8_BYTES + d0 + c16);
+                        const uint32_t wds[4] = {q4.x, q4.y, q4.z, q4.w};
+                        union { _Float16 h[8]; uint4 u; } p0, p1;
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const uint32_t wd = wds[u];
+                            p0.h[4 * u + 0] = (_Float16)((float)(int8_t)(wd & 0xFFu) * qsc);
+                            p0.h[4 * u + 1] = (_Float16)((float)(int8_t)((wd >> 8) & 0xFFu) * qsc);
+                            p0.h[4 * u + 2] = (_Float16)((float)(int8_t)((wd >> 16) & 0xFFu) * qsc);
+                            p0.h[4 * u + 3] = (_Float16)((float)(int8_t)((wd >> 24) & 0xFFu) * qsc);
+                        }
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const uint32_t wd = wds[u + 2];
+                            p1.h[4 * u + 0] = (_Float16)((float)(int8_t)(wd & 0xFFu) * qsc);
+                            p1.h[4 * u + 1] = (_Float16)((float)(int8_t)((wd >> 8) & 0xFFu) * qsc);
+                            p1.h[4 * u + 2] = (_Float16)((float)(int8_t)((wd >> 16) & 0xFFu) * qsc);
+                            p1.h[4 * u + 3] = (_Float16)((float)(int8_t)((wd >> 24) & 0xFFu) * qsc);
+                        }
+                        *reinterpret_cast<uint4*>(&sKV[k * 68 + c16]) = p0.u;
+                        *reinterpret_cast<uint4*>(&sKV[k * 68 + c16 + 8]) = p1.u;
+                    }
+                } else {
+                    // Lossless FP16 k_pe[64] at byte offset 528 (64 keys x 8 uint4 = 512 uint4 -> 4 per thread)
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const int idx = tid + l * 128;
+                        const int k = idx >> 3, c8 = (idx & 7) * 8;
+                        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                        if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows_q8 + (size_t)s_slot[k] * MLA_ROW_Q8_BYTES + 528 + c8 * 2);
+                        *reinterpret_cast<uint4*>(&sKV[k * 68 + c8]) = v;
+                    }
+                }
+            } else {
+                // 128 threads load 64 keys x 64 halves (512 uint4 loads = 4 per thread)
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int idx = tid + l * 128;  // 0..511 -> key = idx >> 3 (0..63), c8 = (idx & 7) * 8
+                    const int k = idx >> 3, c8 = (idx & 7) * 8;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + d0 + c8);
+                    *reinterpret_cast<uint4*>(&sKV[k * 68 + c8]) = v;
+                }
             }
             __syncthreads();
             const uint32_t* kp0 = reinterpret_cast<const uint32_t*>(&sKV[k_idx0 * 68]);
@@ -595,15 +657,41 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         // ---- Phase 2: O += P @ V (8 chunks of 64 latent cols; V transposed into sKV[col][key], stride 66 halves = 33 half2s -> zero bank conflicts!)
         for (int ch = 0; ch < 8; ++ch) {
             const int c0 = ch * 64;
+            if constexpr (KV_Q8) {
+                if (tid < 64) {
+                    s_q8sc[tid] = s_valid[tid]
+                        ? __half2float(reinterpret_cast<const __half*>(rows_q8 + (size_t)s_slot[tid] * MLA_ROW_Q8_BYTES + 512)[ch])
+                        : 0.0f;
+                }
+                __syncthreads();
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int idx = tid + l * 128;
-                const int k = idx >> 3, c8 = (idx & 7) * 8;
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + c0 + c8);
-                const _Float16* hv = reinterpret_cast<const _Float16*>(&v);
+                for (int l = 0; l < 2; ++l) {
+                    const int idx = tid + l * 128;
+                    const int k = idx >> 2, c16 = (idx & 3) * 16;
+                    const float qsc = s_q8sc[k];
+                    uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
+                    if (s_valid[k]) q4 = *reinterpret_cast<const uint4*>(rows_q8 + (size_t)s_slot[k] * MLA_ROW_Q8_BYTES + c0 + c16);
+                    const uint32_t wds[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-                for (int e = 0; e < 8; ++e) sKV[(c8 + e) * 66 + k] = hv[e];
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t wd = wds[u];
+                        sKV[(c16 + 4 * u + 0) * 66 + k] = (_Float16)((float)(int8_t)(wd & 0xFFu) * qsc);
+                        sKV[(c16 + 4 * u + 1) * 66 + k] = (_Float16)((float)(int8_t)((wd >> 8) & 0xFFu) * qsc);
+                        sKV[(c16 + 4 * u + 2) * 66 + k] = (_Float16)((float)(int8_t)((wd >> 16) & 0xFFu) * qsc);
+                        sKV[(c16 + 4 * u + 3) * 66 + k] = (_Float16)((float)(int8_t)((wd >> 24) & 0xFFu) * qsc);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int idx = tid + l * 128;
+                    const int k = idx >> 3, c8 = (idx & 7) * 8;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + c0 + c8);
+                    const _Float16* hv = reinterpret_cast<const _Float16*>(&v);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) sKV[(c8 + e) * 66 + k] = hv[e];
+                }
             }
             __syncthreads();
             const int col0 = 16 * w + kg * 2;
@@ -664,6 +752,19 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
 #endif  // !HY4_CUDA
 
 #if HY4_MMA && !HY4_CUDA
+// Fast exact int8x4 -> f16x4 unpack using IEEE-754 FP16 0x6400 (1024.0 + (b^0x80) - 1152.0 = exact b):
+// Packed v_pk_add_f16 unpacks 2 int8s per VALU instruction with zero int->float conversions.
+typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ h2_t i8pair_to_h2(uint32_t pair16) {
+    // pair16 holds [b0 in bits 0..7, b1 in bits 8..15]; xor 0x8080 maps [-128..127] -> [0..255]
+    const uint32_t u = pair16 ^ 0x8080u;
+    const uint32_t pk = 0x64006400u | (u & 0x00FFu) | ((u & 0xFF00u) << 8);
+    const h2_t raw = __builtin_bit_cast(h2_t, pk);
+    const h2_t bias = {(_Float16)-1152.0f, (_Float16)-1152.0f};
+    return raw + bias;
+}
+
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
                                                       float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
     const int rt = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
@@ -703,6 +804,7 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
     const int tb = sp * tps_use, te = min(ntiles, tb + tps_use);
     const int32_t* klist = a.keys + (size_t)t * a.kmax;
     const _Float16* rows = reinterpret_cast<const _Float16*>(cache);
+    const uint8_t* rows_q8 = reinterpret_cast<const uint8_t*>(cache);
 
     float mrun[8], lrun[8];
 #pragma unroll
@@ -727,13 +829,57 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
             slot = mla_tree_slot(a, t, lp);
         }
         if (hi == 0) s_slot[16 * w + l16] = v ? slot : -1;
-        const _Float16* krow = rows + (size_t)slot * MLA_ROW;
         fv8 sacc = fv8{};
+        if constexpr (KV_Q8) {
+            const uint8_t* krow_q8 = rows_q8 + (size_t)slot * MLA_ROW_Q8_BYTES;
+            const __half* ksc = reinterpret_cast<const __half*>(krow_q8 + 512);
+            for (int g = 0; g < 8; ++g) {
+                const float sc = v ? __half2float(ksc[g]) : 0.0f;
+                fv8 sg_acc = fv8_zero();
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int kk = g * 4 + sub;
+                    hv_t af = ld_hv(&sQ[l16 * QP + kk * 16], hi);
+#if HY4_GFX12
+                    const uint2 q2 = v ? *reinterpret_cast<const uint2*>(krow_q8 + kk * 16 + hi * 8) : make_uint2(0u, 0u);
+                    const h2_t h0 = i8pair_to_h2(q2.x & 0xFFFFu);
+                    const h2_t h1 = i8pair_to_h2(q2.x >> 16);
+                    const h2_t h2 = i8pair_to_h2(q2.y & 0xFFFFu);
+                    const h2_t h3 = i8pair_to_h2(q2.y >> 16);
+                    hv_t bf = {h0[0], h0[1], h1[0], h1[1], h2[0], h2[1], h3[0], h3[1]};
+#else
+                    const uint4 q4 = v ? *reinterpret_cast<const uint4*>(krow_q8 + kk * 16) : make_uint4(0u, 0u, 0u, 0u);
+                    const h2_t h0 = i8pair_to_h2(q4.x & 0xFFFFu);
+                    const h2_t h1 = i8pair_to_h2(q4.x >> 16);
+                    const h2_t h2 = i8pair_to_h2(q4.y & 0xFFFFu);
+                    const h2_t h3 = i8pair_to_h2(q4.y >> 16);
+                    const h2_t h4 = i8pair_to_h2(q4.z & 0xFFFFu);
+                    const h2_t h5 = i8pair_to_h2(q4.z >> 16);
+                    const h2_t h6 = i8pair_to_h2(q4.w & 0xFFFFu);
+                    const h2_t h7 = i8pair_to_h2(q4.w >> 16);
+                    hv_t bf = {h0[0], h0[1], h1[0], h1[1], h2[0], h2[1], h3[0], h3[1],
+                               h4[0], h4[1], h5[0], h5[1], h6[0], h6[1], h7[0], h7[1]};
+#endif
+                    sg_acc = wmma_f16(af, bf, sg_acc);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sacc[i] = fmaf(sg_acc[i], sc, sacc[i]);
+            }
+            const _Float16* kpe = reinterpret_cast<const _Float16*>(krow_q8 + 528);
+#pragma unroll
+            for (int kk = 32; kk < MLA_ROW / 16; ++kk) {
+                hv_t af = ld_hv(&sQ[l16 * QP + kk * 16], hi);
+                hv_t bf = ld_hv(kpe + (kk - 32) * 16, hi);
+                sacc = wmma_f16(af, bf, sacc);
+            }
+        } else {
+            const _Float16* krow = rows + (size_t)slot * MLA_ROW;
 #pragma unroll 12
-        for (int kk = 0; kk < MLA_ROW / 16; ++kk) {
-            hv_t af = ld_hv(&sQ[l16 * QP + kk * 16], hi);
-            hv_t bf = ld_hv(krow + kk * 16, hi);
-            sacc = wmma_f16(af, bf, sacc);
+            for (int kk = 0; kk < MLA_ROW / 16; ++kk) {
+                hv_t af = ld_hv(&sQ[l16 * QP + kk * 16], hi);
+                hv_t bf = ld_hv(krow + kk * 16, hi);
+                sacc = wmma_f16(af, bf, sacc);
+            }
         }
         float sc[8];
 #pragma unroll
@@ -793,26 +939,65 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
             const int k0 = lane >> 2, c8 = (lane & 3) * 8;
             const int sl0 = s_slot[16 * ks + k0];
             const int sl1 = s_slot[16 * ks + k0 + 8];
-            const _Float16* r0 = sl0 >= 0 ? (rows + (size_t)sl0 * MLA_ROW + 128 * w + c8) : nullptr;
-            const _Float16* r1 = sl1 >= 0 ? (rows + (size_t)sl1 * MLA_ROW + 128 * w + c8) : nullptr;
+            if constexpr (KV_Q8) {
+                const uint8_t* b0 = sl0 >= 0 ? (rows_q8 + (size_t)sl0 * MLA_ROW_Q8_BYTES) : nullptr;
+                const uint8_t* b1 = sl1 >= 0 ? (rows_q8 + (size_t)sl1 * MLA_ROW_Q8_BYTES) : nullptr;
+                const _Float16 sc0_lo = b0 ? reinterpret_cast<const _Float16*>(b0 + 512)[2 * w] : (_Float16)0.0f;
+                const _Float16 sc0_hi = b0 ? reinterpret_cast<const _Float16*>(b0 + 512)[2 * w + 1] : (_Float16)0.0f;
+                const _Float16 sc1_lo = b1 ? reinterpret_cast<const _Float16*>(b1 + 512)[2 * w] : (_Float16)0.0f;
+                const _Float16 sc1_hi = b1 ? reinterpret_cast<const _Float16*>(b1 + 512)[2 * w + 1] : (_Float16)0.0f;
 #pragma unroll
-            for (int ch = 0; ch < 4; ++ch) {
-                const uint4 u0 = r0 ? *reinterpret_cast<const uint4*>(r0 + 32 * ch) : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 u1 = r1 ? *reinterpret_cast<const uint4*>(r1 + 32 * ch) : make_uint4(0u, 0u, 0u, 0u);
-                typedef _Float16 h8_t __attribute__((ext_vector_type(8)));
-                const h8_t h0 = __builtin_bit_cast(h8_t, u0);
-                const h8_t h1 = __builtin_bit_cast(h8_t, u1);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    sv[(c8 + j) * 24 + k0] = h0[j];
-                    sv[(c8 + j) * 24 + k0 + 8] = h1[j];
+                for (int ch = 0; ch < 4; ++ch) {
+                    const _Float16 s0 = (ch < 2) ? sc0_lo : sc0_hi;
+                    const _Float16 s1 = (ch < 2) ? sc1_lo : sc1_hi;
+                    const h2_t sc0 = {s0, s0}, sc1 = {s1, s1};
+                    const uint2 q0 = b0 ? *reinterpret_cast<const uint2*>(b0 + 128 * w + 32 * ch + c8) : make_uint2(0u, 0u);
+                    const uint2 q1 = b1 ? *reinterpret_cast<const uint2*>(b1 + 128 * w + 32 * ch + c8) : make_uint2(0u, 0u);
+                    const h2_t a0 = i8pair_to_h2(q0.x & 0xFFFFu) * sc0;
+                    const h2_t a1 = i8pair_to_h2(q0.x >> 16) * sc0;
+                    const h2_t a2 = i8pair_to_h2(q0.y & 0xFFFFu) * sc0;
+                    const h2_t a3 = i8pair_to_h2(q0.y >> 16) * sc0;
+                    const h2_t d0 = i8pair_to_h2(q1.x & 0xFFFFu) * sc1;
+                    const h2_t d1 = i8pair_to_h2(q1.x >> 16) * sc1;
+                    const h2_t d2 = i8pair_to_h2(q1.y & 0xFFFFu) * sc1;
+                    const h2_t d3 = i8pair_to_h2(q1.y >> 16) * sc1;
+                    sv[(c8 + 0) * 24 + k0] = a0[0]; sv[(c8 + 1) * 24 + k0] = a0[1];
+                    sv[(c8 + 2) * 24 + k0] = a1[0]; sv[(c8 + 3) * 24 + k0] = a1[1];
+                    sv[(c8 + 4) * 24 + k0] = a2[0]; sv[(c8 + 5) * 24 + k0] = a2[1];
+                    sv[(c8 + 6) * 24 + k0] = a3[0]; sv[(c8 + 7) * 24 + k0] = a3[1];
+                    sv[(c8 + 0) * 24 + k0 + 8] = d0[0]; sv[(c8 + 1) * 24 + k0 + 8] = d0[1];
+                    sv[(c8 + 2) * 24 + k0 + 8] = d1[0]; sv[(c8 + 3) * 24 + k0 + 8] = d1[1];
+                    sv[(c8 + 4) * 24 + k0 + 8] = d2[0]; sv[(c8 + 5) * 24 + k0 + 8] = d2[1];
+                    sv[(c8 + 6) * 24 + k0 + 8] = d3[0]; sv[(c8 + 7) * 24 + k0 + 8] = d3[1];
+                    __builtin_amdgcn_wave_barrier();
+                    hv_t bf0 = ld_hv(&sv[l16 * 24], hi);
+                    hv_t bf1 = ld_hv(&sv[(16 + l16) * 24], hi);
+                    o[2 * ch + 0] = wmma_f16(pf, bf0, o[2 * ch + 0]);
+                    o[2 * ch + 1] = wmma_f16(pf, bf1, o[2 * ch + 1]);
+                    __builtin_amdgcn_wave_barrier();
                 }
-                __builtin_amdgcn_wave_barrier();
-                hv_t bf0 = ld_hv(&sv[l16 * 24], hi);
-                hv_t bf1 = ld_hv(&sv[(16 + l16) * 24], hi);
-                o[2 * ch + 0] = wmma_f16(pf, bf0, o[2 * ch + 0]);
-                o[2 * ch + 1] = wmma_f16(pf, bf1, o[2 * ch + 1]);
-                __builtin_amdgcn_wave_barrier();
+            } else {
+                const _Float16* r0 = sl0 >= 0 ? (rows + (size_t)sl0 * MLA_ROW + 128 * w + c8) : nullptr;
+                const _Float16* r1 = sl1 >= 0 ? (rows + (size_t)sl1 * MLA_ROW + 128 * w + c8) : nullptr;
+#pragma unroll
+                for (int ch = 0; ch < 4; ++ch) {
+                    const uint4 u0 = r0 ? *reinterpret_cast<const uint4*>(r0 + 32 * ch) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 u1 = r1 ? *reinterpret_cast<const uint4*>(r1 + 32 * ch) : make_uint4(0u, 0u, 0u, 0u);
+                    typedef _Float16 h8_t __attribute__((ext_vector_type(8)));
+                    const h8_t h0 = __builtin_bit_cast(h8_t, u0);
+                    const h8_t h1 = __builtin_bit_cast(h8_t, u1);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        sv[(c8 + j) * 24 + k0] = h0[j];
+                        sv[(c8 + j) * 24 + k0 + 8] = h1[j];
+                    }
+                    __builtin_amdgcn_wave_barrier();
+                    hv_t bf0 = ld_hv(&sv[l16 * 24], hi);
+                    hv_t bf1 = ld_hv(&sv[(16 + l16) * 24], hi);
+                    o[2 * ch + 0] = wmma_f16(pf, bf0, o[2 * ch + 0]);
+                    o[2 * ch + 1] = wmma_f16(pf, bf1, o[2 * ch + 1]);
+                    __builtin_amdgcn_wave_barrier();
+                }
             }
         }
 #else
@@ -822,20 +1007,52 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
         for (int ks = 0; ks < 4; ++ks) {
             hv_t pf = ld_hv(&sP[l16 * PP + ks * 16], hi);
             const int sl = s_slot[16 * ks + l16];
-            const _Float16* vrow = sl >= 0 ? (rows + (size_t)sl * MLA_ROW + 128 * w + hi * 8) : nullptr;
-            uint4 v_cur = vrow ? *reinterpret_cast<const uint4*>(vrow) : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-            for (int ct = 0; ct < 8; ++ct) {
-                uint4 v_nxt = (ct + 1 < 8 && vrow) ? *reinterpret_cast<const uint4*>(vrow + 16 * (ct + 1)) : make_uint4(0u, 0u, 0u, 0u);
-                const _Float16* vh = reinterpret_cast<const _Float16*>(&v_cur);
+            if constexpr (KV_Q8) {
+                const uint8_t* brow = sl >= 0 ? (rows_q8 + (size_t)sl * MLA_ROW_Q8_BYTES) : nullptr;
+                const _Float16 sc_lo = brow ? reinterpret_cast<const _Float16*>(brow + 512)[2 * w] : (_Float16)0.0f;
+                const _Float16 sc_hi = brow ? reinterpret_cast<const _Float16*>(brow + 512)[2 * w + 1] : (_Float16)0.0f;
+                const uint8_t* vq = brow ? (brow + 128 * w + hi * 8) : nullptr;
+                uint2 q_cur = vq ? *reinterpret_cast<const uint2*>(vq) : make_uint2(0u, 0u);
                 const int cbase = hi * 8;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) svw[(cbase + j) * 24 + l16] = vh[j];
-                __builtin_amdgcn_wave_barrier();
-                hv_t bf = ld_hv(&svw[l16 * 24], hi);
-                o[ct] = wmma_f16(pf, bf, o[ct]);
-                __builtin_amdgcn_wave_barrier();
-                v_cur = v_nxt;
+                for (int ct = 0; ct < 8; ++ct) {
+                    uint2 q_nxt = (ct + 1 < 8 && vq) ? *reinterpret_cast<const uint2*>(vq + 16 * (ct + 1)) : make_uint2(0u, 0u);
+                    const _Float16 s_cur = (ct < 4) ? sc_lo : sc_hi;
+                    const h2_t sc2 = {s_cur, s_cur};
+                    const h2_t a0 = i8pair_to_h2(q_cur.x & 0xFFFFu) * sc2;
+                    const h2_t a1 = i8pair_to_h2(q_cur.x >> 16) * sc2;
+                    const h2_t a2 = i8pair_to_h2(q_cur.y & 0xFFFFu) * sc2;
+                    const h2_t a3 = i8pair_to_h2(q_cur.y >> 16) * sc2;
+                    svw[(cbase + 0) * 24 + l16] = a0[0];
+                    svw[(cbase + 1) * 24 + l16] = a0[1];
+                    svw[(cbase + 2) * 24 + l16] = a1[0];
+                    svw[(cbase + 3) * 24 + l16] = a1[1];
+                    svw[(cbase + 4) * 24 + l16] = a2[0];
+                    svw[(cbase + 5) * 24 + l16] = a2[1];
+                    svw[(cbase + 6) * 24 + l16] = a3[0];
+                    svw[(cbase + 7) * 24 + l16] = a3[1];
+                    __builtin_amdgcn_wave_barrier();
+                    hv_t bf = ld_hv(&svw[l16 * 24], hi);
+                    o[ct] = wmma_f16(pf, bf, o[ct]);
+                    __builtin_amdgcn_wave_barrier();
+                    q_cur = q_nxt;
+                }
+            } else {
+                const _Float16* vrow = sl >= 0 ? (rows + (size_t)sl * MLA_ROW + 128 * w + hi * 8) : nullptr;
+                uint4 v_cur = vrow ? *reinterpret_cast<const uint4*>(vrow) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int ct = 0; ct < 8; ++ct) {
+                    uint4 v_nxt = (ct + 1 < 8 && vrow) ? *reinterpret_cast<const uint4*>(vrow + 16 * (ct + 1)) : make_uint4(0u, 0u, 0u, 0u);
+                    const _Float16* vh = reinterpret_cast<const _Float16*>(&v_cur);
+                    const int cbase = hi * 8;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) svw[(cbase + j) * 24 + l16] = vh[j];
+                    __builtin_amdgcn_wave_barrier();
+                    hv_t bf = ld_hv(&svw[l16 * 24], hi);
+                    o[ct] = wmma_f16(pf, bf, o[ct]);
+                    __builtin_amdgcn_wave_barrier();
+                    v_cur = v_nxt;
+                }
             }
         }
 #endif
@@ -2237,17 +2454,32 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
     }
 #else
     if (a.kv_q8) {
+        if (!HY4_MMA || hy4_is_rdna2()) {
+            hipLaunchKernelGGL((k_attend_rdna2<true>), dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+            if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
+            return;
+        }
+#if HY4_MMA
+        hipLaunchKernelGGL((k_attend_wmma<true>), dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
+        return;
+#else
         hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
         return;
+#endif
     }
     if (!HY4_MMA || hy4_is_rdna2()) {
-        hipLaunchKernelGGL(k_attend_rdna2, dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        hipLaunchKernelGGL((k_attend_rdna2<false>), dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
         if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
         return;
     }
 #endif
 #if HY4_MMA
+#if HY4_CUDA
     hipLaunchKernelGGL(k_attend_wmma, dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+#else
+    hipLaunchKernelGGL((k_attend_wmma<false>), dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+#endif
     if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
 #else
     hipLaunchKernelGGL(k_attend_simple, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);

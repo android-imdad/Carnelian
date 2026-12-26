@@ -3597,6 +3597,7 @@ bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {
 }
 
 void GlimmerEngine::batch_cancel(int slot) { impl_->batch_cancel_impl(slot); }
+void GlimmerEngine::set_batch_prefill_yield(std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> cb) { (void)cb; }
 int GlimmerEngine::batch_active_count() const { return impl_->batch_active_count_impl(); }
 
 bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>& prompts, int max_tokens,

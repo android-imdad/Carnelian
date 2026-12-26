@@ -109,7 +109,7 @@ struct TekkenTokenizer {
         fast_tables_ready_ = true;
     }
 
-    inline int find_rank(std::string_view sv) const noexcept {
+    inline int find_rank(std::string_view sv) const {
         if (fast_tables_ready_) {
             if (sv.size() == 1) return byte_rank_[(uint8_t)sv[0]];
             const uint64_t h = SvHash::hash_sv(sv);
@@ -123,7 +123,11 @@ struct TekkenTokenizer {
                 idx = (idx + 1) & flat_mask_;
             }
         }
+#if __cplusplus >= 202002L
         auto it = bytes_to_rank.find(sv);
+#else
+        auto it = bytes_to_rank.find(std::string(sv));
+#endif
         return it == bytes_to_rank.end() ? INT_MAX : it->second;
     }
 
@@ -185,6 +189,9 @@ struct TekkenTokenizer {
         if (!ifs) { err = "cannot open tekken.json: " + path; return false; }
         std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 
+        fast_tables_ready_ = false;
+        flat_ranks_.clear();
+        flat_mask_ = 0;
         id_to_bytes.assign((size_t)vocab_size, "");
         is_control.assign((size_t)vocab_size, false);
         bytes_to_rank.clear();
@@ -530,8 +537,7 @@ struct TekkenTokenizer {
             return;
         }
         if (n == 1) {
-            const int br = find_rank(piece);
-            out.push_back(br != INT_MAX ? (num_special_tokens + br) : ID_UNK);
+            out.push_back(ID_UNK);
             return;
         }
 
@@ -643,10 +649,6 @@ struct TekkenTokenizer {
         for (ptrdiff_t i = 0; i >= 0; i = nxt[(size_t)i]) {
             if (len[(size_t)i] > 0) emit_span(piece.substr((size_t)i, len[(size_t)i]));
         }
-    }
-
-    void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
-        bpe_encode_piece(std::string_view(piece), out);
     }
 
     std::vector<int> encode_plain(const std::string& text) const {
@@ -849,6 +851,9 @@ struct TekkenTokenizer {
         if (n_spec <= 0) n_spec = 1000;
         num_special_tokens = n_spec;
 
+        fast_tables_ready_ = false;
+        flat_ranks_.clear();
+        flat_mask_ = 0;
         id_to_bytes.assign((size_t)vocab_size, "");
         is_control.assign((size_t)vocab_size, false);
         bytes_to_rank.clear();

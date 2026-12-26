@@ -463,7 +463,12 @@ struct Engine {
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
         if (arch_ready) (void)cudaDeviceSynchronize();
-        if (h_tab_all) { (void)cudaFreeHost(h_tab_all); h_tab_all = nullptr; h_tab_all_n = 0; }
+        if (h_tab_all) {
+            if (h_tab_all_pinned) (void)cudaFreeHost(h_tab_all);
+            else delete[] h_tab_all;
+            h_tab_all = nullptr;
+            h_tab_all_pinned = false;
+        }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -546,7 +551,7 @@ struct Engine {
     double tl_acc[4] = {0, 0, 0, 0};
     long tl_n = 0;
     ncx::ExpDesc* h_tab_all = nullptr;
-    size_t h_tab_all_n = 0;
+    bool h_tab_all_pinned = false;
     std::vector<char> tab_dirty;
 #if defined(STRATA_USE_HIP)
     // sp-hip 12-19: on the R9700 (Compact, bench 4096 + 128) the early launch costs decode 76.0 -> 27.5 tok/s (gen with short prompts 74 -> 72.7): off by default on HIP, NCX_EARLY=1 turns it on
@@ -3131,9 +3136,19 @@ void Engine::setup_experts() {
     slot_promo_gen.assign((size_t)tier.nslots, 0);
     if (early_on && !peer) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
-        if (h_tab_all) { CK(cudaFreeHost(h_tab_all)); h_tab_all = nullptr; h_tab_all_n = 0; }
-        CK(cudaMallocHost(&h_tab_all, total_experts * sizeof(ncx::ExpDesc)));
-        h_tab_all_n = total_experts;
+        if (h_tab_all) {
+            if (h_tab_all_pinned) CK(cudaFreeHost(h_tab_all));
+            else delete[] h_tab_all;
+            h_tab_all = nullptr;
+            h_tab_all_pinned = false;
+        }
+        if (cudaMallocHost(&h_tab_all, total_experts * sizeof(ncx::ExpDesc)) == cudaSuccess && h_tab_all) {
+            h_tab_all_pinned = true;
+        } else {
+            (void)cudaGetLastError();
+            h_tab_all = new ncx::ExpDesc[total_experts];
+            h_tab_all_pinned = false;
+        }
         for (size_t i = 0; i < total_experts; ++i) h_tab_all[i] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
         CK(cudaMemcpy(d_tab_all, h_tab_all, total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));

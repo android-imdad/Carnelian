@@ -562,12 +562,14 @@ int32_t sample_from_logits_u(const float* logits, int vocab, const SampleOptions
     for (int i = 0; i < vocab; ++i) {
         cands.push_back({i, (logits[i] - max_l) * inv_t});
     }
+    auto cand_better = [](const Cand& a, const Cand& b) {
+        return (a.p != b.p) ? (a.p > b.p) : (a.id < b.id);
+    };
     if (opts.top_k > 0 && opts.top_k < vocab) {
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
+        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(), cand_better);
         cands.resize(static_cast<size_t>(opts.top_k));
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    std::sort(cands.begin(), cands.end(), cand_better);
 
     double sum = 0.0;
     for (auto& c : cands) {
@@ -610,8 +612,8 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     return sample_from_logits_u(logits, vocab, opts, u_draw);
 }
 
-// Finishes sampling from GPU-extracted compact candidate list (bit-exact with sample_from_logits_u).
-// Returns true and writes out_tok on success; returns false if overflow/tail requires exact full-row fallback.
+// Finishes sampling from GPU-extracted compact candidate list (matches sample_from_logits_u semantics;
+// deterministic tie-breaking on lowest token id; overflow/tail falls back cleanly to full-row CPU).
 bool sample_from_extracted(const kernels::BatchSampleMeta& meta,
                            const kernels::BatchSampleCand* raw_cands,
                            int vocab, const SampleOptions& opts, double u_draw,
@@ -626,14 +628,16 @@ bool sample_from_extracted(const kernels::BatchSampleMeta& meta,
     for (int i = 0; i < meta.count; ++i) {
         cands[static_cast<size_t>(i)] = {raw_cands[i].id, raw_cands[i].val};
     }
+    auto cand_better = [](const Cand& a, const Cand& b) {
+        return (a.p != b.p) ? (a.p > b.p) : (a.id < b.id);
+    };
     const bool use_topk = (opts.top_k > 0 && opts.top_k < vocab);
     if (use_topk) {
         if (meta.count < opts.top_k) return false;
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
+        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(), cand_better);
         cands.resize(static_cast<size_t>(opts.top_k));
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    std::sort(cands.begin(), cands.end(), cand_better);
 
     double sum = 0.0;
     if (use_topk) {
@@ -663,7 +667,7 @@ bool sample_from_extracted(const kernels::BatchSampleMeta& meta,
             cum += cands[keep].p;
             if (cum >= opts.top_p) { ++keep; reached = true; break; }
         }
-        if (!use_topk && !reached) return false;
+        if (!use_topk && opts.min_p <= 0.0f && !reached) return false;
         cands.resize(std::max<size_t>(1, keep));
     }
 
@@ -825,6 +829,9 @@ struct GlimmerEngine::Impl {
     int n_global_layers = 0;
     std::vector<int> global_layer_idx; // [n_layers] -> 0..n_global_layers-1 or -1 for SWA
     int batch_prefill_chunk = 256;
+    int batch_prefill_yield_tokens = 256;
+    int admitting_slot = -1;
+    std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> batch_prefill_yield_cb;
     int batch_swa_cap = 2304;
     int max_pages_per_slot = 0;
     int64_t total_phys_pages = 0;
@@ -1509,6 +1516,12 @@ struct GlimmerEngine::Impl {
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
             batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
+            if (const char* yt = std::getenv("GLIMMER_PREFILL_YIELD_TOKENS")) {
+                const int v = std::atoi(yt);
+                batch_prefill_yield_tokens = (v <= 0) ? 0 : v;
+            } else {
+                batch_prefill_yield_tokens = 256;
+            }
             const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
                                             ? std::max(batch_prefill_chunk, 2048)
                                             : batch_prefill_chunk;
@@ -3607,18 +3620,22 @@ struct GlimmerEngine::Impl {
         return h_out_ids.get()[0];
     }
 
-    void ensure_batch_sample_bufs(int td) {
+    bool ensure_batch_sample_bufs(int td) {
         auto& w = ws[td];
-        if (!w.d_bs_params) {
-            w.d_bs_params = w.alloc<kernels::BatchSampleParam>(64);
-            w.d_bs_meta   = w.alloc<kernels::BatchSampleMeta>(64);
-            w.d_bs_cands  = w.alloc<kernels::BatchSampleCand>(64u * static_cast<size_t>(kernels::kBatchSampleCap));
-            rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
-        }
-        if (!h_bs_params.get()) {
-            h_bs_params.alloc(64);
-            h_bs_meta.alloc(64);
-            h_bs_cands.alloc(64u * static_cast<size_t>(kernels::kBatchSampleCap));
+        try {
+            bool grew_vram = false;
+            if (!w.d_bs_params) { w.d_bs_params = w.alloc<kernels::BatchSampleParam>(64); grew_vram = true; }
+            if (!w.d_bs_meta)   { w.d_bs_meta   = w.alloc<kernels::BatchSampleMeta>(64); grew_vram = true; }
+            if (!w.d_bs_cands)  { w.d_bs_cands  = w.alloc<kernels::BatchSampleCand>(64u * static_cast<size_t>(kernels::kBatchSampleCap)); grew_vram = true; }
+            if (grew_vram) rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
+            if (!h_bs_params.get()) h_bs_params.alloc(64);
+            if (!h_bs_meta.get())   h_bs_meta.alloc(64);
+            if (!h_bs_cands.get())  h_bs_cands.alloc(64u * static_cast<size_t>(kernels::kBatchSampleCap));
+            return w.d_bs_params && w.d_bs_meta && w.d_bs_cands &&
+                   h_bs_params.get() && h_bs_meta.get() && h_bs_cands.get();
+        } catch (...) {
+            (void)cudaGetLastError();
+            return false;
         }
     }
 
@@ -3630,7 +3647,23 @@ struct GlimmerEngine::Impl {
         auto& w = ws[td];
         const int vocab = model.cfg.vocab_size;
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        ensure_batch_sample_bufs(td);
+        if (!ensure_batch_sample_bufs(td)) {
+            // OOM fallback for batch sampling scratch: fall back cleanly to full-row CPU sampling.
+            for (int i = 0; i < n_rows; ++i) {
+                const SampleOptions& opts = *row_opts[i];
+                const double u_draw = (opts.temperature <= 0.0f)
+                    ? 0.0
+                    : std::uniform_real_distribution<double>(0.0, 1.0)(*row_rngs[i]);
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    h_logits.data(),
+                    w.logits + static_cast<size_t>(base_row + i) * static_cast<size_t>(vocab),
+                    static_cast<size_t>(vocab) * sizeof(float),
+                    cudaMemcpyDeviceToHost, w.stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                out_tokens[i] = sample_from_logits_u(h_logits.data(), vocab, opts, u_draw);
+            }
+            return;
+        }
 
         double u_draws[64];
         for (int i = 0; i < n_rows; ++i) {
@@ -4131,7 +4164,7 @@ struct GlimmerEngine::Impl {
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
             if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+                !batch_slots_state[0].active && admitting_slot != 0 && kv_pool.active_pages[0] > 0) {
                 release_solo_paged_slot0();
                 invalidate_cache();
                 prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
@@ -4601,21 +4634,49 @@ struct GlimmerEngine::Impl {
 
         const bool pen_on = opts.penalties_active();
         const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+        // Protect admitting_slot from idle-slot-0 reclamation during yield AND release partial pages on exception unwind.
+        struct AdmitSlotGuard {
+            Impl& self;
+            int slot;
+            bool committed = false;
+            AdmitSlotGuard(Impl& s, int sl) : self(s), slot(sl) { self.admitting_slot = sl; }
+            void disarm() noexcept { committed = true; }
+            ~AdmitSlotGuard() noexcept {
+                self.admitting_slot = -1;
+                if (!committed) {
+                    self.kv_pool.release_from(slot, 0, self.batch_fence);
+                    (void)cudaSetDevice(0);
+                    (void)cudaStreamSynchronize(self.ws[0].stream);
+                    self.kv_pool.complete_release(self.batch_fence);
+                    auto& sst = self.batch_slots_state[static_cast<size_t>(slot)];
+                    sst.all_tokens.clear();
+                    sst.pos = 0;
+                    sst.swa_oldest = 0;
+                    sst.active = false;
+                }
+            }
+        } admit_guard(*this, slot);
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        int since_yield = 0;
+        auto sync_prefill_stream = [&]() {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        };
         for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
-                kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-                kv_pool.complete_release(batch_fence);
-                st.all_tokens.clear();
-                st.pos = 0;
-                st.swa_oldest = 0;
-                st.active = false;
                 return false;
+            }
+            since_yield += chunk;
+            if (batch_prefill_yield_cb && batch_prefill_yield_tokens > 0 &&
+                (off + chunk < prefix_end) && since_yield >= batch_prefill_yield_tokens) {
+                since_yield = 0;
+                if (!batch_prefill_yield_cb(off + chunk, n_prompt, reused, sync_prefill_stream)) {
+                    out_err = "cancelled";
+                    return false;
+                }
             }
         }
         {
@@ -4668,6 +4729,7 @@ struct GlimmerEngine::Impl {
             st.last_token = tok;
             st.decode_start_s = now_sec();
             st.all_tokens.push_back(tok);
+            admit_guard.disarm();
         } else {
             st.active = false;
             kv_pool.release_from(slot, 0, batch_fence);
@@ -4675,6 +4737,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
+            admit_guard.disarm();
         }
         return true;
     }
@@ -5974,6 +6037,10 @@ bool GlimmerEngine::batch_step(std::vector<BatchSlotStep>& out_steps) {
 
 void GlimmerEngine::batch_cancel(int slot) {
     impl_->batch_cancel_impl(slot);
+}
+
+void GlimmerEngine::set_batch_prefill_yield(std::function<bool(int done, int total, int reused, const std::function<void()>& sync_stream)> cb) {
+    impl_->batch_prefill_yield_cb = std::move(cb);
 }
 
 int GlimmerEngine::batch_active_count() const {

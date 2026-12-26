@@ -73,6 +73,7 @@ private:
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
+    bool q6_packed_ = false;
     int device_ = -1;
     int peer_device_ = -1;
     int split_rows0_ = 0, split_rows1_ = 0, max_split_t_ = 0;

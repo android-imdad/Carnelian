@@ -227,7 +227,7 @@ public:
         vram_bytes[1] = 0;
     }
 
-    void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
+    void* gpu_alloc_only(int dev, size_t bytes) {
         auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
         vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
@@ -235,7 +235,43 @@ public:
         GLIMMER_CUDA_CHECK(cudaMalloc(&d, bytes));
         vec.push_back(d);
         vram_bytes[dev] += bytes;
+        return d;
+    }
+
+    void gpu_upload_slice(int dev, void* d_dst, const GgufReader& gm,
+                          size_t shard_idx, const GgufTensorInfo& ti,
+                          uint64_t rel_off, size_t bytes) {
+        if (bytes == 0) return;
+#if !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+        if (upload_ring_ && upload_ring_->active()) {
+            upload_ring_->upload_from_reader(dev, d_dst, gm, shard_idx, ti, rel_off, bytes);
+            return;
+        }
+#endif
+        std::vector<uint8_t> raw(bytes);
+        gm.read_tensor_slice(shard_idx, ti, rel_off, raw.data(), bytes);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_dst, raw.data(), bytes, cudaMemcpyHostToDevice));
+    }
+
+    void* gpu_alloc_upload_slice(int dev, const GgufReader& gm,
+                                 size_t shard_idx, const GgufTensorInfo& ti,
+                                 uint64_t rel_off, size_t bytes) {
+        void* d = gpu_alloc_only(dev, bytes);
+        gpu_upload_slice(dev, d, gm, shard_idx, ti, rel_off, bytes);
+        return d;
+    }
+
+    void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
+        void* d = gpu_alloc_only(dev, bytes);
         if (bytes > 0) {
+#if !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+            if (upload_ring_ && upload_ring_->active()) {
+                upload_ring_->upload_from_host(dev, d, host_ptr, bytes);
+                return d;
+            }
+#endif
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
             GLIMMER_CUDA_CHECK(cudaMemcpy(d, host_ptr, bytes, cudaMemcpyHostToDevice));
         }
         return d;
@@ -312,9 +348,12 @@ public:
                        int expected_in = 0, int expected_out = 0,
                        bool allow_volta_pack = true, size_t max_pack_elems = 0,
                        bool pack_q4k_on = true, bool tiles70_on = true) {
-        std::vector<uint8_t> raw;
-        const GgufTensorInfo* ti = nullptr;
-        read_gguf_tensor_bytes(gm, name, raw, &ti);
+        size_t shard_idx = 0;
+        const GgufTensorInfo* ti = gm.find_tensor(name, &shard_idx);
+        if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
+        if (!gm.tensor_in_bounds(*ti, shard_idx)) {
+            throw std::runtime_error("Out-of-bounds GGUF tensor: " + name);
+        }
         if (ti->dims.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
         const int n_in = static_cast<int>(ti->dims[0]);
         const int n_out = static_cast<int>(ti->dims[1]);
@@ -338,8 +377,14 @@ public:
             allow_volta_pack &&
             (max_pack_elems == 0 ||
              static_cast<size_t>(n_in) * static_cast<size_t>(n_out) <= max_pack_elems);
-        if (within_pack_cap) {
-            if (v70::pack_supported(dev, qt, n_in, n_out, pack_q4k_on)) {
+        const bool want_v70 = within_pack_cap && v70::pack_supported(dev, qt, n_in, n_out, pack_q4k_on);
+        const auto t70_kind = (within_pack_cap && !want_v70)
+                                  ? tiles70::kind_of(dev, qt, n_in, n_out, tiles70_on)
+                                  : tiles70::kNone;
+        if (want_v70 || t70_kind != tiles70::kNone) {
+            std::vector<uint8_t> raw;
+            read_gguf_tensor_bytes(gm, name, raw);
+            if (want_v70) {
                 std::vector<uint8_t> tiles(raw.size());
                 if (v70::pack_q4k(raw.data(), tiles.data(), n_in, n_out)) {
                     m.packed = true;
@@ -348,17 +393,19 @@ public:
                     m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
                     return m;
                 }
-            } else if (const auto kind = tiles70::kind_of(dev, qt, n_in, n_out, tiles70_on);
-                       kind != tiles70::kNone) {
-                std::vector<uint8_t> tiles(tiles70::packed_bytes(kind, n_in, n_out));
-                if (tiles70::pack(kind, qt, raw.data(), tiles.data(), n_in, n_out)) {
+            } else if (t70_kind != tiles70::kNone) {
+                std::vector<uint8_t> tiles(tiles70::packed_bytes(t70_kind, n_in, n_out));
+                if (tiles70::pack(t70_kind, qt, raw.data(), tiles.data(), n_in, n_out)) {
                     m.packed = true;
-                    m.tiles_kind = static_cast<int>(kind);
+                    m.tiles_kind = static_cast<int>(t70_kind);
                     m.bytes = tiles.size();
                     m.d_ptr = gpu_alloc_upload(dev, tiles.data(), tiles.size());
                     return m;
                 }
             }
+            m.bytes = raw.size();
+            m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
+            return m;
         }
 #else
         (void)allow_volta_pack;
@@ -366,8 +413,9 @@ public:
         (void)pack_q4k_on;
         (void)tiles70_on;
 #endif
-        m.bytes = raw.size();
-        m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
+        const size_t nbytes = static_cast<size_t>(tensor_payload_bytes(qt, ti->dims));
+        m.bytes = nbytes;
+        m.d_ptr = gpu_alloc_upload_slice(dev, gm, shard_idx, *ti, 0, nbytes);
         return m;
     }
 
@@ -395,10 +443,9 @@ public:
         if (k_ti->qtype == 8 && v_ti->qtype == 8 && k_in == v_in) {
             const size_t k_bytes = static_cast<size_t>(tensor_payload_bytes(k_ti->qtype, k_ti->dims));
             const size_t v_bytes = static_cast<size_t>(tensor_payload_bytes(v_ti->qtype, v_ti->dims));
-            std::vector<uint8_t> stacked(k_bytes + v_bytes);
-            gm.read_tensor_slice(k_shard, *k_ti, 0, stacked.data(), k_bytes);
-            gm.read_tensor_slice(v_shard, *v_ti, 0, stacked.data() + k_bytes, v_bytes);
-            void* d_base = gpu_alloc_upload(dev, stacked.data(), stacked.size());
+            void* d_base = gpu_alloc_only(dev, k_bytes + v_bytes);
+            gpu_upload_slice(dev, d_base, gm, k_shard, *k_ti, 0, k_bytes);
+            gpu_upload_slice(dev, static_cast<uint8_t*>(d_base) + k_bytes, gm, v_shard, *v_ti, 0, v_bytes);
 
             out_wkv.d_ptr = d_base;
             out_wkv.qtype = 8;
@@ -538,12 +585,6 @@ public:
         if (gpu_ff > 0) {
             const size_t g_gpu_bytes = static_cast<size_t>(gpu_ff) * g_row;
             const size_t u_gpu_bytes = static_cast<size_t>(gpu_ff) * u_row;
-            std::vector<uint8_t> g_gpu_stage(g_gpu_bytes);
-            std::vector<uint8_t> u_gpu_stage(u_gpu_bytes);
-            gm.read_tensor_slice(g_sh, *g_ti, static_cast<uint64_t>(cpu_ff) * g_row,
-                                 g_gpu_stage.data(), g_gpu_bytes);
-            gm.read_tensor_slice(u_sh, *u_ti, static_cast<uint64_t>(cpu_ff) * u_row,
-                                 u_gpu_stage.data(), u_gpu_bytes);
 
             lw.wffn_gate.qtype = g_ti->qtype;
             lw.wffn_gate.n_in = n_embd;
@@ -552,7 +593,8 @@ public:
             lw.wffn_gate.device = dev;
             lw.wffn_gate.owns_mem = true;
             if (g_ti->qtype == 40) lw.wffn_gate.nvfp4_scale = probe_nvfp4_scale(gm, g_name);
-            lw.wffn_gate.d_ptr = gpu_alloc_upload(dev, g_gpu_stage.data(), g_gpu_bytes);
+            lw.wffn_gate.d_ptr = gpu_alloc_upload_slice(
+                dev, gm, g_sh, *g_ti, static_cast<uint64_t>(cpu_ff) * g_row, g_gpu_bytes);
 
             lw.wffn_up.qtype = u_ti->qtype;
             lw.wffn_up.n_in = n_embd;
@@ -561,7 +603,8 @@ public:
             lw.wffn_up.device = dev;
             lw.wffn_up.owns_mem = true;
             if (u_ti->qtype == 40) lw.wffn_up.nvfp4_scale = probe_nvfp4_scale(gm, u_name);
-            lw.wffn_up.d_ptr = gpu_alloc_upload(dev, u_gpu_stage.data(), u_gpu_bytes);
+            lw.wffn_up.d_ptr = gpu_alloc_upload_slice(
+                dev, gm, u_sh, *u_ti, static_cast<uint64_t>(cpu_ff) * u_row, u_gpu_bytes);
 
             lw.wffn_down.qtype = d_ti->qtype;
             lw.wffn_down.n_in = gpu_ff;
@@ -653,12 +696,6 @@ public:
             return m;
         }
 
-        std::vector<uint8_t> raw;
-        read_gguf_tensor_bytes(gm, name, raw, &ti);
-        if (raw.size() != expected_raw_bytes) {
-            throw std::runtime_error("Truncated payload for " + name);
-        }
-
         GpuMatrix m;
         m.qtype = 30;
         m.n_in = n_in;
@@ -668,11 +705,17 @@ public:
         m.owns_mem = true;
 
         if (qt == 30) {
-            if (raw.size() < min_sel_bytes) {
+            if (expected_raw_bytes < min_sel_bytes) {
                 throw std::runtime_error("Truncated BF16 selector table: " + name);
             }
-            m.d_ptr = gpu_alloc_upload(dev, raw.data(), min_sel_bytes);
+            m.d_ptr = gpu_alloc_upload_slice(dev, gm, shard_idx, *ti, 0, min_sel_bytes);
             return m;
+        }
+
+        std::vector<uint8_t> raw;
+        read_gguf_tensor_bytes(gm, name, raw, &ti);
+        if (raw.size() != expected_raw_bytes) {
+            throw std::runtime_error("Truncated payload for " + name);
         }
 
         std::vector<uint16_t> bf16(static_cast<size_t>(n_in) * static_cast<size_t>(n_out));
@@ -699,7 +742,42 @@ public:
         if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
         num_gpus = gpus;
 
-        auto gm = GgufReader::open(target_gguf);
+#if !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+        PinnedUploadRing upload_ring(num_gpus);
+        struct UploadRingScope {
+            PinnedUploadRing*& ptr;
+            PinnedUploadRing& ring;
+            bool finished = false;
+            UploadRingScope(PinnedUploadRing*& p, PinnedUploadRing& r) : ptr(p), ring(r) {
+                if (ring.active()) ptr = &ring;
+            }
+            void finish() {
+                if (!finished) {
+                    finished = true;
+                    ptr = nullptr;
+                    ring.sync_and_throw();
+                }
+            }
+            ~UploadRingScope() noexcept {
+                ptr = nullptr;
+                if (!finished) ring.destroy_noexcept();
+            }
+        } ring_scope(upload_ring_, upload_ring);
+#endif
+
+#ifdef _WIN32
+        const bool use_mmap_target = true;
+#else
+        bool any_cpu_ffn = false;
+        for (int g : opts.cpu_ffn_groups) {
+            if (g > 0) { any_cpu_ffn = true; break; }
+        }
+        // On Linux, positional pread() with POSIX_FADV_SEQUENTIAL avoids millions of 4 KiB
+        // mmap minor page faults and munmap TLB shootdowns when streaming weights into the
+        // pinned DMA ring; keep mmap only when row-strided CPU FFN slicing is enabled.
+        const bool use_mmap_target = any_cpu_ffn;
+#endif
+        auto gm = GgufReader::open(target_gguf, use_mmap_target);
         const std::string arch = gm.get_str("general.architecture");
         if (arch != "muse-glimmer") {
             throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer'");
@@ -826,6 +904,9 @@ public:
             load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, max_pack_elems,
                        opts.pack_q4k_sm70, opts.tiles70_sm70);
         }
+#if !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+        ring_scope.finish();
+#endif
     }
 
     int pick_draft_device(const std::string& draft_gguf, const GgufReader& gm, int tail_dev,
@@ -840,7 +921,7 @@ public:
         cudaDeviceGetAttribute(&clk0, cudaDevAttrClockRate, 0);
         cudaDeviceGetAttribute(&clk1, cudaDevAttrClockRate, tail_dev);
         if (static_cast<double>(sm0) * clk0 <= static_cast<double>(sm1) * clk1) return tail_dev;
-        auto dm = GgufReader::open(draft_gguf);
+        auto dm = GgufReader::open(draft_gguf, /*use_mmap=*/false);
         size_t draft_bytes = dm.total_tensor_bytes();
         if (host_selector) {
             for (const char* sn : {"selector_predecessor.weight", "selector_successor.weight"}) {
@@ -864,7 +945,11 @@ public:
 
     void load_draft(const std::string& path, int dev, bool host_selector = false,
                     size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true) {
-        auto dm = GgufReader::open(path);
+#ifdef _WIN32
+        auto dm = GgufReader::open(path, /*use_mmap=*/true);
+#else
+        auto dm = GgufReader::open(path, /*use_mmap=*/false);
+#endif
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
             throw std::runtime_error("Expected draft GGUF general.architecture='dflash'");
@@ -961,6 +1046,146 @@ public:
     }
 
 private:
+#if !defined(STRATA_GLIMMER_METAL) && !defined(STRATA_GLIMMER_SYCL)
+    struct PinnedUploadRing {
+        static constexpr size_t kSlotBytes = 16ull * 1024ull * 1024ull; // 2 x 16 MiB = 32 MiB transient
+        int n_devs = 0;
+        bool ok = false;
+        uint8_t* slot_buf[2] = {nullptr, nullptr};
+        cudaStream_t streams[2] = {nullptr, nullptr};
+        cudaEvent_t slot_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        int slot_dev[2] = {-1, -1};
+        bool slot_busy[2] = {false, false};
+        int cur_slot = 0;
+
+        explicit PinnedUploadRing(int gpus) : n_devs(gpus) {
+            if (n_devs < 1 || n_devs > 2) return;
+            for (int s = 0; s < 2; ++s) {
+                void* p = nullptr;
+                if (cudaHostAlloc(&p, kSlotBytes, cudaHostAllocPortable) != cudaSuccess || !p) {
+                    (void)cudaGetLastError();
+                    destroy_noexcept();
+                    return;
+                }
+                slot_buf[s] = static_cast<uint8_t*>(p);
+            }
+            for (int d = 0; d < n_devs; ++d) {
+                if (cudaSetDevice(d) != cudaSuccess ||
+                    cudaStreamCreateWithFlags(&streams[d], cudaStreamNonBlocking) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    destroy_noexcept();
+                    return;
+                }
+                for (int s = 0; s < 2; ++s) {
+                    if (cudaEventCreateWithFlags(&slot_ev[d][s], cudaEventDisableTiming) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        destroy_noexcept();
+                        return;
+                    }
+                }
+            }
+            ok = true;
+        }
+
+        ~PinnedUploadRing() noexcept { destroy_noexcept(); }
+        PinnedUploadRing(const PinnedUploadRing&) = delete;
+        PinnedUploadRing& operator=(const PinnedUploadRing&) = delete;
+
+        bool active() const noexcept { return ok; }
+
+        int acquire_slot() {
+            const int s = cur_slot;
+            cur_slot ^= 1;
+            if (slot_busy[s]) {
+                const int d = slot_dev[s];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                GLIMMER_CUDA_CHECK(cudaEventSynchronize(slot_ev[d][s]));
+                slot_busy[s] = false;
+            }
+            return s;
+        }
+
+        void submit_slot(int dev, void* d_dst, int s, size_t chunk) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_dst, slot_buf[s], chunk, cudaMemcpyHostToDevice, streams[dev]));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(slot_ev[dev][s], streams[dev]));
+            slot_dev[s] = dev;
+            slot_busy[s] = true;
+        }
+
+        void upload_from_reader(int dev, void* d_dst, const GgufReader& gm,
+                                size_t shard_idx, const GgufTensorInfo& ti,
+                                uint64_t rel_off, size_t bytes) {
+            size_t done = 0;
+            while (done < bytes) {
+                const size_t chunk = std::min(bytes - done, kSlotBytes);
+                const int s = acquire_slot();
+                gm.read_tensor_slice(shard_idx, ti, rel_off + done, slot_buf[s], chunk);
+                submit_slot(dev, static_cast<uint8_t*>(d_dst) + done, s, chunk);
+                done += chunk;
+            }
+        }
+
+        void upload_from_host(int dev, void* d_dst, const void* host_ptr, size_t bytes) {
+            const auto* src = static_cast<const uint8_t*>(host_ptr);
+            size_t done = 0;
+            while (done < bytes) {
+                const size_t chunk = std::min(bytes - done, kSlotBytes);
+                const int s = acquire_slot();
+                std::memcpy(slot_buf[s], src + done, chunk);
+                submit_slot(dev, static_cast<uint8_t*>(d_dst) + done, s, chunk);
+                done += chunk;
+            }
+        }
+
+        void sync_and_throw() {
+            cudaError_t first_err = cudaSuccess;
+            for (int d = 0; d < n_devs; ++d) {
+                if (streams[d]) {
+                    cudaError_t e1 = cudaSetDevice(d);
+                    cudaError_t e2 = (e1 == cudaSuccess) ? cudaStreamSynchronize(streams[d]) : e1;
+                    if (first_err == cudaSuccess && e2 != cudaSuccess) first_err = e2;
+                }
+            }
+            destroy_noexcept();
+            if (first_err != cudaSuccess) {
+                GLIMMER_CUDA_CHECK(first_err);
+            }
+        }
+
+        void destroy_noexcept() noexcept {
+            for (int d = 0; d < n_devs; ++d) {
+                if (streams[d]) {
+                    (void)cudaSetDevice(d);
+                    (void)cudaStreamSynchronize(streams[d]);
+                }
+                for (int s = 0; s < 2; ++s) {
+                    if (slot_ev[d][s]) {
+                        (void)cudaSetDevice(d);
+                        (void)cudaEventDestroy(slot_ev[d][s]);
+                        slot_ev[d][s] = nullptr;
+                    }
+                }
+                if (streams[d]) {
+                    (void)cudaSetDevice(d);
+                    (void)cudaStreamDestroy(streams[d]);
+                    streams[d] = nullptr;
+                }
+            }
+            for (int s = 0; s < 2; ++s) {
+                if (slot_buf[s]) {
+                    (void)cudaFreeHost(slot_buf[s]);
+                    slot_buf[s] = nullptr;
+                }
+                slot_busy[s] = false;
+                slot_dev[s] = -1;
+            }
+            ok = false;
+        }
+    };
+    PinnedUploadRing* upload_ring_ = nullptr;
+#endif
     std::vector<void*> allocs_dev0_;
     std::vector<void*> allocs_dev1_;
 };
