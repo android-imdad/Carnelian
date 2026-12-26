@@ -10,6 +10,7 @@
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
+#include "ncx/ncx_tree_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -3806,6 +3807,478 @@ static bool test_ncx_leviathan_top8_tv_distance() {
     return ok;
 }
 
+static bool test_tree_plan_exhaustive() {
+    // Exhaustively test build_tree_plans on ALL 5,913 labeled rooted trees of size n = 1..8 (parent[i] in [0..i-1]).
+    int total = 0;
+    bool ok = true;
+    for (int n = 1; n <= 8; ++n) {
+        int parent[8] = {-1, 0, 0, 0, 0, 0, 0, 0};
+        for (;;) {
+            ncx::TreeGdpPlan plan{};
+            NcTreeAttn attn{};
+            if (!ncx::build_tree_plans(parent, n, plan, attn)) {
+                std::printf("[FAIL] build_tree_plans failed for n=%d\n", n);
+                return false;
+            }
+            if ((int)plan.n != n || (int)attn.n != n || attn.active != 1) { ok = false; break; }
+            // Verify exact 1-checkpoint state machine: each evaluated node u MUST see exact state == parent[u]!
+            int live_state = -1;
+            int bak_state = -999;
+            uint8_t visited = 0;
+            for (int s = 0; s < n; ++s) {
+                const int u = (int)plan.node[s];
+                const uint8_t fl = plan.flags[s];
+                if (fl & ncx::TREE_GDP_RESTORE) {
+                    if (bak_state == -999) { ok = false; break; }
+                    live_state = bak_state;
+                }
+                if (fl & ncx::TREE_GDP_SAVE) {
+                    bak_state = live_state;
+                }
+                if (u < 0 || u >= n || ((visited >> u) & 1u) != 0) { ok = false; break; }
+                if (live_state != parent[u]) {
+                    std::printf("[FAIL] tree n=%d step=%d node=%d saw state=%d expected parent=%d\n",
+                                n, s, u, live_state, parent[u]);
+                    return false;
+                }
+                visited |= (uint8_t)(1u << u);
+                if ((fl & ncx::TREE_GDP_LEAF) == 0) live_state = u;
+            }
+            if (!ok || visited != (uint8_t)((1u << n) - 1u)) { ok = false; break; }
+            // Verify NcTreeAttn ancestor paths
+            for (int i = 0; i < n; ++i) {
+                int cur = i, d = (int)attn.depth[i];
+                if (attn.path[i][d] != (uint8_t)i || attn.path[i][0] != 0) { ok = false; break; }
+                for (int k = d; k > 0; --k) {
+                    cur = parent[cur];
+                    if (attn.path[i][k - 1] != (uint8_t)cur) { ok = false; break; }
+                }
+            }
+            ++total;
+            // Advance odometer over parent[1..n-1]
+            int p = n - 1;
+            while (p >= 1 && parent[p] + 1 >= p) { parent[p] = 0; --p; }
+            if (p < 1) break;
+            ++parent[p];
+        }
+        if (!ok) break;
+    }
+    std::printf("[%s] NCX TreeGdpPlan + NcTreeAttn exhaustive check across ALL %d rooted trees (n=1..8)\n",
+                ok ? "PASS/CHECK" : "FAIL", total);
+    return ok && total == 5914;
+}
+
+static bool test_tree_dsa_mqa_and_compact_parity() {
+    // Verify 0-ULP bit-exact parity of tree nc_mqa_attention (BF16/Q8_0/Q4_0 KV) and nc_dsa_compact_kv_path
+    // against sequential T=1 execution on a 7-node multi-branch tree: 0->1->2->3, 0->4->5, 1->6.
+    const int parent[7] = {-1, 0, 1, 2, 0, 4, 1};
+    const int T = 7, pos0 = 40, H = 16, D = 256, IDX_D = 128;
+    ncx::TreeGdpPlan gdp_plan{};
+    NcTreeAttn tree{};
+    if (!ncx::build_tree_plans(parent, T, gdp_plan, tree)) return false;
+
+    std::mt19937 rng(20261214);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<uint16_t> h_k_hist((size_t)(pos0 + T) * D), h_v_hist((size_t)(pos0 + T) * D);
+    std::vector<uint16_t> h_ik_hist((size_t)(pos0 + T) * IDX_D);
+    std::vector<uint16_t> h_q((size_t)T * H * D);
+    for (auto& x : h_k_hist) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_v_hist) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_ik_hist) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_q) x = f32_to_bf16(nd(rng));
+
+    __nv_bfloat16 *d_q = nullptr, *d_k_in = nullptr, *d_v_in = nullptr, *d_o_tree = nullptr, *d_o_ref = nullptr;
+    __nv_bfloat16 *d_ikc = nullptr, *d_ik_in = nullptr;
+    float *d_sp_o = nullptr, *d_sp_ml = nullptr;
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_k_in, (size_t)(pos0 + T) * D * 2);
+    cudaMalloc(&d_v_in, (size_t)(pos0 + T) * D * 2);
+    cudaMalloc(&d_ik_in, (size_t)(pos0 + T) * IDX_D * 2);
+    cudaMalloc(&d_ikc, (size_t)(pos0 + T) * IDX_D * 2);
+    cudaMalloc(&d_o_tree, (size_t)T * H * D * 2);
+    cudaMalloc(&d_o_ref, (size_t)H * D * 2);
+    cudaMalloc(&d_sp_o, (size_t)T * H * 32 * D * sizeof(float));
+    cudaMalloc(&d_sp_ml, (size_t)T * H * 32 * 2 * sizeof(float));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k_in, h_k_hist.data(), h_k_hist.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v_hist.data(), h_v_hist.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ik_in, h_ik_hist.data(), h_ik_hist.size() * 2, cudaMemcpyHostToDevice);
+
+    bool ok = true;
+    int total_byte_diffs = 0;
+    const NcKvType types[3] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+    for (NcKvType kt : types) {
+        const size_t rb = nc_kv_row_bytes(D, kt);
+        void *d_kc_tree = nullptr, *d_vc_tree = nullptr, *d_kc_ref = nullptr, *d_vc_ref = nullptr;
+        cudaMalloc(&d_kc_tree, (size_t)(pos0 + T) * rb);
+        cudaMalloc(&d_vc_tree, (size_t)(pos0 + T) * rb);
+        cudaMalloc(&d_kc_ref, (size_t)(pos0 + T) * rb);
+        cudaMalloc(&d_vc_ref, (size_t)(pos0 + T) * rb);
+        nc_kv_cache_append(d_k_in, d_v_in, d_kc_tree, d_vc_tree, 0, pos0 + T, D, 0, kt);
+        nc_mqa_attention(d_q, d_kc_tree, d_vc_tree, nullptr, 0, d_o_tree, d_sp_o, d_sp_ml,
+                         pos0, T, H, D, 0, nullptr, kt, false, &tree);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> got_tree((size_t)T * H * D);
+        cudaMemcpy(got_tree.data(), d_o_tree, got_tree.size() * 2, cudaMemcpyDeviceToHost);
+
+        // Compare EVERY tree node against sequential T=1 along its exact ancestor path!
+        for (int node = 0; node < T; ++node) {
+            nc_kv_cache_append(d_k_in, d_v_in, d_kc_ref, d_vc_ref, 0, pos0, D, 0, kt);
+            const int d_node = (int)tree.depth[node];
+            for (int k = 0; k <= d_node; ++k) {
+                const int src_row = pos0 + (int)tree.path[node][k];
+                nc_kv_cache_append(d_k_in + (size_t)src_row * D, d_v_in + (size_t)src_row * D,
+                                   d_kc_ref, d_vc_ref, pos0 + k, 1, D, 0, kt);
+            }
+            nc_mqa_attention(d_q + (size_t)node * H * D, d_kc_ref, d_vc_ref, nullptr, 0,
+                             d_o_ref, d_sp_o, d_sp_ml, pos0 + d_node, 1, H, D, 0, nullptr, kt, false, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> got_ref((size_t)H * D);
+            cudaMemcpy(got_ref.data(), d_o_ref, got_ref.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t j = 0; j < got_ref.size(); ++j) {
+                if (got_ref[j] != got_tree[(size_t)node * H * D + j]) ++total_byte_diffs;
+            }
+        }
+
+        // Verify nc_dsa_compact_kv_path for winning secondary branch path [0, 4, 5] (n_commit = 3)!
+        nc_idx_k_cache_append(d_ik_in, d_ikc, 0, pos0 + T, IDX_D, 0);
+        NcDsaKvDesc h_desc{d_kc_tree, d_vc_tree, d_ikc};
+        NcDsaKvDesc* d_desc = nullptr;
+        cudaMalloc(&d_desc, sizeof(NcDsaKvDesc));
+        cudaMemcpy(d_desc, &h_desc, sizeof(NcDsaKvDesc), cudaMemcpyHostToDevice);
+        const uint64_t path_045 = (uint64_t)0 | ((uint64_t)4 << 8) | ((uint64_t)5 << 16);
+        nc_dsa_compact_kv_path(d_desc, 1, pos0, 3, path_045, D, IDX_D, kt, 0);
+        cudaDeviceSynchronize();
+        // Reference KV for path [0, 4, 5]:
+        nc_kv_cache_append(d_k_in, d_v_in, d_kc_ref, d_vc_ref, 0, pos0, D, 0, kt);
+        const int p045[3] = {0, 4, 5};
+        for (int k = 0; k < 3; ++k) {
+            nc_kv_cache_append(d_k_in + (size_t)(pos0 + p045[k]) * D, d_v_in + (size_t)(pos0 + p045[k]) * D,
+                               d_kc_ref, d_vc_ref, pos0 + k, 1, D, 0, kt);
+        }
+        cudaDeviceSynchronize();
+        std::vector<uint8_t> c_k1((size_t)(pos0 + 3) * rb), c_k2((size_t)(pos0 + 3) * rb);
+        std::vector<uint8_t> c_v1((size_t)(pos0 + 3) * rb), c_v2((size_t)(pos0 + 3) * rb);
+        cudaMemcpy(c_k1.data(), d_kc_tree, c_k1.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(c_k2.data(), d_kc_ref, c_k2.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(c_v1.data(), d_vc_tree, c_v1.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(c_v2.data(), d_vc_ref, c_v2.size(), cudaMemcpyDeviceToHost);
+        if (c_k1 != c_k2 || c_v1 != c_v2) ok = false;
+        std::vector<uint16_t> c_ik((size_t)(pos0 + 3) * IDX_D);
+        cudaMemcpy(c_ik.data(), d_ikc, c_ik.size() * 2, cudaMemcpyDeviceToHost);
+        for (int k = 0; k < 3; ++k) {
+            for (int d = 0; d < IDX_D; ++d) {
+                if (c_ik[(size_t)(pos0 + k) * IDX_D + d] != h_ik_hist[(size_t)(pos0 + p045[k]) * IDX_D + d]) ok = false;
+            }
+        }
+        cudaFree(d_desc);
+        cudaFree(d_kc_tree); cudaFree(d_vc_tree); cudaFree(d_kc_ref); cudaFree(d_vc_ref);
+    }
+
+    // Sparse-boundary DSA_TOPK=2048 parity: pos0=2046, T=7 -> depths [0,1,2,3,1,2,2] => kv_len [2047,2048,2049,2050,2048,2049,2049]
+    // mixes dense (<= 2048 with -1 padding) and sparse (> 2048) nodes in the SAME tree window!
+    int sparse_boundary_diffs = 0;
+    {
+        const int sp_pos0 = 2046, TOPK = 2048;
+        std::vector<uint16_t> h_sk((size_t)(sp_pos0 + T) * D), h_sv((size_t)(sp_pos0 + T) * D);
+        for (auto& x : h_sk) x = f32_to_bf16(nd(rng));
+        for (auto& x : h_sv) x = f32_to_bf16(nd(rng));
+        std::vector<int32_t> h_sp((size_t)T * TOPK, -1);
+        for (int node = 0; node < T; ++node) {
+            const int kv_len = sp_pos0 + (int)tree.depth[node] + 1;
+            if (kv_len <= TOPK) {
+                for (int j = 0; j < kv_len; ++j) h_sp[(size_t)node * TOPK + j] = j;
+            } else {
+                // Drop 1..2 interior indices while keeping ancestors >= sp_pos0 so tree mapping is exercised!
+                std::vector<int32_t> perm((size_t)kv_len);
+                for (int j = 0; j < kv_len; ++j) perm[(size_t)j] = j;
+                std::shuffle(perm.begin(), perm.begin() + sp_pos0, rng);
+                std::vector<int32_t> pick(perm.begin(), perm.begin() + (TOPK - ((int)tree.depth[node] + 1)));
+                for (int k = 0; k <= (int)tree.depth[node]; ++k) pick.push_back(sp_pos0 + k);
+                std::sort(pick.begin(), pick.end());
+                for (int k = 0; k < TOPK; ++k) h_sp[(size_t)node * TOPK + k] = pick[(size_t)k];
+            }
+        }
+        __nv_bfloat16 *d_sk_in = nullptr, *d_sv_in = nullptr;
+        int32_t* d_sp = nullptr;
+        cudaMalloc(&d_sk_in, h_sk.size() * 2);
+        cudaMalloc(&d_sv_in, h_sv.size() * 2);
+        cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t));
+        cudaMemcpy(d_sk_in, h_sk.data(), h_sk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sv_in, h_sv.data(), h_sv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        for (NcKvType kt : types) {
+            const size_t rb = nc_kv_row_bytes(D, kt);
+            void *d_kc_t = nullptr, *d_vc_t = nullptr, *d_kc_r = nullptr, *d_vc_r = nullptr;
+            cudaMalloc(&d_kc_t, (size_t)(sp_pos0 + T) * rb);
+            cudaMalloc(&d_vc_t, (size_t)(sp_pos0 + T) * rb);
+            cudaMalloc(&d_kc_r, (size_t)(sp_pos0 + T) * rb);
+            cudaMalloc(&d_vc_r, (size_t)(sp_pos0 + T) * rb);
+            nc_kv_cache_append(d_sk_in, d_sv_in, d_kc_t, d_vc_t, 0, sp_pos0 + T, D, 0, kt);
+            nc_mqa_attention(d_q, d_kc_t, d_vc_t, d_sp, TOPK, d_o_tree, d_sp_o, d_sp_ml,
+                             sp_pos0, T, H, D, 0, nullptr, kt, false, &tree);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> got_tree((size_t)T * H * D);
+            cudaMemcpy(got_tree.data(), d_o_tree, got_tree.size() * 2, cudaMemcpyDeviceToHost);
+            nc_kv_cache_append(d_sk_in, d_sv_in, d_kc_r, d_vc_r, 0, sp_pos0, D, 0, kt);
+            for (int node = 0; node < T; ++node) {
+                const int d_node = (int)tree.depth[node];
+                const int kv_len = sp_pos0 + d_node + 1;
+                for (int k = 0; k <= d_node; ++k) {
+                    const int src_row = sp_pos0 + (int)tree.path[node][k];
+                    nc_kv_cache_append(d_sk_in + (size_t)src_row * D, d_sv_in + (size_t)src_row * D,
+                                       d_kc_r, d_vc_r, sp_pos0 + k, 1, D, 0, kt);
+                }
+                const int32_t* ref_sp = (kv_len > TOPK) ? (d_sp + (size_t)node * TOPK) : nullptr;
+                nc_mqa_attention(d_q + (size_t)node * H * D, d_kc_r, d_vc_r, ref_sp, TOPK,
+                                 d_o_ref, d_sp_o, d_sp_ml, sp_pos0 + d_node, 1, H, D, 0, nullptr, kt, false, nullptr);
+                cudaDeviceSynchronize();
+                std::vector<uint16_t> got_ref((size_t)H * D);
+                cudaMemcpy(got_ref.data(), d_o_ref, got_ref.size() * 2, cudaMemcpyDeviceToHost);
+                for (size_t j = 0; j < got_ref.size(); ++j) {
+                    if (got_ref[j] != got_tree[(size_t)node * H * D + j]) ++sparse_boundary_diffs;
+                }
+            }
+            cudaFree(d_kc_t); cudaFree(d_vc_t); cudaFree(d_kc_r); cudaFree(d_vc_r);
+        }
+        cudaFree(d_sk_in); cudaFree(d_sv_in); cudaFree(d_sp);
+    }
+
+    cudaFree(d_q); cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_ik_in); cudaFree(d_ikc);
+    cudaFree(d_o_tree); cudaFree(d_o_ref); cudaFree(d_sp_o); cudaFree(d_sp_ml);
+    ok = ok && (total_byte_diffs == 0) && (sparse_boundary_diffs == 0);
+    std::printf("[%s] NCX Tree DSA MQA (dense + sparse-boundary 2048, BF16/Q8_0/Q4_0) & KV compaction vs T=1: dense_diffs=%d sparse_diffs=%d\n",
+                ok ? "PASS/CHECK" : "FAIL", total_byte_diffs, sparse_boundary_diffs);
+    return ok;
+}
+
+static bool test_tree_specinfer_multi_branch_tv_zero() {
+    // 1. EXACT analytical enumeration over ALL without-replacement (d1, d2, d3) outcomes: prove TV == 0 (< 1e-12)!
+    const int V = 6;
+    const double P_cases[4][V] = {
+        {0.42, 0.25, 0.15, 0.10, 0.05, 0.03},
+        {0.05, 0.10, 0.45, 0.20, 0.15, 0.05},
+        {0.91, 0.04, 0.02, 0.01, 0.01, 0.01},
+        {0.00, 0.50, 0.30, 0.20, 0.00, 0.00},
+    };
+    const double Q_cases[4][V] = {
+        {0.35, 0.30, 0.20, 0.10, 0.05, 0.00},
+        {0.40, 0.25, 0.20, 0.10, 0.05, 0.00},
+        {0.50, 0.25, 0.15, 0.05, 0.05, 0.00},
+        {0.60, 0.20, 0.15, 0.05, 0.00, 0.00},
+    };
+    double max_analytical_err = 0.0;
+    for (int ci = 0; ci < 4; ++ci) {
+        const double* p = P_cases[ci];
+        const double* q = Q_cases[ci];
+        double out[V] = {};
+        // Exact analytical recursion for M=3 without-replacement draws (d1, d2, d3)
+        auto norm_res = [&](const double* pin, const double* qin, double* pout) -> double {
+            double s = 0.0;
+            for (int x = 0; x < V; ++x) { pout[x] = std::max(0.0, pin[x] - qin[x]); s += pout[x]; }
+            if (s > 0.0) for (int x = 0; x < V; ++x) pout[x] /= s;
+            return s;
+        };
+        for (int d1 = 0; d1 < V; ++d1) {
+            if (!(q[d1] > 0.0)) continue;
+            const double w1 = q[d1];
+            const double a1 = std::min(1.0, p[d1] / q[d1]);
+            out[d1] += w1 * a1;
+            const double r1_mass = w1 * (1.0 - a1);
+            if (!(r1_mass > 0.0)) continue;
+            double p1[V]; norm_res(p, q, p1);
+            double q2[V] = {}, s2 = 0.0;
+            for (int x = 0; x < V; ++x) if (x != d1) { q2[x] = q[x]; s2 += q[x]; }
+            if (!(s2 > 1e-12)) { for (int x = 0; x < V; ++x) out[x] += r1_mass * p1[x]; continue; }
+            for (int x = 0; x < V; ++x) q2[x] /= s2;
+            for (int d2 = 0; d2 < V; ++d2) {
+                if (!(q2[d2] > 0.0)) continue;
+                const double w2 = r1_mass * q2[d2];
+                const double a2 = std::min(1.0, p1[d2] / q2[d2]);
+                out[d2] += w2 * a2;
+                const double r2_mass = w2 * (1.0 - a2);
+                if (!(r2_mass > 0.0)) continue;
+                double p2[V]; norm_res(p1, q2, p2);
+                double q3[V] = {}, s3 = 0.0;
+                for (int x = 0; x < V; ++x) if (x != d1 && x != d2) { q3[x] = q[x]; s3 += q[x]; }
+                if (!(s3 > 1e-12)) { for (int x = 0; x < V; ++x) out[x] += r2_mass * p2[x]; continue; }
+                for (int x = 0; x < V; ++x) q3[x] /= s3;
+                for (int d3 = 0; d3 < V; ++d3) {
+                    if (!(q3[d3] > 0.0)) continue;
+                    const double w3 = r2_mass * q3[d3];
+                    const double a3 = std::min(1.0, p2[d3] / q3[d3]);
+                    out[d3] += w3 * a3;
+                    const double r3_mass = w3 * (1.0 - a3);
+                    if (!(r3_mass > 0.0)) continue;
+                    double p3[V]; norm_res(p2, q3, p3);
+                    for (int x = 0; x < V; ++x) out[x] += r3_mass * p3[x];
+                }
+            }
+        }
+        for (int x = 0; x < V; ++x) max_analytical_err = std::max(max_analytical_err, std::abs(out[x] - p[x]));
+    }
+
+    // 2. Monte Carlo test calling production draw_sibling_without_replacement + verify_siblings_lossless (300k draws)
+    std::mt19937_64 drng(1234567ULL), vrng(7654321ULL);
+    double worst_mc_tv = 0.0;
+    const int ids[V] = {10, 20, 30, 40, 50, 60};
+    for (int ci = 0; ci < 4; ++ci) {
+        ncx::TreeDraftDist base{};
+        base.n = V;
+        for (int i = 0; i < V; ++i) { base.ids[i] = ids[i]; base.q[i] = Q_cases[ci][i]; }
+        int hist[V] = {};
+        const int N = 300000;
+        for (int it = 0; it < N; ++it) {
+            int sib_tok[3];
+            ncx::TreeDraftDist sib_dd[3];
+            int excl[3];
+            int M = 0;
+            for (int m = 0; m < 3; ++m) {
+                int tk = -1;
+                ncx::TreeDraftDist dd{};
+                if (!ncx::draw_sibling_without_replacement(base, excl, M, drng, dd, tk)) break;
+                sib_tok[M] = tk;
+                sib_dd[M] = dd;
+                excl[M] = tk;
+                ++M;
+            }
+            int bonus = 0;
+            ncx::verify_siblings_lossless(ids, P_cases[ci], V, sib_tok, sib_dd, M, vrng, bonus);
+            for (int i = 0; i < V; ++i) if (ids[i] == bonus) { ++hist[i]; break; }
+        }
+        double tv = 0.0;
+        for (int i = 0; i < V; ++i) tv += 0.5 * std::abs((double)hist[i] / (double)N - P_cases[ci][i]);
+        worst_mc_tv = std::max(worst_mc_tv, tv);
+    }
+    const bool ok = (max_analytical_err < 1e-12) && (worst_mc_tv < 0.004);
+    std::printf("[%s] NCX Tree SpecInfer multi-branch (M=3 w/o repl): analytical_max_err=%.2e mc_worst_TV=%.5f\n",
+                ok ? "PASS/CHECK" : "FAIL", max_analytical_err, worst_mc_tv);
+    return ok;
+}
+
+static bool test_batch_slots_dsa_mqa_parity() {
+    // Verify 0-ULP bit-exact parity of continuous batching DSA kernels (nc_kv_cache_append_batch_slots,
+    // nc_idx_k_cache_append_batch_slots, nc_mqa_attention_batch_slots) on B=12 heterogeneous slots
+    // (non-sequential slot_id permutation + mixed dense & sparse slots in one batch) across BF16, Q8_0, and Q4_0 KV!
+    const int n_slots = 16, B = 12, slot_ctx = 160, H = 16, D = 256, IDX_D = 128, TOPK = 64;
+    const int sids[B] = {15, 2, 11, 0, 7, 14, 3, 9, 5, 13, 1, 8};
+    const int spos[B] = {12, 95, 63, 64, 5, 128, 31, 80, 150, 44, 70, 0};
+
+    NcBatchSlots bs{};
+    bs.B = B;
+    bs.slot_ctx = slot_ctx;
+    for (int b = 0; b < B; ++b) {
+        bs.slot_id[b] = sids[b];
+        bs.slot_pos[b] = spos[b];
+        bs.has_sparse[b] = (spos[b] + 1 > TOPK) ? 1u : 0u;
+    }
+
+    std::mt19937 rng(20261215);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<uint16_t> h_k_pool((size_t)n_slots * slot_ctx * D);
+    std::vector<uint16_t> h_v_pool((size_t)n_slots * slot_ctx * D);
+    std::vector<uint16_t> h_ik_pool((size_t)n_slots * slot_ctx * IDX_D);
+    std::vector<uint16_t> h_q((size_t)B * H * D);
+    std::vector<uint16_t> h_k_new((size_t)B * D), h_v_new((size_t)B * D), h_ik_new((size_t)B * IDX_D);
+    for (auto& x : h_k_pool) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_v_pool) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_ik_pool) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_q) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_k_new) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_v_new) x = f32_to_bf16(nd(rng));
+    for (auto& x : h_ik_new) x = f32_to_bf16(nd(rng));
+
+    // Build deterministic sparse top-K indices per slot (sorted ascending within [0..spos[b]])
+    std::vector<int32_t> h_sparse((size_t)B * TOPK, 0);
+    for (int b = 0; b < B; ++b) {
+        if (bs.has_sparse[b]) {
+            std::vector<int32_t> perm((size_t)(spos[b] + 1));
+            for (int j = 0; j <= spos[b]; ++j) perm[(size_t)j] = j;
+            std::shuffle(perm.begin(), perm.end(), rng);
+            std::sort(perm.begin(), perm.begin() + TOPK);
+            for (int k = 0; k < TOPK; ++k) h_sparse[(size_t)b * TOPK + k] = perm[(size_t)k];
+        }
+    }
+
+    __nv_bfloat16 *d_q = nullptr, *d_k_pool = nullptr, *d_v_pool = nullptr, *d_k_new = nullptr, *d_v_new = nullptr;
+    __nv_bfloat16 *d_ikc = nullptr, *d_ik_new = nullptr, *d_o_batch = nullptr, *d_o_ref = nullptr;
+    int32_t* d_sparse = nullptr;
+    float *d_sp_o = nullptr, *d_sp_ml = nullptr;
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_k_pool, h_k_pool.size() * 2);
+    cudaMalloc(&d_v_pool, h_v_pool.size() * 2);
+    cudaMalloc(&d_k_new, h_k_new.size() * 2);
+    cudaMalloc(&d_v_new, h_v_new.size() * 2);
+    cudaMalloc(&d_ikc, h_ik_pool.size() * 2);
+    cudaMalloc(&d_ik_new, h_ik_new.size() * 2);
+    cudaMalloc(&d_sparse, h_sparse.size() * sizeof(int32_t));
+    cudaMalloc(&d_o_batch, (size_t)B * H * D * 2);
+    cudaMalloc(&d_o_ref, (size_t)H * D * 2);
+    cudaMalloc(&d_sp_o, (size_t)B * 32 * H * D * sizeof(float));
+    cudaMalloc(&d_sp_ml, (size_t)B * 32 * H * 2 * sizeof(float));
+
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k_pool, h_k_pool.data(), h_k_pool.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_pool, h_v_pool.data(), h_v_pool.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k_new, h_k_new.data(), h_k_new.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_new, h_v_new.data(), h_v_new.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ikc, h_ik_pool.data(), h_ik_pool.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ik_new, h_ik_new.data(), h_ik_new.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sparse, h_sparse.data(), h_sparse.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    // Check nc_idx_k_cache_append_batch_slots writes exact rows and leaves untouched slots intact
+    nc_idx_k_cache_append_batch_slots(d_ik_new, d_ikc, bs, IDX_D, 0);
+    cudaDeviceSynchronize();
+    std::vector<uint16_t> got_ik(h_ik_pool.size());
+    cudaMemcpy(got_ik.data(), d_ikc, got_ik.size() * 2, cudaMemcpyDeviceToHost);
+    int ik_diffs = 0;
+    for (int b = 0; b < B; ++b) {
+        const size_t dst_row = (size_t)sids[b] * (size_t)slot_ctx + (size_t)spos[b];
+        for (int d = 0; d < IDX_D; ++d) {
+            if (got_ik[dst_row * IDX_D + d] != h_ik_new[(size_t)b * IDX_D + d]) ++ik_diffs;
+        }
+    }
+
+    int mqa_diffs = 0;
+    const NcKvType types[3] = {NcKvType::BF16, NcKvType::Q8_0, NcKvType::Q4_0};
+    for (NcKvType kt : types) {
+        const size_t rb = nc_kv_row_bytes(D, kt);
+        void *d_kc = nullptr, *d_vc = nullptr;
+        cudaMalloc(&d_kc, (size_t)n_slots * slot_ctx * rb);
+        cudaMalloc(&d_vc, (size_t)n_slots * slot_ctx * rb);
+        nc_kv_cache_append(d_k_pool, d_v_pool, d_kc, d_vc, 0, n_slots * slot_ctx, D, 0, kt);
+        nc_kv_cache_append_batch_slots(d_k_new, d_v_new, d_kc, d_vc, bs, D, 0, kt);
+        nc_mqa_attention_batch_slots(d_q, d_kc, d_vc, d_sparse, TOPK, d_o_batch, d_sp_o, d_sp_ml, bs, H, D, 0, kt);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> got_batch((size_t)B * H * D);
+        cudaMemcpy(got_batch.data(), d_o_batch, got_batch.size() * 2, cudaMemcpyDeviceToHost);
+
+        for (int b = 0; b < B; ++b) {
+            const size_t slot_byte_off = (size_t)sids[b] * (size_t)slot_ctx * rb;
+            const void* slot_kc = static_cast<const uint8_t*>(d_kc) + slot_byte_off;
+            const void* slot_vc = static_cast<const uint8_t*>(d_vc) + slot_byte_off;
+            const int32_t* sp_ptr = bs.has_sparse[b] ? (d_sparse + (size_t)b * TOPK) : nullptr;
+            nc_mqa_attention(d_q + (size_t)b * H * D, slot_kc, slot_vc, sp_ptr, TOPK, d_o_ref, d_sp_o, d_sp_ml,
+                             spos[b], 1, H, D, 0, nullptr, kt, false, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> got_ref((size_t)H * D);
+            cudaMemcpy(got_ref.data(), d_o_ref, got_ref.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t j = 0; j < got_ref.size(); ++j) {
+                if (got_ref[j] != got_batch[(size_t)b * H * D + j]) ++mqa_diffs;
+            }
+        }
+        cudaFree(d_kc); cudaFree(d_vc);
+    }
+
+    cudaFree(d_q); cudaFree(d_k_pool); cudaFree(d_v_pool); cudaFree(d_k_new); cudaFree(d_v_new);
+    cudaFree(d_ikc); cudaFree(d_ik_new); cudaFree(d_sparse);
+    cudaFree(d_o_batch); cudaFree(d_o_ref); cudaFree(d_sp_o); cudaFree(d_sp_ml);
+    const bool ok = (ik_diffs == 0 && mqa_diffs == 0);
+    std::printf("[%s] NCX Continuous Batching DSA MQA (B=%d mixed dense/sparse, BF16/Q8_0/Q4_0) vs T=1: ik_diffs=%d mqa_diffs=%d\n",
+                ok ? "PASS/CHECK" : "FAIL", B, ik_diffs, mqa_diffs);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3861,6 +4334,10 @@ int main() {
     ok &= test_iq1s_codec_parity();
     ok &= test_bf16_fused_bit_exact();
     ok &= test_ncx_leviathan_top8_tv_distance();
+    ok &= test_tree_plan_exhaustive();
+    ok &= test_tree_dsa_mqa_and_compact_parity();
+    ok &= test_tree_specinfer_multi_branch_tv_zero();
+    ok &= test_batch_slots_dsa_mqa_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

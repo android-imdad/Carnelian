@@ -929,6 +929,14 @@ def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float 
         if isinstance(n, bool) or not isinstance(n, int) or n <= 1:
             return []
         return ["--parallel", str(min(n, 64))]
+    if str(cfg.get("arch") or "").lower() == "nemochonk":
+        # NemoChonk (ncx) supports native 1..16 continuous batching (`--parallel 1..16`).
+        if "--parallel" in args or "--batch" in args or "--slots" in args:
+            return []
+        n = cfg.get("parallel")
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 1:
+            return []
+        return ["--parallel", str(min(n, 16))]
     if "--batch" in args or "--slots" in args:
         return []
     n = cfg.get("parallel")

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 284" width="1120" height="284" role="img" aria-label="Carnelian v2026.12.14 — AMD RX 7900 XTX (gfx1100) fork of Strata v0.2.43">
+<defs>
+  <style>
+    .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-variant-ligatures: none; }
+  </style>
+  <clipPath id="roundClip"><rect width="1120" height="284" rx="16"/></clipPath>
+  <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="100%" stop-color="#111622"/>
+  </linearGradient>
+  <linearGradient id="carnGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#f43f5e"/>
+    <stop offset="50%" stop-color="#ea580c"/>
+    <stop offset="100%" stop-color="#f59e0b"/>
+  </linearGradient>
+  <linearGradient id="carnLine" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#e11d48"/>
+    <stop offset="55%" stop-color="#f97316"/>
+    <stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <radialGradient id="glowL" cx="14%" cy="15%" r="55%">
+    <stop offset="0%" stop-color="#e11d48" stop-opacity="0.16"/>
+    <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="glowR" cx="88%" cy="20%" r="48%">
+    <stop offset="0%" stop-color="#f97316" stop-opacity="0.12"/>
+    <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<g clip-path="url(#roundClip)">
+  <rect width="1120" height="284" fill="url(#bgGrad)"/>
+  <rect width="1120" height="284" fill="url(#glowL)"/>
+  <rect width="1120" height="284" fill="url(#glowR)"/>
+  <rect x="0" y="0" width="1120" height="4" fill="url(#carnLine)"/>
+</g>
+<rect x="0.6" y="0.6" width="1118.8" height="282.8" rx="15.5" fill="none" stroke="#2a3241" stroke-width="1.2"/>
+<g transform="translate(34, 34)">
+  <rect width="62" height="62" rx="14" fill="#1b1519" stroke="#f43f5e" stroke-opacity="0.45" stroke-width="1.2"/>
+  <polygon points="31,9 51,23 44,50 18,50 11,23" fill="url(#carnGrad)"/>
+  <polygon points="31,9 41,23 31,34 21,23" fill="#ffe4e6" fill-opacity="0.34"/>
+  <polygon points="31,9 51,23 41,23" fill="#ffffff" fill-opacity="0.16"/>
+  <polygon points="11,23 21,23 18,50" fill="#000000" fill-opacity="0.18"/>
+  <polygon points="41,23 51,23 44,50" fill="#000000" fill-opacity="0.28"/>
+  <polygon points="21,23 31,34 41,23 44,50 18,50" fill="#7f1d1d" fill-opacity="0.18"/>
+</g>
+<text x="114" y="64" class="f" font-size="34" font-weight="800" fill="#f0f6fc" letter-spacing="-0.5">Carnelian</text>
+<text x="114" y="88" class="f" font-size="14" fill="#c9d1d9">High-speed AMD RX 7900 XTX (<tspan class="m" font-size="12.5" fill="#fda4af">gfx1100</tspan>) fork of Strata · Linux ROCm · Open Source</text>
+<rect x="650" y="40" width="114" height="26" rx="13" fill="#2d141d" stroke="#e11d48" stroke-width="1"/>
+<text x="707" y="56.7" text-anchor="middle" class="m" font-size="10.4" font-weight="600" fill="#fda4af">v2026.12.14</text>
+<rect x="774" y="40" width="134" height="26" rx="13" fill="#1e1633" stroke="#7c3aed" stroke-width="1"/>
+<text x="841" y="56.7" text-anchor="middle" class="m" font-size="10.2" font-weight="600" fill="#c4b5fd">STRATA v0.2.43</text>
+<rect x="918" y="40" width="168" height="26" rx="13" fill="#0d2820" stroke="#059669" stroke-width="1"/>
+<text x="1002" y="56.7" text-anchor="middle" class="m" font-size="10.2" font-weight="600" fill="#6ee7b7">WAVE32 + WMMA · EXACT</text>
+<text x="1086" y="89" text-anchor="end" class="m" font-size="10.5" fill="#8b949e">RX 7900 XTX 24 GB · Ryzen 7 9800X3D · ROCm 10.2 · 327 W</text>
+<line x1="34" y1="118" x2="1086" y2="118" stroke="#2a3241" stroke-width="1"/>
+
+<!-- Tile 0: Qwen4-35B -->
+<clipPath id="kc0"><rect x="34" y="138" width="250" height="114" rx="12"/></clipPath>
+<g clip-path="url(#kc0)"><rect x="34" y="138" width="250" height="114" fill="#141922"/><rect x="34" y="138" width="250" height="3" fill="#38bdf8"/></g>
+<rect x="34" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="50" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Qwen4-35B · &lt;think&gt;</text>
+<rect x="206" y="155.5" width="64" height="17" rx="8.5" fill="#0b2232" stroke="#0284c7" stroke-width="1"/>
+<text x="238" y="167.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#7dd3fc">pk 351.4</text>
+<text x="50" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">311.7<tspan dx="5" font-size="13.5" font-weight="600" fill="#38bdf8">tok/s</tspan></text>
+<rect x="48" y="220" width="222" height="21" rx="6" fill="#0b2232" stroke="#0284c7" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="159" y="234.2" text-anchor="middle" class="m" font-size="9.2" fill="#38bdf8">DF2 301.9 · 16K pf 6.74K · 250K</text>
+
+<!-- Tile 1: Muse-Glimmer 30B -->
+<clipPath id="kc1"><rect x="301.3" y="138" width="250" height="114" rx="12"/></clipPath>
+<g clip-path="url(#kc1)"><rect x="301.3" y="138" width="250" height="114" fill="#141922"/><rect x="301.3" y="138" width="250" height="3" fill="#34d399"/></g>
+<rect x="301.3" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="317.3" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Muse-Glimmer · 30B</text>
+<rect x="465.3" y="155.5" width="72" height="17" rx="8.5" fill="#0a251e" stroke="#059669" stroke-width="1"/>
+<text x="501.3" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#6ee7b7">Q4: 95.7 t/s</text>
+<text x="317.3" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">697.6<tspan dx="5" font-size="13.5" font-weight="600" fill="#34d399">tok/s</tspan></text>
+<rect x="315.3" y="220" width="222" height="21" rx="6" fill="#0a251e" stroke="#059669" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="426.3" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#34d399">C=64 T=0.7 · DF2 Q4 95.7 / IQ3 83.1</text>
+
+<!-- Tile 2: NemoChonk 95B -->
+<clipPath id="kc2"><rect x="568.7" y="138" width="250" height="114" rx="12"/></clipPath>
+<g clip-path="url(#kc2)"><rect x="568.7" y="138" width="250" height="114" fill="#141922"/><rect x="568.7" y="138" width="250" height="3" fill="#fb7185"/></g>
+<rect x="568.7" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="584.7" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">NemoChonk 95B · B=16</text>
+<rect x="732.7" y="155.5" width="72" height="17" rx="8.5" fill="#2c101b" stroke="#e11d48" stroke-width="1"/>
+<text x="768.7" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#fda4af">16/16 EXACT</text>
+<text x="584.7" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">436.4<tspan dx="5" font-size="13.5" font-weight="600" fill="#fb7185">tok/s</tspan></text>
+<rect x="582.7" y="220" width="222" height="21" rx="6" fill="#2c101b" stroke="#e11d48" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="693.7" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#fda4af">Tree DMTP 184.4 · T=0.7 165.9 · 0 SSD</text>
+
+<!-- Tile 3: Flash-Next 125B + Hy4/EXL3 -->
+<clipPath id="kc3"><rect x="836" y="138" width="250" height="114" rx="12"/></clipPath>
+<g clip-path="url(#kc3)"><rect x="836" y="138" width="250" height="114" fill="#141922"/><rect x="836" y="138" width="250" height="3" fill="#a78bfa"/></g>
+<rect x="836" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="852" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Flash-Next 125B · EXL3</text>
+<rect x="1008" y="155.5" width="64" height="17" rx="8.5" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
+<text x="1040" y="167.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#c4b5fd">pk 166.9</text>
+<text x="852" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">149.1<tspan dx="5" font-size="13.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
+<rect x="850" y="220" width="222" height="21" rx="6" fill="#1d1431" stroke="#7c3aed" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="961" y="234.2" text-anchor="middle" class="m" font-size="9.2" fill="#c4b5fd">EXL3 AVX-512 55× · Hy4 Q8 19.7×</text>
+</svg>

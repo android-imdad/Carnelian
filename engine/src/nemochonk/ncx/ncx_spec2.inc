@@ -18,17 +18,30 @@
 static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
-    if (m.d_gdp_commit) return;
-    std::vector<ncx::GdpCommitDesc> cdesc;
-    for (auto& L2 : e.L) {
-        if (L2.mixer != 1) continue;
-        Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &e.bytes_state);
-        cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+    if (!m.d_gdp_commit) {
+        std::vector<ncx::GdpCommitDesc> cdesc;
+        for (auto& L2 : e.L) {
+            if (L2.mixer != 1) continue;
+            Gdp& g = L2.gdp;
+            if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &e.bytes_state);
+            cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+        }
+        m.n_gdp_commit = (int)cdesc.size();
+        m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
+        CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
     }
-    m.n_gdp_commit = (int)cdesc.size();
-    m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
-    CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    if (!m.d_dsa_kv_descs) {
+        std::vector<strata::nemochonk::NcDsaKvDesc> ddesc;
+        for (auto& L2 : e.L) {
+            if (L2.mixer != 2) continue;
+            ddesc.push_back({L2.dsa.kc, L2.dsa.vc, L2.dsa.ikc});
+        }
+        if (!ddesc.empty()) {
+            m.n_dsa_kv_descs = (int)ddesc.size();
+            m.d_dsa_kv_descs = e.dalloc<strata::nemochonk::NcDsaKvDesc>(ddesc.size());
+            CK(cudaMemcpy(m.d_dsa_kv_descs, ddesc.data(), ddesc.size() * sizeof(strata::nemochonk::NcDsaKvDesc), cudaMemcpyHostToDevice));
+        }
+    }
     if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
 }
 
@@ -231,6 +244,8 @@ struct Spec2 {
     static constexpr int P_BINS = 8;
     struct Bin { double acc = 0, dr = 0; };
     Bin pb[3], lb[4], mp[2][P_BINS];  // mp[0=depth0, 1=chained][prob_bin 0..7]: fine-grained confidence calibration
+    Bin alt_b;                        // empirical calibration for free sibling tree branches (prior 0.65 of top-1 cal)
+    double alt_cal() const { return (alt_b.acc + 0.65 * 8.0) / (alt_b.dr + 8.0); }
     int last_b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
@@ -240,6 +255,7 @@ struct Spec2 {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
         uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+        uint64_t tree_cycles = 0, tree_branch_wins = 0, tree_extra_nodes = 0;
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -497,16 +513,7 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
 // When sampling (T > 0), MTP drafts draw from top-8 exact-rescored logits at temp * draft_temp_scale (default 0.6),
 // and verification accepts with probability min(1, p(d)/q(d)) and resamples from normalized max(p - q, 0) on reject,
 // preserving the exact target probability distribution p(x) identically while raising acceptance streaks at T > 0.
-struct DraftDist {
-    int n = 0;
-    int ids[8] = {};
-    double q[8] = {};
-    double q_chosen = 1.0;
-    double prob_of(int tok) const {
-        for (int i = 0; i < n; ++i) if (ids[i] == tok) return q[i];
-        return 0.0;
-    }
-};
+using DraftDist = ncx::TreeDraftDist;
 
 struct SpecSampleCtx {
     float temp = 0.f;
@@ -590,13 +597,15 @@ static int draw_from_mtp_top8(const ncx::MtpProxyResult& pr, SpecSampleCtx& sctx
 }
 
 static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs,
-                      SpecSampleCtx* sctx = nullptr, std::vector<DraftDist>* ddists = nullptr) {
+                      SpecSampleCtx* sctx = nullptr, std::vector<DraftDist>* ddists = nullptr,
+                      std::vector<ncx::MtpProxyResult>* pr_full = nullptr, bool save_p1_hidden = false) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
     chain.clear();
     probs.clear();
     if (ddists) ddists->clear();
+    if (pr_full) pr_full->clear();
 
     const double t_chain0 = now_s();
     ncx::MtpProxyResult pr1;
@@ -608,6 +617,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         pr1 = e.mtp_draft_step(&y_cur, p0, 0);
         m.mpos = p0 + 1;
     }
+    if (save_p1_hidden && m.u1 && m.out && m.scratch_rows >= 2) {
+        CK(cudaMemcpyAsync(m.u1 + (size_t)H, m.out, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    }
     int tok1 = pr1.tok;
     if (sctx) {
         DraftDist dd;
@@ -616,6 +628,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     }
     chain.push_back(tok1);
     probs.push_back(pr1.prob);
+    if (pr_full) pr_full->push_back(pr1);
 
     const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
@@ -644,11 +657,29 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         }
         chain.push_back(tokd);
         probs.push_back(pr.prob);
+        if (pr_full) pr_full->push_back(pr);
         const int bd = Spec2::prob_bin(pr.prob);
         run_cur *= S.mp_q(d, bd);
         E_cur += run_cur;
     }
 }
+
+struct DraftTree {
+    int n = 1;
+    int tok[8] = {};
+    int parent[8] = {-1, 0, 0, 0, 0, 0, 0, 0};
+    int depth[8] = {};
+    DraftDist dist[8];
+    bool is_primary[8] = {true, false, false, false, false, false, false, false};
+    bool has_branches() const {
+        for (int i = 1; i < n; ++i) if (parent[i] != i - 1) return true;
+        return false;
+    }
+    bool has_child_tok(int p, int t) const {
+        for (int i = 1; i < n; ++i) if (parent[i] == p && tok[i] == t) return true;
+        return false;
+    }
+};
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
@@ -657,6 +688,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
+    static const bool tree_on = !std::getenv("NCX_SPEC_TREE") || std::atoi(std::getenv("NCX_SPEC_TREE")) != 0;
+    static const bool tree_ext_on = std::getenv("NCX_SPEC_TREE_EXT") && std::atoi(std::getenv("NCX_SPEC_TREE_EXT")) != 0;
     emitted.clear();
     stop = false;
     const bool have_mtp = m.loaded && S.cfg.use_mtp;
@@ -672,6 +705,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (!calibrating && budget > 1 && S.cfg.max_t > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     std::vector<DraftDist> chain_dists;
+    std::vector<ncx::MtpProxyResult> pr_full;
+    double mtp_dt = 0.0;
+    double mtp_E_cur = 1.0;
+    double mtp_p_reach[8] = {1.0, 0, 0, 0, 0, 0, 0, 0};
+    double mtp_q_prim[8] = {};
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
     bool mtp_cell_done = false;
@@ -693,9 +731,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             if (stoch) {
-                // Lossless pre-draw stochastic MTP drafting (Leviathan/Chen Theorem 1):
-                // EVERY keep/stop/source decision for step d is made strictly BEFORE drawing ch[d] from q_d,
-                // using only deterministic information given (H, ch[0..d-1], pr_d). Once ch[d] is drawn, it is
+                // Lossless pre-draw stochastic MTP drafting (Leviathan/Chen Theorem 1 + SpecInfer):
+                // EVERY keep/stop/source/branch decision for a token is made strictly BEFORE drawing it from q,
+                // using only deterministic information given already-drawn ancestors. Once drawn, a token is
                 // NEVER discarded or retroactively truncated (including EOS), guaranteeing exact TV == 0.
                 const double t0 = now_s();
                 ncx::MtpProxyResult pr1;
@@ -733,6 +771,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                     ch.push_back(tok1);
                     pr.push_back(pr1.prob);
                     dd.push_back(dd0);
+                    pr_full.push_back(pr1);
+                    mtp_p_reach[0] = 1.0;
+                    mtp_q_prim[0] = run_cur;
                     S.last_b[0] = b0;
                     for (int d = 1; d < max_d; ++d) {
                         if (ch.back() == EOS || pr.back() < m.dcut) break;
@@ -762,12 +803,17 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                         ch.push_back(tokd);
                         pr.push_back(prd.prob);
                         dd.push_back(ddd);
+                        pr_full.push_back(prd);
+                        mtp_p_reach[d] = run_cur;
+                        mtp_q_prim[d] = qd;
                         S.last_b[d] = bd;
                         run_cur = run_next;
                         E_cur = E_next;
                     }
                     const double dt = S.fixed_deterministic ? (0.25 + (double)(ch.size() - 1) * 0.20) : 1e3 * (now_s() - t0);
                     if (!S.fixed_deterministic) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+                    mtp_dt = dt;
+                    mtp_E_cur = E_cur;
                     const int mtp_len = (int)ch.size();
                     // Optional deterministic suffix tail extension AFTER unconditionally keeping all ch[0..mtp_len-1]
                     if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
@@ -793,6 +839,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                                     det.n = 1; det.ids[0] = ext[j]; det.q[0] = 1.0; det.q_chosen = 1.0;
                                     dd.push_back(det);
                                 }
+                                if (best_ext > 0) mtp_E_cur = E_ext;
                             }
                         }
                     }
@@ -806,11 +853,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 std::vector<float> pr;
                 std::vector<DraftDist> dd;
                 const double t0 = now_s();
-                mtp_chain(S, y_cur, budget, ch, pr, sctx, sctx ? &dd : nullptr);
+                mtp_chain(S, y_cur, budget, ch, pr, sctx, sctx ? &dd : nullptr, &pr_full, tree_on && tree_ext_on);
                 const double dt = S.fixed_deterministic
                     ? (0.25 + (double)std::max(0, (int)ch.size() - 1) * 0.20)
                     : 1e3 * (now_s() - t0);
                 if (!S.fixed_deterministic) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+                mtp_dt = dt;
                 mtp_cell_done = true;
                 const int mtp_len = (int)ch.size();
                 // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
@@ -840,6 +888,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
                 const double plain_with_dt = 1.0 / (c1 + dt);
                 double E = 1.0, run = 1.0, best = 0;
+                double E_by_k[9] = {1.0};
                 int k_best = 0;
                 for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
                     const int idx = k - 1;
@@ -851,8 +900,11 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                     } else {
                         qk = (double)pr[(size_t)idx];
                     }
+                    mtp_p_reach[idx] = run;
+                    mtp_q_prim[idx] = qk;
                     run *= qk;
                     E += run;
+                    E_by_k[k] = E;
                     const double r = E / (S.cost(k + 1) + dt);
                     if (r > best) { best = r; k_best = k; }
                 }
@@ -873,6 +925,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                     if (sctx && (int)dd.size() >= k_best) chain_dists.assign(dd.begin(), dd.begin() + k_best);
                     src = 2;
                     S.last_mtp_len = std::min(k_best, mtp_len);
+                    mtp_E_cur = E_by_k[k_best];
                 }
             }
         }
@@ -888,7 +941,6 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             mtp_kv_only(e, &y_cur, m.h_prev, 1, false);
         }
     }
-    S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
     if (chain_dists.size() > chain.size()) chain_dists.resize(chain.size());
     if (sctx && chain_dists.size() < chain.size()) {
@@ -898,136 +950,316 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             chain_dists.push_back(det);
         }
     }
-    const int K = (int)chain.size();
-    // verify window [y_cur, chain...]
+
+    // ---- Build verify tree (linear chain by default; multi-branch free sibling leaves from DMTP-5 top-8 when tree_on) ----
+    DraftTree tree;
+    tree.n = 1;
+    tree.tok[0] = y_cur;
+    tree.parent[0] = -1;
+    tree.depth[0] = 0;
+    tree.is_primary[0] = true;
+    const int K_prim = (int)chain.size();
+    for (int i = 0; i < K_prim && tree.n < 8; ++i) {
+        const int idx = tree.n++;
+        tree.tok[idx] = chain[(size_t)i];
+        tree.parent[idx] = i;
+        tree.depth[idx] = i + 1;
+        tree.is_primary[idx] = true;
+        if (sctx && i < (int)chain_dists.size()) tree.dist[idx] = chain_dists[(size_t)i];
+    }
+
+    // Attach 0.00 ms sibling branches from already-computed DMTP-5 top-8 exact logits whenever renewal-reward approves!
+    if (tree_on && src == 2 && K_prim >= 1 && tree.n < std::min(S.cfg.max_t, 8) && !pr_full.empty() && e.mtp.d_dsa_kv_descs != nullptr) {
+        const int max_nodes = std::min(S.cfg.max_t, 8);
+        const int n_mtp_steps = std::min({K_prim, S.last_mtp_len, (int)pr_full.size()});
+        if (!stoch) {
+            struct CandLeaf { int parent_u; int tok; double gain; };
+            CandLeaf cands[24];
+            int n_cands = 0;
+            for (int u = 0; u < n_mtp_steps; ++u) {
+                if (u + 1 > budget - 1) break;
+                const ncx::MtpProxyResult& pru = pr_full[(size_t)u];
+                const int tn = std::min(pru.top_n, 4);
+                if (tn < 2 || !std::isfinite(pru.top_logit[0])) continue;
+                const double l0 = (double)pru.top_logit[0];
+                const double cal = std::max(0.30, std::min(1.05, (mtp_q_prim[u] / std::max(0.05, (double)pru.prob)) * S.alt_cal()));
+                for (int j = 1; j < tn && n_cands < 24; ++j) {
+                    const int ctok = pru.top_tok[j];
+                    const double lj = (double)pru.top_logit[j];
+                    if (ctok < 0 || ctok >= VOCAB || ctok == EOS || !std::isfinite(lj)) continue;
+                    if (tree.has_child_tok(u, ctok)) continue;
+                    bool dup = false;
+                    for (int z = 0; z < n_cands; ++z) if (cands[z].parent_u == u && cands[z].tok == ctok) { dup = true; break; }
+                    if (dup) continue;
+                    const double p_alt = (double)pru.prob * std::exp(std::min(0.0, lj - l0));
+                    const double q_alt = std::min(0.85, p_alt * cal);
+                    const double gain = mtp_p_reach[u] * q_alt;
+                    if (gain >= 0.08) cands[n_cands++] = {u, ctok, gain};
+                }
+            }
+            for (int a = 0; a < n_cands; ++a) {
+                for (int b = a + 1; b < n_cands; ++b) {
+                    if (cands[b].gain > cands[a].gain) std::swap(cands[a], cands[b]);
+                }
+            }
+            int root_alt_node = -1;
+            double root_alt_gain = 0.0;
+            for (int ci = 0; ci < n_cands && tree.n < max_nodes; ++ci) {
+                const CandLeaf& cl = cands[ci];
+                if (tree.has_child_tok(cl.parent_u, cl.tok)) continue;
+                const double r_cur = mtp_E_cur / (S.cost(tree.n) + mtp_dt);
+                const double r_new = (mtp_E_cur + cl.gain) / (S.cost(tree.n + 1) + mtp_dt);
+                const bool probe_t = !S.fresh(tree.n + 1) && (cl.gain >= 0.25);
+                if (r_new <= r_cur && !probe_t) continue;
+                const int idx = tree.n++;
+                tree.tok[idx] = cl.tok;
+                tree.parent[idx] = cl.parent_u;
+                tree.depth[idx] = cl.parent_u + 1;
+                tree.is_primary[idx] = false;
+                if (sctx) {
+                    tree.dist[idx] = DraftDist{};
+                    tree.dist[idx].n = 1; tree.dist[idx].ids[0] = cl.tok; tree.dist[idx].q[0] = 1.0; tree.dist[idx].q_chosen = 1.0;
+                }
+                mtp_E_cur += cl.gain;
+                if (cl.parent_u == 0 && root_alt_node < 0) { root_alt_node = idx; root_alt_gain = cl.gain; }
+            }
+            // Optional 1-step MTP continuation of strong root sibling branch (NCX_SPEC_TREE_EXT=1 ablation).
+            if (tree_ext_on && root_alt_node > 0 && root_alt_gain >= 0.20 && tree.n < max_nodes && 2 <= budget - 1 && m.u1 && m.out && m.scratch_rows >= 2) {
+                const double q_hi = S.best_chain_q();
+                const double ext_gain = root_alt_gain * q_hi;
+                const double r_cur = mtp_E_cur / (S.cost(tree.n) + mtp_dt);
+                const double r_ext = (mtp_E_cur + ext_gain) / (S.cost(tree.n + 1) + mtp_dt + S.mtp_step_ms);
+                if (r_ext > r_cur) {
+                    CK(cudaMemcpyAsync(m.out, m.u1 + (size_t)H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                    const int b2_tok = tree.tok[root_alt_node];
+                    const ncx::MtpProxyResult pr_ext = e.mtp_draft_step(&b2_tok, m.mpos, 2);
+                    if (pr_ext.tok >= 0 && pr_ext.tok < VOCAB && pr_ext.tok != EOS) {
+                        const int idx = tree.n++;
+                        tree.tok[idx] = pr_ext.tok;
+                        tree.parent[idx] = root_alt_node;
+                        tree.depth[idx] = 2;
+                        tree.is_primary[idx] = false;
+                        if (sctx) {
+                            tree.dist[idx] = DraftDist{};
+                            tree.dist[idx].n = 1;
+                            tree.dist[idx].ids[0] = pr_ext.tok;
+                            tree.dist[idx].q[0] = 1.0;
+                            tree.dist[idx].q_chosen = 1.0;
+                        }
+                        mtp_E_cur += ext_gain;
+                    }
+                }
+            }
+        } else if (sctx) {
+            // Exact lossless pre-draw without-replacement sibling branches (TV == 0):
+            // Decide whether to attach a sibling at parent u strictly from (orig_base[u], already-drawn siblings of u)
+            // BEFORE drawing the sibling token; once drawn, keep unconditionally!
+            int excl[8][4] = {};
+            int n_excl[8] = {};
+            double rem_mass[8] = {};
+            for (int u = 0; u < n_mtp_steps; ++u) {
+                excl[u][0] = chain[(size_t)u];
+                n_excl[u] = 1;
+                rem_mass[u] = std::max(0.0, 1.0 - chain_dists[(size_t)u].q_chosen);
+            }
+            while (tree.n < max_nodes) {
+                int best_u = -1;
+                double best_gain = 0.0;
+                for (int u = 0; u < n_mtp_steps; ++u) {
+                    if (u + 1 > budget - 1 || n_excl[u] >= 3 || rem_mass[u] < 0.08) continue;
+                    const double est = mtp_p_reach[u] * std::min(rem_mass[u], std::max(0.05, 1.0 - mtp_q_prim[u])) * 0.70;
+                    if (est > best_gain) { best_gain = est; best_u = u; }
+                }
+                if (best_u < 0 || best_gain < 0.05) break;
+                const double r_cur = mtp_E_cur / (S.cost(tree.n) + mtp_dt);
+                const double r_new = (mtp_E_cur + best_gain) / (S.cost(tree.n + 1) + mtp_dt);
+                const bool probe_t = !S.fresh(tree.n + 1) && (best_gain >= 0.25);
+                if (r_new <= r_cur && !probe_t) break;
+                DraftDist sib_dd;
+                int sib_tok = -1;
+                if (!ncx::draw_sibling_without_replacement(chain_dists[(size_t)best_u], excl[best_u], n_excl[best_u],
+                                                           sctx->draft_rng, sib_dd, sib_tok)) {
+                    rem_mass[best_u] = 0.0;
+                    continue;
+                }
+                const int idx = tree.n++;
+                tree.tok[idx] = sib_tok;
+                tree.parent[idx] = best_u;
+                tree.depth[idx] = best_u + 1;
+                tree.dist[idx] = sib_dd;
+                tree.is_primary[idx] = false;
+                excl[best_u][n_excl[best_u]++] = sib_tok;
+                rem_mass[best_u] = std::max(0.0, rem_mass[best_u] - chain_dists[(size_t)best_u].prob_of(sib_tok));
+                mtp_E_cur += best_gain;
+            }
+        }
+    }
+
+    S.st.t_draft += now_s() - td0;
+    const int T_ver = tree.n;
+    const int K = T_ver - 1;
+    const bool use_tree = (T_ver > 1) && tree.has_branches();
+    if (use_tree) {
+        ++S.st.tree_cycles;
+        S.st.tree_extra_nodes += (uint64_t)(T_ver - (K_prim + 1));
+    }
+
+    // verify window [y_cur, draft nodes...]
     const double tv0 = now_s();
     const int pos0 = e.pos;
-    std::vector<int> vt((size_t)K + 1);
-    vt[0] = y_cur;
-    for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
-    int am[8];
+    int path[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int n_acc = 0;
+    int bonus = 0;
     if (K == 0) {
-        e.forward(vt.data(), 1);
+        e.forward(tree.tok, 1);
         e.logits(0, 1);
-        am[0] = sampler ? sampler(0) : e.argmax_row0();
+        bonus = sampler ? sampler(0) : e.argmax_row0();
     } else {
         struct SpecFlagsGuard {
             Engine& eng;
-            ~SpecFlagsGuard() { eng.record_hist = false; eng.defer_spec_heat = false; }
+            ~SpecFlagsGuard() { eng.record_hist = false; eng.defer_spec_heat = false; eng.tree_active = false; }
         };
         {
             SpecFlagsGuard guard{e};
             e.record_hist = true;
             e.defer_spec_heat = true;
             e.spec_heat_log.clear();
-            e.forward(vt.data(), K + 1);
+            if (use_tree) {
+                if (ncx::build_tree_plans(tree.parent, T_ver, e.tree_gdp, e.tree_attn)) {
+                    e.tree_active = true;
+                } else {
+                    std::fprintf(stderr, "[ncx] FATAL: invalid draft tree plan (n=%d)\n", T_ver);
+                    std::exit(2);
+                }
+            }
+            e.forward(tree.tok, T_ver);
         }
-        e.logits(0, K + 1);
+        e.logits(0, T_ver);
         if (sctx && sctx->extract_dist && sctx->rng) {
-            // Exact Leviathan/Chen lossless speculative sampling:
-            // accept draft d with prob min(1, p(d)/q(d)); on reject draw bonus from normalized max(p - q, 0).
+            // Exact Leviathan/Chen + SpecInfer lossless multi-branch speculative sampling (TV == 0).
             int p_ids[512];
             double p_probs[512];
-            double res_p[512];
             std::uniform_real_distribution<double> u01(0.0, 1.0);
-            for (int r = 0; r <= K; ++r) {
-                const int m_cnt = sctx->extract_dist(r, p_ids, p_probs);
+            int cur = 0;
+            for (;;) {
+                const int m_cnt = sctx->extract_dist(cur, p_ids, p_probs);
                 if (m_cnt <= 0) {
                     int am_fb[8];
-                    e.argmax_rows(K + 1, am_fb);
-                    am[r] = am_fb[r];
+                    e.argmax_rows(T_ver, am_fb);
+                    bonus = am_fb[cur];
                     break;
                 }
-                if (r == K) {
+                int ch_idx[8];
+                int sib_tok[8];
+                DraftDist sib_dist[8];
+                int M = 0;
+                for (int i = 1; i < T_ver; ++i) {
+                    if (tree.parent[i] == cur) {
+                        ch_idx[M] = i;
+                        sib_tok[M] = tree.tok[i];
+                        sib_dist[M] = tree.dist[i];
+                        ++M;
+                    }
+                }
+                if (M == 0 || n_acc >= budget - 1) {
                     const double u = u01(*sctx->rng);
                     double c = 0.0;
                     int last_pos = 0;
                     for (int i = 0; i < m_cnt; ++i) if (p_probs[i] > 0.0) last_pos = i;
                     int pick = p_ids[last_pos];
                     for (int i = 0; i < m_cnt; ++i) { c += p_probs[i]; if (u <= c && p_probs[i] > 0.0) { pick = p_ids[i]; break; } }
-                    am[r] = pick;
+                    bonus = pick;
                     break;
                 }
-                const int d_tok = chain[(size_t)r];
-                const DraftDist& dd = chain_dists[(size_t)r];
-                double pd = 0.0;
-                for (int i = 0; i < m_cnt; ++i) { if (p_ids[i] == d_tok) { pd = p_probs[i]; break; } }
-                const double qd = dd.q_chosen;
-                const bool accept = (pd > 0.0) && (pd >= qd || u01(*sctx->rng) * qd < pd);
-                if (accept) {
-                    if (d_tok == EOS) {
-                        am[r] = EOS;
-                        break;
-                    }
-                    ++n_acc;
-                    continue;
+                int b_out = 0;
+                const int acc_j = ncx::verify_siblings_lossless(p_ids, p_probs, m_cnt, sib_tok, sib_dist, M, *sctx->rng, b_out);
+                if (acc_j < 0) {
+                    bonus = b_out;
+                    break;
                 }
-                // Rejected: sample from normalized residual max(p(v) - q(v), 0)
-                double rsum = 0.0;
-                int last_res = -1;
-                for (int i = 0; i < m_cnt; ++i) {
-                    const double diff = p_probs[i] - dd.prob_of(p_ids[i]);
-                    res_p[i] = (diff > 0.0) ? diff : 0.0;
-                    if (res_p[i] > 0.0) last_res = i;
-                    rsum += res_p[i];
+                const int c_node = ch_idx[acc_j];
+                if (tree.tok[c_node] == EOS) {
+                    bonus = EOS;
+                    break;
                 }
-                if (rsum > 0.0 && std::isfinite(rsum) && last_res >= 0) {
-                    const double u = u01(*sctx->rng) * rsum;
-                    double c = 0.0;
-                    int pick = p_ids[last_res];
-                    for (int i = 0; i < m_cnt; ++i) {
-                        c += res_p[i];
-                        if (u <= c && res_p[i] > 0.0) { pick = p_ids[i]; break; }
-                    }
-                    am[r] = pick;
-                } else {
-                    const double u = u01(*sctx->rng);
-                    double c = 0.0;
-                    int last_pos = 0;
-                    for (int i = 0; i < m_cnt; ++i) if (p_probs[i] > 0.0) last_pos = i;
-                    int pick = p_ids[last_pos];
-                    for (int i = 0; i < m_cnt; ++i) { c += p_probs[i]; if (u <= c && p_probs[i] > 0.0) { pick = p_ids[i]; break; } }
-                    am[r] = pick;
-                }
-                break;
+                path[++n_acc] = c_node;
+                cur = c_node;
             }
         } else if (sampler) {
-            // Target Direct Sample Match fallback
-            for (int r = 0; r <= K; ++r) {
-                am[r] = sampler(r);
-                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
-                    ++n_acc;
+            int cur = 0;
+            for (;;) {
+                const int tok = sampler(cur);
+                int matched = -1;
+                if (n_acc < budget - 1 && tok != EOS) {
+                    for (int i = 1; i < T_ver; ++i) {
+                        if (tree.parent[i] == cur && tree.tok[i] == tok) { matched = i; break; }
+                    }
+                }
+                if (matched > 0) {
+                    path[++n_acc] = matched;
+                    cur = matched;
                 } else {
+                    bonus = tok;
                     break;
                 }
             }
         } else {
-            e.argmax_rows(K + 1, am);
-            while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
-            // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
-            // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
-            for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+            int am[8];
+            e.argmax_rows(T_ver, am);
+            int cur = 0;
+            for (;;) {
+                const int tok = am[cur];
+                int matched = -1;
+                if (n_acc < budget - 1 && tok != EOS) {
+                    for (int i = 1; i < T_ver; ++i) {
+                        if (tree.parent[i] == cur && tree.tok[i] == tok) { matched = i; break; }
+                    }
+                }
+                if (matched > 0) {
+                    path[++n_acc] = matched;
+                    cur = matched;
+                } else {
+                    bonus = tok;
+                    break;
+                }
+            }
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) {
-        e.commit_spec_heat(n_acc + 1);
-        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
+
+    uint64_t path_packed = 0;
+    uint8_t acc_mask = 0;
+    bool need_compact = false;
+    for (int k = 0; k <= n_acc; ++k) {
+        path_packed |= ((uint64_t)(uint8_t)path[k] << (k * 8));
+        acc_mask |= (uint8_t)(1u << path[k]);
+        if (path[k] != k) need_compact = true;
     }
-    e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+    if (need_compact) ++S.st.tree_branch_wins;
+
+    if (K > 0) {
+        e.commit_spec_heat(n_acc + 1, acc_mask);
+        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st, path_packed);
+        if (need_compact && m.d_dsa_kv_descs && m.n_dsa_kv_descs > 0) {
+            strata::nemochonk::nc_dsa_compact_kv_path(m.d_dsa_kv_descs, m.n_dsa_kv_descs,
+                                                      pos0, n_acc + 1, path_packed,
+                                                      ATT_HD, IDX_HD, e.kv_type, e.st);
+        }
+    }
+    e.pos = pos0 + n_acc + 1;  // the window advanced pos by T_ver: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
-    S.measured(K + 1, ms);
-    // emit: accepted drafts, then the bonus
-    for (int j = 0; j < n_acc && !stop; ++j) {
+    S.measured(T_ver, ms);
+    // emit: accepted drafts along path[1..n_acc], then the bonus
+    for (int j = 1; j <= n_acc && !stop; ++j) {
         if ((int)emitted.size() >= budget) { stop = true; break; }
-        emitted.push_back(chain[(size_t)j]);
-        if (chain[(size_t)j] == EOS) stop = true;
+        const int tk = tree.tok[path[j]];
+        emitted.push_back(tk);
+        if (tk == EOS) stop = true;
     }
     if (!stop && (int)emitted.size() < budget) {
-        emitted.push_back(am[n_acc]);
-        if (am[n_acc] == EOS) stop = true;
+        emitted.push_back(bonus);
+        if (bonus == EOS) stop = true;
     }
     // accounting + estimates
     S.st.emitted += emitted.size();
@@ -1041,15 +1273,31 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         if (src == 0) upd(S.pb[bin]);
         else if (src == 1) upd(S.lb[bin]);
         else {
+            // Update primary-chain calibration bins along the contiguous primary prefix that was tested.
+            int prim_acc = 0;
+            while (prim_acc < n_acc && path[prim_acc + 1] == prim_acc + 1) ++prim_acc;
             for (int k = 0; k < S.last_mtp_len; ++k) {
-                if (k > n_acc) break;
+                if (k > prim_acc) break;
                 Spec2::Bin& b = S.mp[k == 0 ? 0 : 1][S.last_b[k]];
-                b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
+                b.acc = 0.98 * b.acc + (k < prim_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
+            }
+            // Update empirical sibling-branch calibration whenever a parent node with a sibling leaf was tested.
+            if (use_tree) {
+                const int diverge_parent = prim_acc;
+                int n_sibs_tested = 0;
+                for (int i = 1; i < T_ver; ++i) {
+                    if (!tree.is_primary[i] && tree.parent[i] == diverge_parent) ++n_sibs_tested;
+                }
+                if (n_sibs_tested > 0) {
+                    const double won = (n_acc > prim_acc) ? 1.0 : 0.0;
+                    S.alt_b.acc = 0.96 * S.alt_b.acc + won;
+                    S.alt_b.dr  = 0.96 * S.alt_b.dr + (double)n_sibs_tested;
+                }
             }
             // MTP cycle rate against plain (draft time included)
             const double cyc_ms = S.fixed_deterministic
-                ? (S.cost(K + 1) + 0.25 + (double)std::max(0, S.last_mtp_len - 1) * 0.20)
+                ? (S.cost(T_ver) + 0.25 + (double)std::max(0, S.last_mtp_len - 1) * 0.20)
                 : (ms + S.mtp_draft_ms);
             const double ratio = ((double)emitted.size() / cyc_ms) / plain_rate;
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
@@ -1059,18 +1307,28 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); S.look.note_committed(S.H, t); }
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
-    // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.
-    // When n_acc > 0 and decoding continues, batch [chain[0..n_acc-1], bonus] into ONE mtp_kv_only call with save_last_anchor=true
-    // so Pass 1 of the next cycle reuses (u0_anchor, x_attn_anchor) via g_reuse with zero redundant W_e/W_h/wk/wv work!
+    // feed back: the trunk consumed y_cur + n_acc drafts along path[0..n_acc]; the hidden of path[n_acc] is the next h_prev.
+    // When n_acc > 0 and decoding continues, batch [accepted[1..n_acc], bonus] into ONE mtp_kv_only call with save_last_anchor=true.
     if (have_mtp) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)path[n_acc] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        const bf16* h_catch = e.d_final_h;
+        if (n_acc > 0 && need_compact) {
+            for (int k = 0; k <= n_acc; ++k) {
+                CK(cudaMemcpyAsync(m.u1 + (size_t)k * H, e.d_final_h + (size_t)path[k] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            }
+            h_catch = m.u1;
+        }
         if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
             int kt[8];
-            for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
-            kt[n_acc] = am[n_acc];
-            mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);
+            for (int j = 0; j < n_acc; ++j) kt[j] = tree.tok[path[j + 1]];
+            kt[n_acc] = bonus;
+            mtp_kv_only(e, kt, h_catch, n_acc + 1, /*save_last_anchor=*/true);
         } else {
-            if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
+            if (n_acc > 0) {
+                int kt[8];
+                for (int j = 0; j < n_acc; ++j) kt[j] = tree.tok[path[j + 1]];
+                mtp_kv_only(e, kt, h_catch, n_acc, /*save_last_anchor=*/false);
+            }
             m.anchor_ready = false;
         }
     }

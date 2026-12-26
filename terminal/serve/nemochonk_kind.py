@@ -470,6 +470,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    par = cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1:
+        if not any(f in out for f in ("--parallel", "--batch", "--slots")):
+            out += ["--parallel", str(min(par, 16))]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

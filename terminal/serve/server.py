@@ -1280,15 +1280,15 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         raw_batch = int(self.info.get("batch_slots") or 0)
-        # #10851: strata-glimmer reports batch_slots=1 even under --parallel 1; normalize single-slot Glimmer
-        # to non-batch (GEN/self.fifo) while preserving Inkling's intentional batch_slots=1 solo-slot behavior.
-        if raw_batch <= 1 and self._is_glimmer_engine():
+        # #10851: strata-glimmer and strata-nemochonk single-slot (--parallel 1) normalize to
+        # non-batch (GEN/self.fifo) while preserving Inkling's intentional batch_slots=1 solo-slot behavior.
+        if raw_batch <= 1 and (self._is_glimmer_engine() or getattr(self, "nemochonk_engine", False)):
             self.batch = 0
         else:
             self.batch = raw_batch
         if self.dsv41_multi > 1:
             self.batch = self.dsv41_multi
-        if asked and self.batch != asked and not (asked == 1 and self.batch == 0 and self._is_glimmer_engine()):
+        if asked and self.batch != asked and not (asked == 1 and self.batch == 0 and (self._is_glimmer_engine() or getattr(self, "nemochonk_engine", False))):
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
         _bg = args[args.index("--batch-groups") + 1] if "--batch-groups" in args else "default"
@@ -2408,7 +2408,7 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
-        if getattr(self, "muse_engine", False):
+        if getattr(self, "muse_engine", False) or getattr(self, "nemochonk_engine", False):
             return
         cold_only = os.environ.get("STRATA_COALESCE_COLD_ONLY", "0").strip().lower() in ("1", "on", "true", "yes")
 
@@ -2570,8 +2570,8 @@ class StrataEngine:
         return bool(getattr(self, "muse_engine", False) or (getattr(self, "info", None) or {}).get("arch") == "muse-glimmer")
 
     def _supports_byield(self) -> bool:
-        """#10851: strata-glimmer does not implement BYIELD and replies ERR unknown command."""
-        return not self._is_glimmer_engine()
+        """#10851: strata-glimmer and strata-nemochonk do not use BYIELD preemption."""
+        return not self._is_glimmer_engine() and not getattr(self, "nemochonk_engine", False)
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
@@ -2621,7 +2621,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        has_muse_images = bool((getattr(self, "muse_engine", False) or getattr(self, "nemochonk_engine", False)) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2658,7 +2658,7 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(self, "nemochonk_engine", False)) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2907,7 +2907,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
+                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(self, "nemochonk_engine", False) and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None

@@ -391,7 +391,7 @@ struct DeviceWorkspace {
     float* ffn_g = nullptr;     // [max_t, I]
     float* ffn_u = nullptr;     // [max_t, I]
     float* ffn_act = nullptr;   // [max_t, I]
-    void*  ffn_q8_1 = nullptr;  // [3, (I+31)/32] dedicated non-aliasing Q8_1 buffer for T=1..3 fused SwiGLU->down
+    void*  ffn_q8_1 = nullptr;  // [kMaxDraft, (I+31)/32] dedicated non-aliasing Q8_1 buffer for T=1..16 fused SwiGLU->down
     float* logits = nullptr;    // [max_logit_rows, V]
     int32_t* argmax_ids = nullptr; // [max_logit_rows]
     kernels::DraftCand* topk_part = nullptr; // 2-stage argmax & topk16 scratch
@@ -1631,7 +1631,8 @@ struct GlimmerEngine::Impl {
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
             w.q8_1  = shared_act;
             w.x_f16 = reinterpret_cast<__half*>(shared_act);
-            w.ffn_q8_1 = w.alloc<uint8_t>(3u * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
+            const size_t ffn_q8_cols = static_cast<size_t>(std::max(I, model.df_cfg.enabled ? model.df_cfg.n_ff : 0));
+            w.ffn_q8_1 = w.alloc<uint8_t>(static_cast<size_t>(kMaxDraft) * ((ffn_q8_cols + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
             if (max_cpu_ff_dev[d] > 0) {
@@ -1651,11 +1652,14 @@ struct GlimmerEngine::Impl {
                 w.cpu_ffn_act_mid.resize(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(max_cpu_ff_dev[d]));
             }
 
-            // Split-KV + TC16 Split-K scratch
+            // Split-KV + TC16 Split-K scratch (also sized for 4-split Multi4 Q+K+V+Gate!)
             if (use_kv_split && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
-                w.kv_part_o_floats = n_ml * static_cast<size_t>(cfg.head_dim);
+                const size_t kv_dim_sz = static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim);
+                const size_t multi4_floats = 4u * static_cast<size_t>(kMaxDraft) *
+                                             (2u * q_dim + 2u * kv_dim_sz);
+                w.kv_part_o_floats = std::max(n_ml * static_cast<size_t>(cfg.head_dim), multi4_floats);
                 w.kv_part_o = w.alloc<float>(w.kv_part_o_floats);
                 w.kv_part_m = w.alloc<float>(n_ml);
                 w.kv_part_l = w.alloc<float>(n_ml);
@@ -2369,7 +2373,8 @@ struct GlimmerEngine::Impl {
                     w.q8_1_valid = false;
                 }
                 if (!hip_wmma::gemm_f16(w.x_f16, static_cast<const __half*>(mat.d_ptr), y_f32,
-                                        T, N, K, N, 1.0f, w.stream, w.has_wmma)) {
+                                        T, N, K, N, 1.0f, w.stream, w.has_wmma,
+                                        w.kv_part_o, w.kv_part_o_floats)) {
                     throw CudaError("hip_wmma::gemm_f16 failed N=" + std::to_string(N) +
                                     " T=" + std::to_string(T) + " K=" + std::to_string(K));
                 }
@@ -2384,7 +2389,8 @@ struct GlimmerEngine::Impl {
             }
             if (!hip_wmma::gemm_bf16(reinterpret_cast<const __nv_bfloat16*>(w.x_f16),
                                      static_cast<const __nv_bfloat16*>(mat.d_ptr), y_f32,
-                                     T, N, K, N, 1.0f, w.stream, w.has_wmma)) {
+                                     T, N, K, N, 1.0f, w.stream, w.has_wmma,
+                                     w.kv_part_o, w.kv_part_o_floats)) {
                 throw CudaError("hip_wmma::gemm_bf16 failed N=" + std::to_string(N) +
                                 " T=" + std::to_string(T) + " K=" + std::to_string(K));
             }
@@ -2577,7 +2583,6 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        const bool reuse_ffn_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
         static const bool fuse_q8_epi_ffn =
             (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
@@ -2587,7 +2592,70 @@ struct GlimmerEngine::Impl {
         const bool can_fuse_dn_bf16 = !can_fuse_dn &&
                                       will_use_bf16_proj(w, lw.wffn_down, T, is_batched_decode);
         bool reuse_dn = false;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, is_batched_decode);
+        // T=4..16 fused FFN Gate+Up -> SwiGLU -> Q8_1 (non-aliasing w.ffn_q8_1 -> down):
+        // cuts ffn_g/ffn_u VRAM traffic and launch_swiglu_quant_q8_1 across 100% of layers!
+        if (T >= 4 && T <= kMaxDraft && allow_tc16(w) && can_fuse_dn && w.ffn_q8_1 != nullptr &&
+            hip_wmma::supports_ffn_swiglu_q8(lw.wffn_gate.qtype, lw.wffn_up.qtype) &&
+            ((H & 255) == 0) &&
+            !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked && !lw.wffn_down.nvfp4_prepacked &&
+            !is_float_qtype(lw.wffn_gate.qtype) && !is_float_qtype(lw.wffn_up.qtype) && !is_float_qtype(lw.wffn_down.qtype) &&
+            lw.wffn_gate.nvfp4_scale == 1.0f && lw.wffn_up.nvfp4_scale == 1.0f && lw.wffn_down.nvfp4_scale == 1.0f) {
+            const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(w.x_norm, w.q8_1, H, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (hip_wmma::dispatch_ffn_swiglu_q8_int8(
+                    lw.wffn_gate.qtype, lw.wffn_gate.d_ptr,
+                    lw.wffn_up.qtype, lw.wffn_up.d_ptr,
+                    w.q8_1, w.ffn_g, w.ffn_q8_1, H, ff_dim, T, w.stream,
+                    w.kv_part_o, w.kv_part_o_floats)) {
+                if (time_gu) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                    op_stats[3].ms += ms; op_stats[3].calls += 2; op_stats[3].bytes += btot;
+                    if (lw.wffn_gate.qtype == lw.wffn_up.qtype && lw.wffn_gate.qtype >= 0 && lw.wffn_gate.qtype < 64) {
+                        qtype_stats[lw.wffn_gate.qtype].ms += ms;
+                        qtype_stats[lw.wffn_gate.qtype].calls += 2;
+                        qtype_stats[lw.wffn_gate.qtype].bytes += btot;
+                    }
+                }
+                prof_op_cat = 4;
+                const bool time_dn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
+                if (!hip_wmma::dispatch_int8(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
+                                             w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream,
+                                             w.kv_part_o, w.kv_part_o_floats)) {
+                    if (!glimmer_gemv_q8_1(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
+                                           w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
+                        throw std::runtime_error("ffn_down failed after dispatch_ffn_swiglu_q8_int8 on layer " + std::to_string(l));
+                    }
+                }
+                if (time_dn) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    op_stats[4].ms += ms; op_stats[4].calls += 1; op_stats[4].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    if (lw.wffn_down.qtype >= 0 && lw.wffn_down.qtype < 64) {
+                        qtype_stats[lw.wffn_down.qtype].ms += ms;
+                        qtype_stats[lw.wffn_down.qtype].calls += 1;
+                        qtype_stats[lw.wffn_down.qtype].bytes += static_cast<double>(lw.wffn_down.bytes);
+                    }
+                }
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                prof_op_cat = -1;
+                return;
+            }
+        }
+        const bool reuse_ffn_after = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_after, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
         if (can_fuse_dn) {
             kernels::launch_swiglu_quant_q8_1(
@@ -3172,7 +3240,12 @@ struct GlimmerEngine::Impl {
             prof_op_cat = 0;
             const bool reuse_in_q8 = w.q8_1_valid;
             const bool reuse_in_act = w.q8_1_valid || (w.x_f16_fmt == ActBufFormat::Bf16);
-            if (false && allow_tc16(w) && T >= 4 && T <= 16) {
+            if (allow_tc16(w) && T >= 4 && T <= kMaxDraft &&
+                !kv_stacked &&
+                hip_wmma::supports_multi_int8(lw.wq.qtype) && ((lw.wq.n_in & 255) == 0) &&
+                lw.wq.qtype == lw.wk.qtype && lw.wq.qtype == lw.wv.qtype && lw.wq.qtype == lw.wgate.qtype &&
+                !lw.wq.nvfp4_prepacked && !lw.wk.nvfp4_prepacked && !lw.wv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
+                lw.wq.nvfp4_scale == 1.0f && lw.wk.nvfp4_scale == 1.0f && lw.wv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!w.q8_1_valid) {
@@ -3180,15 +3253,57 @@ struct GlimmerEngine::Impl {
                     w.q8_1_valid = true;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
-                 else if (time_this) {
+                const void* ws_m[4] = {lw.wq.d_ptr, lw.wk.d_ptr, lw.wv.d_ptr, lw.wgate.d_ptr};
+                float* ys_m[4]      = {w.q, w.k, w.v, w.attn_gate};
+                const int ns_m[4]   = {lw.wq.n_out, lw.wk.n_out, lw.wv.n_out, lw.wgate.n_out};
+                if (!hip_wmma::dispatch_multi_int8(lw.wq.qtype, 4, ws_m, ys_m, ns_m,
+                                                   w.q8_1, lw.wq.n_in, T, w.stream,
+                                                   w.kv_part_o, w.kv_part_o_floats)) {
+                    project(w, lw.wq, w.x_norm, w.q, T, true);
+                    project(w, lw.wk, w.x_norm, w.k, T, true);
+                    project(w, lw.wv, w.x_norm, w.v, T, true);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                } else if (time_this) {
                     cudaEventRecord(ev_op1.get(), w.stream);
                     cudaEventSynchronize(ev_op1.get());
                     float ms = 0.0f;
                     cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
                     const double btot = static_cast<double>(lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes);
                     op_stats[0].ms += ms; op_stats[0].calls += 4; op_stats[0].bytes += btot;
-                    qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
+                    if (lw.wq.qtype >= 0 && lw.wq.qtype < 64) {
+                        qtype_stats[lw.wq.qtype].ms += ms; qtype_stats[lw.wq.qtype].calls += 4; qtype_stats[lw.wq.qtype].bytes += btot;
+                    }
                 }
+            } else if (allow_tc16(w) && T >= 4 && T <= kMaxDraft &&
+                       kv_stacked && hip_wmma::supports_multi_int8(lw.wq.qtype) && ((lw.wq.n_in & 255) == 0) &&
+                       lw.wq.qtype == lw.wgate.qtype &&
+                       !lw.wq.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
+                       lw.wq.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
+                const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
+                if (!w.q8_1_valid) {
+                    glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wq.n_in, T, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                }
+                const void* ws_m[2] = {lw.wq.d_ptr, lw.wgate.d_ptr};
+                float* ys_m[2]      = {w.q, w.attn_gate};
+                const int ns_m[2]   = {lw.wq.n_out, lw.wgate.n_out};
+                if (!hip_wmma::dispatch_multi_int8(lw.wq.qtype, 2, ws_m, ys_m, ns_m,
+                                                   w.q8_1, lw.wq.n_in, T, w.stream,
+                                                   w.kv_part_o, w.kv_part_o_floats)) {
+                    project(w, lw.wq, w.x_norm, w.q, T, true);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                } else if (time_this) {
+                    cudaEventRecord(ev_op1.get(), w.stream);
+                    cudaEventSynchronize(ev_op1.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                    const double btot = static_cast<double>(lw.wq.bytes + lw.wgate.bytes);
+                    op_stats[0].ms += ms; op_stats[0].calls += 2; op_stats[0].bytes += btot;
+                    qtype_stats[lw.wq.qtype].ms += ms; qtype_stats[lw.wq.qtype].calls += 2; qtype_stats[lw.wq.qtype].bytes += btot;
+                }
+                project(w, lw.wkv, w.x_norm, w.k, T, true);
             } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                        !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
@@ -3908,7 +4023,18 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            if (false) {} else {
+            const void* df_qkv_w[3] = {dl.wq.d_ptr, dl.wk.d_ptr, dl.wv.d_ptr};
+            float* df_qkv_y[3]      = {w.q, w.k, w.v};
+            const int df_qkv_n[3]   = {dl.wq.n_out, dl.wk.n_out, dl.wv.n_out};
+            if (qkv_quant && allow_tc16(w) && M <= kMaxDraft &&
+                hip_wmma::supports_multi_int8(dl.wq.qtype) && ((dl.wq.n_in & 255) == 0) &&
+                dl.wq.qtype == dl.wk.qtype && dl.wq.qtype == dl.wv.qtype &&
+                dl.wq.nvfp4_scale == 1.0f && dl.wk.nvfp4_scale == 1.0f && dl.wv.nvfp4_scale == 1.0f &&
+                hip_wmma::dispatch_multi_int8(dl.wq.qtype, 3, df_qkv_w, df_qkv_y, df_qkv_n,
+                                              w.q8_1, dl.wq.n_in, M, w.stream,
+                                              w.kv_part_o, w.kv_part_o_floats)) {
+                // Single-launch fused Draft Q+K+V!
+            } else {
                 project(w, dl.wq, w.df_prep, w.q, M, qkv_quant);
                 project(w, dl.wk, w.df_prep, w.k, M, true);
                 project(w, dl.wv, w.df_prep, w.v, M, true);
@@ -3968,22 +4094,40 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
-
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
-            if (dn_quant) {
-                kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
-                w.q8_1_valid = true;
+            if (gu_quant && dn_quant && allow_tc16(w) && M <= kMaxDraft && w.ffn_q8_1 != nullptr &&
+                dl.wffn_gate.nvfp4_scale == 1.0f && dl.wffn_up.nvfp4_scale == 1.0f && dl.wffn_down.nvfp4_scale == 1.0f &&
+                hip_wmma::dispatch_ffn_swiglu_q8_int8(
+                    dl.wffn_gate.qtype, dl.wffn_gate.d_ptr,
+                    dl.wffn_up.qtype, dl.wffn_up.d_ptr,
+                    w.q8_1, w.ffn_g, w.ffn_q8_1, H, I, M, w.stream,
+                    w.kv_part_o, w.kv_part_o_floats)) {
+                if (!hip_wmma::dispatch_int8(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                             w.ffn_q8_1, w.branch, I, H, M, w.stream,
+                                             w.kv_part_o, w.kv_part_o_floats)) {
+                    if (!glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr,
+                                           w.ffn_q8_1, w.branch, I, H, M, w.stream)) {
+                        throw std::runtime_error("draft ffn_down failed on layer " + std::to_string(l));
+                    }
+                }
+                w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
-                kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
-                    w.ffn_g, w.ffn_u, M * I);
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+                if (dn_quant) {
+                    kernels::launch_swiglu_quant_q8_1(
+                        w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), M * I, false, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::k_swiglu_inplace<<<(((M * I + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
+                        w.ffn_g, w.ffn_u, M * I);
+                }
+                project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
             }
-            project(w, dl.wffn_down, w.ffn_act, w.branch, M, dn_quant);
 
             // Fused post-FFN conv(side=1) + residual add + next layer attn_norm (or output_norm rows 1..15)!
             const bool last_df = (l == dc.n_layers - 1);

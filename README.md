@@ -1,17 +1,17 @@
 <p align="center">
-  <img src="docs/assets/carnelian-hero-v2026.12.13.svg" alt="Carnelian v2026.12.13 — AMD RX 7900 XTX (gfx1100) fork of Strata v0.2.43" width="100%" />
+  <img src="docs/assets/carnelian-hero-v2026.12.14.svg" alt="Carnelian v2026.12.14 — AMD RX 7900 XTX (gfx1100) fork of Strata v0.2.43" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
+  <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — Tree DMTP-5 decode, B=16 continuous batching, and 16K prefill card" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
+  <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — Tree DMTP-5 decode, B=16 continuous batching, and 16K prefill card" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — DFlash-2 decode, cold prefill, and VRAM summary card" width="100%" />
+  <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — 0-ULP K2 WMMA DFlash-2 decode, NVFP4/FP16 prefill, and C=64 batching card" width="100%" />
 </p>
 
 <p align="center">
@@ -29,10 +29,22 @@
   <a href="docs/VERSIONING.md">Versioning</a>
 </p>
 
-> **Carnelian** (`2026.12.13`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding (+ `gfx1100` Wave32 INT8 WMMA GEMM &amp; resident-card `DraftPolicy`), **Muse-Glimmer 1.5 30B** (`strata-glimmer` + DFlash-2 + `9.24×` GPU sampled batching + chunked prefill yield + `NVFP4` KV WMMA prefill + `1.36s` pipelined load), **NemoChonk-Nano-95B-A7B** (`Ultra`, `GSQ-RCO-IQ3_S` &amp; `Uncensored GSQ-RCO-IQ3_XXS` via `strata-nemochonk` + greedy &amp; lossless `T &gt; 0` stochastic **DMTP-5** + bit-exact `gfx1100` IQ/BF16/wide-step kernels + `O(L log L)` Tekken BPE), **Hy4.1-Flash** (`strata-hy4` + `19.7×` Q8-KV Wave32 WMMA attention), **stackable PEFT &amp; GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs (+ `55×` Zen 5 AVX-512 `K2=9..16`).
+> **Carnelian** (`2026.12.14`) tunes [Strata](https://github.com/Niko1221/Strata) (`v0.2.43` / engine `0.1.95`) specifically for a single **AMD Radeon RX 7900 XTX** (`gfx1100`, 24 GB) on Linux + ROCm — adding fused `IQ2/IQ3/IQ4_XS` WMMA prefill (`STRATA_NH_IQD`), smart Wave32 DPP `Q6_K` output-head dispatch (`STRATA_Q6_RDNA_WIDE`), Wave32 `IQ2/IQ3` DPP + non-temporal MoE decode (`STRATA_HIP_WAVE32_GFX1100` + `STRATA_IQ_NT`), **DFlash2** speculative decoding (+ `gfx1100` Wave32 INT8 WMMA GEMM &amp; resident-card `DraftPolicy`), **Muse-Glimmer 1.5 30B** (`strata-glimmer` + 0-ULP `K_STEP=2` / Multi-Output / Fused SwiGLU→Q8_1 WMMA DFlash-2 at **`95.7 tok/s`** `Q4_K_XL` / **`83.1 tok/s`** `IQ3_S` + `9.24×` GPU sampled batching + chunked prefill yield + `NVFP4` KV WMMA prefill + `1.36s` load), **NemoChonk-Nano-95B-A7B** (`Ultra`, `GSQ-RCO-IQ3_S` &amp; `Uncensored GSQ-RCO-IQ3_XXS` via `strata-nemochonk` + **multi-branch Tree DMTP-5** greedy &amp; `TV=0` lossless sampled + **`--parallel 1..16` bit-exact continuous batching up to `436.4–455.2 tok/s`** + `gfx1100` IQ/BF16/wide-step kernels + `O(L log L)` Tekken BPE), **Hy4.1-Flash** (`strata-hy4` + `19.7×` Q8-KV Wave32 WMMA attention), **stackable PEFT &amp; GGUF LoRA adapters** (including 3D routed-expert `down_proj`), **opt-in Loop Transformer** (`T=2`), and **EXL3 2.68 bpw** expert packs (+ `55×` Zen 5 AVX-512 `K2=9..16`).
 
 <details>
-<summary><b>What's New in Carnelian 2026.12.13</b> — 9.2× Glimmer GPU batching, 19.7× Hy4 Q8-KV WMMA, lossless T=0.7 DMTP-5 &amp; Krater-inspired cleanroom wins</summary>
+<summary><b>What's New in Carnelian 2026.12.14</b> — 436–455 tok/s NemoChonk B=16 batching, Tree DMTP-5 &amp; +11.7% 0-ULP Glimmer K2/FFN WMMA</summary>
+
+- **`2026.12.14` (27 Dec 2026) — Three Big Architectural &amp; Bandwidth Unlocks (2-pass multi-challenger adversarial AGY CVF verified; full tracker: [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md)):**
+  - **Track 1 — `strata-glimmer` 0-ULP `T=4..16` Decode Bandwidth Unlock (`glimmer_hip_wmma.cuh`, `glimmer_hip_engine.cu`):**
+    - Added `K_STEP=2` contiguous-pair `uint4` Wave32 WMMA (`k_hip_wmma_q256_k2_t16`), grid-partitioned single-launch Multi-Output Q+K+V+Gate / Q+Gate / Draft Q+K+V with exact Split-K (`k_hip_wmma_q256_k2_multi_t16` + `k_hip_splitk_reduce_multi`), single-launch Fused FFN Gate+Up→SwiGLU→Q8_1 (`k_hip_wmma_ffn_swiglu_q8_k2_t16`, `k1_t16`, and generic mixed-qtype `k_hip_wmma_up_swiglu_q8_t16`), and branch-free double-buffered dense BF16/FP16 small-M WMMA (`k_hip_wmma_dense_smallm_pipe`, `580+ GB/s`, `6.3×` faster on DFlash-2 `conv_proj` with sequential K!).
+    - **Live RX 7900 XTX (`chat8 × 200`, `--ctx 32768 --temp 0 --draft-k 15`, `0` VGPR spills):** lifts `UD-Q4_K_XL` from **`85.70 → 95.70 tok/s` (`+11.7%`, `max 176.67`, `tau 3.563`, `pp4k 1,569.9`, `pp16k 1,570.8`)** and `GSQ-RCO-IQ3_S` from **`79.99 → 83.07 tok/s` (`+3.9%`, `max 170.13`, `tau 3.419`, `pp4k 1,589.9`, `--kv nvfp4 1,574.2`, `pp16k 1,578.7`)** with **`8/8` 0-ULP bit-exact parity** on BOTH models (exact `449` and `468` rounds vs `v2026.12.13` / `v2026.12.8`) and zero `C=64 temp=0.7` regression (`693.8 tok/s`).
+  - **Track 2 — `strata-nemochonk` Multi-Branch Tree DMTP-5 Drafting (`ncx_tree_plan.hpp`, `ncx_gdp_prefill.cuh`, `ncx_dsa_prefill.cuh`, `ncx_dmtp.inc`, `ncx_spec2.inc`, `ncx_serve.inc`):**
+    - Upgrades DMTP-5 from linear chains to zero-extra-VRAM multi-branch draft trees (`T <= 8`, free sibling leaves from DMTP-5 top-8 exact logits) across all 32 GDP layers (`k_gdp_verify_ro_tree` + `k_gdp_commit(path_packed)`) and 8 DSA layers (`nc_mqa_attention(..., &tree)` + `launch_tree_compact_scores_and_topk` + `nc_dsa_compact_kv_path`), plus mathematically exact `TV == 0` multi-branch SpecInfer verification for `T > 0`.
+    - **Live RX 7900 XTX (`--vram-gib 22.5 --ram-gib 26.0 --ctx 32768`):** `IQ3_XXS` greedy **`184.4 tok/s`** (`8/8` identical, `1.58×` vs `116.9` plain, `26` tree cyc / `10` wins / `27` extra nodes) and `T=0.7 top_p=0.95` **`165.9 tok/s`** (`max 209.3`, **`1.44×`** vs `115.1` plain, `seed`-exact); `IQ3_S` greedy **`163.8 tok/s`** (`8/8` identical) and `T=0.7` **`149.1 tok/s`** (`max 186.6`). Unit-verified across `5,914/5,914` rooted trees, `0` dense/sparse-2048 DSA diffs across BF16/Q8_0/Q4_0, and `TV = 3.33e-16` analytical / `0.00175` Monte Carlo.
+  - **Track 3 — `strata-nemochonk` Bit-Exact Continuous Batching (`--parallel 1..16`; `ncx_main.cu`, `ncx_serve.inc`, `nc_kernels.{cuh,cu}`, `nemochonk_kind.py`, `engines.py`, `server.py`):**
+    - Adds per-slot 32-layer GDP conv/SSM state pools (~28.4 MiB/slot), partitioned 8-layer DSA KV (`slot_ctx = max_ctx / N`), batched `forward_batch(slot_ids[], slot_pos[], tok_ids[], B)` executing up to `B = 16` independent slots in one trunk pass, chunked prefill decode-yield, full `BGEN`/`BADM`/`BT`/`BDONE`/`BSTOP`/`BYIELD` serve protocol, `bench-batch` CLI, and Control/Serve `--parallel 1..16` wiring.
+    - **Live RX 7900 XTX (`bench-batch --gen 128`, `23.22G` VRAM / `0.10G` GTT, `0` SSD reads):** `IQ3_XXS` scales from `B=1: 118.1` → `B=4: 246.0` → `B=8: 338.2` (`T=0.7: 340.8`) → **`B=16: 436.4 tok/s`** (**`3.70×`**, `p95 40.0 ms`; `gen=64` verify **`455.2 tok/s`**, **`16/16` bit-exact** vs serial `B=1`!); `IQ3_S` scales to `B=4: 244.3` → `B=8: 303.6` (`gen=64` verify `334.1`, **`8/8` bit-exact**) → **`B=16: 372.7 tok/s`** (**`3.42×`**).
+  - **Verification:** 2-pass multi-challenger adversarial AGY CVF across all 3 tracks (`0` open P0/P1/P2); `nc_unit_test` &amp; `glimmer_protocol_tests` PASS; live `--serve --parallel 8` `BGEN`/`BADM`/`BSTOP`/`BYIELD` vs solo `GEN` 100% bit-exact (greedy &amp; `T=0.7 seed=101`); `check_no_ggml.py --sources` `0` problems; `check_no_mmq.py` CLEAN; `0` VGPR spills.
 
 - **`2026.12.13` (27 Dec 2026) — Full Roofline Audit Waves 1–2 &amp; Krater-Inspired Cleanroom Tier-1 Wins (2-pass adversarial CVF verified; full tracker: [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md)):**
   - **Wave 1 — Bit-exact `7×–278×` bottleneck eliminations (`ee2bdac13`):**
@@ -127,7 +139,7 @@
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-v2026.12.13-benchmarks.svg" alt="Carnelian RX 7900 XTX v2026.12.13 Benchmark Dashboard" width="100%" />
+  <img src="docs/assets/rx7900xtx-v2026.12.14-benchmarks.svg" alt="Carnelian RX 7900 XTX v2026.12.14 Benchmark Dashboard" width="100%" />
 </p>
 
 *Idle host · RX 7900 XTX (stock 327 W TDP, `940.3 GB/s` RO VRAM BW `nt` / `919 GB/s` cached) · Ryzen 7 9800X3D · 62.4 GiB DDR5 · ROCm 10.2 · `N=6` fixed greedy panel (256 tok), cold prefill (`--prompt-cache 0`).*
@@ -197,8 +209,9 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Stock baseline** *(paired `n=3` med)* | `22.5 GiB` | `86.2` / `140.4 tok/s` *(`138.4–141.1`)* | `1,779.9` / `1,857.3 tok/s` | `88.14 tok/s` *(`93.6%` / `0`)* | `23.26G` / `0.09G` |
 | **Stock baseline** *(pre-fix auto)* | `auto` | `87.0` / `140.0 tok/s` | `1,401.4` / `1,129.4 tok/s` *(GTT spill)* | `84.50 tok/s` *(`95.0%` / `0`)* | `23.59G` / `0.34G` |
-| **Built-in bit-exact defaults** *(`v2026.12.13`, `22.5G`)* | `22.5 GiB` | **`109.5` / `164.1 tok/s`** *(`+16.9%`, `8/8` id)* | **`1,906.3`** *(`+7.1%`)* / **`2,021.6`** *(`+8.8%`)* | **`112.42 tok/s`** *(`+27.5%`, `93.6%` / `0`)* | `23.23G` / `0.11G` |
-| **Lossless sampled `T=0.7 top_p=0.95`** *(`v2026.12.13`, default ON)* | `22.5 GiB` | `112.1` plain → **`151.7 tok/s`** *(`max 186.5`, **`1.35×`**, `seed`-exact)* | — | — | `23.23G` / `0.11G` |
+| **Built-in bit-exact defaults** *(`v2026.12.14`, Tree DMTP-5)* | `22.5 GiB` | **`108.9` / `163.8 tok/s`** *(`+16.7%`, `8/8` id, `19` tree cyc)* | **`1,906.3`** *(`+7.1%`)* / **`2,021.6`** *(`+8.8%`)* | **`112.42 tok/s`** *(`+27.5%`, `93.6%` / `0`)* | `23.23G` / `0.10G` |
+| **Lossless Tree DMTP-5 `T=0.7 top_p=0.95`** *(`v2026.12.14`)* | `22.5 GiB` | `112.1` plain → **`149.1 tok/s`** *(`max 186.6`, **`1.33×`**, `TV=0`)* | — | — | `23.23G` / `0.10G` |
+| **Continuous Batching `--parallel 4 / 8 / 16`** *(`v2026.12.14`, `gen=128`)* | `22.5 GiB` | `B=4: 244.3` · `B=8: 303.6` *(`g64: 334.1`, `8/8` exact)* · **`B=16: 372.7 tok/s`** | — | `p95 20.6 / 32.6 / 50.0 ms` *(`92.9%` hit)* | `23.22G` / `0.10G` |
 | **Built-in bit-exact defaults** *(auto reserve fix)* | `auto` | **`108.5` / `164.6 tok/s`** *(`+17.6%`, `7,494` slots)* | **`1,898.1`** *(`+35.4%`)* / **`2,010.1`** *(`+78.0%`)* | **`112.28 tok/s`** *(`+32.9%`, `94.1%` / `0`)* | `23.25G` / `0.19G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | **`109.6` / `165.7 tok/s`** *(`+27.1%` / `+18.0%`)* | **`2,440.9`** *(`+37.1%`)* / **`2,841.2`** *(`+53.0%`)* | **`113.37 tok/s`** *(`+28.6%`, `94.6%` / `0`)* | `23.31G` / `0.09G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,445.0`** / **`2,906.8 tok/s`** | **`112.57 tok/s`** *(`94.0%` / `0`)* | `23.28G` / `0.18G` |
@@ -218,6 +231,13 @@
     ./build-nc-hip/strata-nemochonk --serve \
     --model /path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
     --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+- **Bit-exact continuous batching (`--parallel 1..16`, `B=8: 303.6` / `B=16: 372.7 tok/s`, 100% per-slot exact vs serial `B=1`):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve --parallel 8 \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
     --ctx 32768 --ram-gib 26.0
   ```
 - **Opt-in max-prefill stack (non-bit-exact BF16 WMMA — `2,445 / 2,907 tok/s` `4K / 16K` at `auto` VRAM, `8/8` `spec2` self-identical, 32K needle PASS):**
@@ -242,9 +262,9 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Stock upstream `v0.2.43`** | `22.5 GiB` | `91.5` / `155.5 tok/s` *(`tau 2.28`)* | `1,776.2` / `1,883.7 tok/s` | `90.60 tok/s` *(`96.6%` / `0`)* | `23.50G` / `0.11G` |
 | **Carnelian `v2026.12.11`** *(paired `n=3` med)* | `22.5 GiB` | `115.5` / `180.6 tok/s` *(`tau 2.25`)* | `1,898.8` / `2,020.9 tok/s` | `114.89 tok/s` *(`96.6%` / `0`)* | `23.41G` / `0.23G` |
-| **Built-in bit-exact defaults** *(`v2026.12.13`, `22.5G`)* | `22.5 GiB` | **`116.6` / `183.8 tok/s`** *(`+27.4%` / `+18.2%`, `8/8` id)* | **`1,913.1`** *(`+7.7%`)* / **`2,033.0`** *(`+7.9%`)* | **`116.16 tok/s`** *(`+28.2%`, `96.6%` / `0`)* | `23.25G` / `0.12G` |
-| **Bit-exact + `NCX_MTP_DEPTH=4`** *(`v2026.12.13`)* | `22.5 GiB` | `116.6` / **`185.6 tok/s`** *(`+19.4%`, `tau 2.30`, `8/8` id)* | — | — | `23.25G` / `0.12G` |
-| **Lossless sampled `T=0.7 top_p=0.95`** *(`v2026.12.13`, default ON)* | `22.5 GiB` | `115.1` plain → **`163.6 tok/s`** *(`max 209.8`, **`1.42×`**, `seed`-exact)* | — | — | `23.25G` / `0.12G` |
+| **Built-in bit-exact defaults** *(`v2026.12.14`, Tree DMTP-5)* | `22.5 GiB` | **`116.9` / `184.4 tok/s`** *(`+27.8%` / `+18.6%`, `8/8` id, `26` tree cyc)* | **`1,913.1`** *(`+7.7%`)* / **`2,033.0`** *(`+7.9%`)* | **`116.16 tok/s`** *(`+28.2%`, `96.6%` / `0`)* | `23.26G` / `0.10G` |
+| **Lossless Tree DMTP-5 `T=0.7 top_p=0.95`** *(`v2026.12.14`)* | `22.5 GiB` | `115.1` plain → **`165.9 tok/s`** *(`max 209.3`, **`1.44×`**, `TV=0`, `seed`-exact)* | — | — | `23.26G` / `0.10G` |
+| **Continuous Batching `--parallel 4 / 8 / 16`** *(`v2026.12.14`, `gen=128`)* | `22.5 GiB` | `B=4: 246.0` · `B=8: 338.2` *(`T=0.7: 340.8`)* · **`B=16: 436.4 tok/s`** *(`g64: 455.2`, `16/16` exact)* | — | `p95 19.2 / 28.9 / 40.0 ms` *(`94.4%` hit)* | `23.22G` / `0.10G` |
 | **Built-in bit-exact defaults** *(live `auto` VRAM)* | `auto` | **`116.4` / `182.8 tok/s`** *(`D=4: 184.0`, `7,996` slots)* | **`1,904.1`** / **`2,033.8 tok/s`** | **`115.99 tok/s`** *(`96.5%` / `0`)* | `23.25G` / `0.23G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | — | **`2,466.9`** *(`+38.9%`)* / **`2,881.4`** *(`+53.0%`)* | `115.70 tok/s` *(`96.3%` / `0`)* | `23.48G` / `0.23G` |
 | *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,514.8`** / **`2,868.8 tok/s`** | `115.42 tok/s` *(`96.2%` / `0`)* | `23.28G` / `0.23G` |
@@ -262,6 +282,13 @@
     ./build-nc-hip/strata-nemochonk --serve \
     --model /path/to/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf \
     --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+- **Bit-exact continuous batching (`--parallel 1..16`, `B=8: 338.2` / `B=16: 436.4–455.2 tok/s`, `16/16` bit-exact vs serial `B=1`):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve --parallel 16 \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GSQ-RCO-IQ3_XXS.gguf \
     --ctx 32768 --ram-gib 26.0
   ```
 - **Opt-in max-prefill stack (non-bit-exact BF16 WMMA — `2,515 / 2,869 tok/s` `4K / 16K` at `auto` VRAM, 32K needle PASS):**
@@ -286,13 +313,15 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `UD-Q4_K_XL` (`14.60 GiB`, pure `Q4_K`) | Plain (`T=1`) | `49.57` (`52.02`) tok/s | `1.078` | — | — | `16.69G` / `0.09G` | ref |
 | `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `83.85` (`158.91`) tok/s | `3.563` | `1,204.9` | `1,149.7` | `18.74G` / `0.07G` | ref |
-| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.13** *(prefill + `uint4` + split-8)* | **`85.70`** (`160.28`) tok/s | `3.563` | **`1,567.1`** *(`+30.1%`)* | **`1,566.2`** *(`+36.2%`)* | `19.47G` / `0.10G` | **`8/8` · 0-bit** |
+| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | `v2026.12.13` *(prefill + `uint4` + split-8)* | `85.70` (`160.28`) tok/s | `3.563` | `1,567.1` | `1,566.2` | `19.47G` / `0.10G` | `8/8` · 0-bit |
+| `UD-Q4_K_XL` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.14** *(K2 + Multi + Fused FFN + Pipe BF16)* | **`95.70`** (`176.67`) tok/s *(`+11.7%`)* | `3.563` | **`1,569.9`** *(`+30.3%`)* | **`1,570.8`** *(`+36.6%`)* | `19.47G` / `0.12G` | **`8/8` · 0-ULP** |
 | `GSQ-RCO-IQ3_S` (`12.51 GiB`, `+2.13G` repacked) | Plain (`T=1`) | `51.34` (`56.53`) tok/s | `1.065` | — | — | `15.54G` / `0.08G` | ref |
 | `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | Baseline | `79.60` (`163.12`) tok/s | `3.419` | `1,284.9` | `1,235.2` | `17.86G` / `0.06G` | ref |
-| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.13** *(FP16 KV / `--kv nvfp4`)* | **`79.99`** (`163.50`) tok/s | `3.419` | **`1,583.1`** *(NVFP4: **`1,569.8`**)* | **`1,576.1`** *(`+27.6%`)* | `17.64G` / `0.10G` | **`8/8` · 0-bit** |
-| `GSQ-RCO-IQ3_S` (`--serve --parallel 64`) | **v2026.12.13** *(GPU sampled `C=64, T=0.7`)* | **`697.6`** *(C=32: `664.1`)* tok/s | — | `p99 ITL 569.1 ms` *(10.6×)* | `load 1.36 s` *(2.0×)* | `100% VRAM` | **100% bit-exact** |
+| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | `v2026.12.13` *(FP16 KV / `--kv nvfp4`)* | `79.99` (`163.50`) tok/s | `3.419` | `1,583.1` *(NVFP4: `1,569.8`)* | `1,576.1` | `17.64G` / `0.10G` | `8/8` · 0-bit |
+| `GSQ-RCO-IQ3_S` + DFlash-2 `Q4_K` (`k=15`) | **v2026.12.14** *(K2 + Multi + Fused FFN + Pipe BF16)* | **`83.07`** (`170.13`) tok/s *(`+3.9%`)* | `3.419` | **`1,589.9`** *(NVFP4: **`1,574.2`**)* | **`1,578.7`** *(`+27.8%`)* | `17.61G` / `0.10G` | **`8/8` · 0-ULP** |
+| `GSQ-RCO-IQ3_S` (`--serve --parallel 64`) | **v2026.12.14** *(GPU sampled `C=64, T=0.7`)* | **`697.6`** *(C=32: `664.1`)* tok/s | — | `p99 ITL 569.1 ms` *(10.6×)* | `load 1.36 s` *(2.0×)* | `100% VRAM` | **100% bit-exact** |
 
-- **Notes:** Both quantizations fit 100% in VRAM on a single 24 GiB RX 7900 XTX (`GLIMMER_IQ_REPACK=1` adds `+2.13 GiB` on `IQ3_S` but speeds up DFlash-2 verify vs `REPACK=0`; auto `chunk=4096` + `256 MiB` FFN panel raises DFlash-2 peak VRAM to `19.85G` on `UD-Q4_K_XL` and `18.09G` on `IQ3_S`, leaving `>4.1 GiB` free). Without a drafter (paired solo C-C-C), `pp4k` / `pp16k` hit **`1,599.4 / 1,574.7 tok/s`** on `IQ3_S` (`+22.5% / +22.9%` vs `1,305.8 / 1,281.5`, `15.61G` VRAM) and **`1,575.6 / 1,562.8 tok/s`** on `UD-Q4_K_XL` (`+24.7% / +26.4%` vs `1,264.1 / 1,236.1`, `17.42G` VRAM) — **86–88%** of the 327 W BF16 ceiling, with **12/12 SHA-256 byte-exact** teacher-forced logits (`.tf.bin`, `IQ3_S` & `UD-Q4_K_XL` × `fp16`/`q8_0` KV × `T=512/4096/8500`) and **10/10** exact diverse non-repeating greedy outputs. `pp4k` / `pp16k` benchmarks use repeating prose (`suffix 126/126`, where the vectorized SWA FA2 also lifts Wide-64 suffix decode to `559.1 / 463.1` on `IQ3_S` and `426.4 / 367.6 tok/s` on `UD-Q4_K_XL`, `+16.5%–46.0%`). Decode `k_hip_wmma_q256` still averages `478–565 GB/s` vs `974 GB/s` GDDR6 peak (room for further decode kernel tuning).
+- **Notes:** Both quantizations fit 100% in VRAM on a single 24 GiB RX 7900 XTX (`GLIMMER_IQ_REPACK=1` adds `+2.13 GiB` on `IQ3_S` but speeds up DFlash-2 verify vs `REPACK=0`). In `v2026.12.14`, `K_STEP=2` contiguous-pair `uint4` WMMA (`k_hip_wmma_q256_k2_t16`), single-launch Multi-Output Q+K+V+Gate / Draft Q+K+V (`k_hip_wmma_q256_k2_multi_t16`), single-launch Fused FFN Gate+Up→SwiGLU→Q8_1 (`k_hip_wmma_ffn_swiglu_q8_*` / `up_swiglu_q8`), and branch-free double-buffered `k_hip_wmma_dense_smallm_pipe` (`580+ GB/s`, `6.3×` on DFlash-2 `conv_proj`) lift `UD-Q4_K_XL` DFlash-2 decode by **`+11.7%` (`85.70 → 95.70 tok/s`)** and `IQ3_S` by **`+3.9%` (`79.99 → 83.07 tok/s`)** with **0-ULP bit-exact `8/8` parity** (`449` and `468` rounds exact) and **0 VGPR spills**. Without a drafter (paired solo C-C-C), `pp4k` / `pp16k` hit **`1,599.4 / 1,574.7 tok/s`** on `IQ3_S` (`+22.5% / +22.9%`) and **`1,575.6 / 1,562.8 tok/s`** on `UD-Q4_K_XL` (`+24.7% / +26.4%`) — **86–88%** of the 327 W BF16 ceiling, with **12/12 SHA-256 byte-exact** teacher-forced logits. `pp4k` / `pp16k` benchmarks use repeating prose (`suffix 126/126`, lifting Wide-64 suffix decode to `554.6 / 461.9` on `IQ3_S` and `425.2 / 367.4 tok/s` on `UD-Q4_K_XL`).
 
 ---
 

@@ -423,12 +423,14 @@ static std::string ncx_pct_decode(const std::string& s) {
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
+    const int n_slots = std::max(1, e.batch_slots);
+    const int eff_ctx = (e.batch_slots > 1) ? e.slot_ctx : e.max_ctx;
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
         std::deque<std::string> cmds;
         bool eof = false;
-        // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
+        // STOP cancels the GEN / admitting BGEN it follows: stop_for = number of GEN+BGEN lines queued when the STOP arrived
         std::atomic<uint64_t> stop_for{0};
     };
     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
@@ -442,7 +444,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
             if (ln.empty()) continue;
             if (ln == "STOP") { q.stop_for.store(nq); continue; }
-            if (ln.rfind("GEN ", 0) == 0) ++nq;
+            if (ln.rfind("GEN ", 0) == 0 || ln.rfind("BGEN ", 0) == 0) ++nq;
             { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
             q.cv.notify_one();
             if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
@@ -457,13 +459,91 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
                      conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d batch_slots=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
-                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                VOCAB, tmax, n_slots >= 2 ? n_slots : 0, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
                 conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
-    std::printf("READY %d stop hold\n", e.max_ctx);
+    std::printf("READY %d stop hold holdb\n", eff_ctx);
     std::fflush(stdout);
+
+    struct NcxBatchSlot {
+        bool active = false;
+        bool ignore_eos = false;
+        int pos = 0;
+        int max_new = 0;
+        int generated = 0;
+        int last_tok = 0;
+        float temp = 0.f;
+        float top_p = 1.f;
+        float min_p = 0.005f;
+        int top_k = 0;
+        std::mt19937_64 rng{};
+        strata::core::SlotHold hold{};
+        double start_s = 0.0;
+    };
+    std::vector<NcxBatchSlot> bslots((size_t)n_slots);
+    auto active_batch_count = [&]() -> int {
+        int c = 0;
+        for (const auto& s : bslots) if (s.active) ++c;
+        return c;
+    };
+    auto parse_nonneg_int = [](const std::string& s, int& out) -> bool {
+        if (s.empty()) return false;
+        long long acc = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            acc = acc * 10 + (c - '0');
+            if (acc > 2147483647LL) return false;
+        }
+        out = (int)acc;
+        return true;
+    };
+    auto is_byield_line = [](const std::string& s) -> bool {
+        return s == "BYIELD" || s.rfind("BYIELD ", 0) == 0;
+    };
+    auto parse_bstop_slot = [&](const std::string& s, int& out_slot) -> bool {
+        if (s.rfind("BSTOP ", 0) != 0) return false;
+        std::istringstream bss(s.substr(6));
+        std::string tok, extra;
+        if (!(bss >> tok) || (bss >> extra)) return false;
+        return parse_nonneg_int(tok, out_slot) && out_slot >= 0 && out_slot < n_slots;
+    };
+    auto parse_hold = [&](const std::string& val, int& out_n, int& out_id) -> bool {
+        const size_t colon = val.find(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
+        int hn = -1, hid = -1;
+        if (!parse_nonneg_int(val.substr(0, colon), hn) || !parse_nonneg_int(val.substr(colon + 1), hid)) return false;
+        if (hn <= 0 || hid < 0) return false;
+        out_n = hn;
+        out_id = hid;
+        return true;
+    };
+    auto cancel_batch_slot = [&](int slot, const char* reason) {
+        if (slot < 0 || slot >= n_slots) return;
+        auto& st = bslots[(size_t)slot];
+        if (!st.active) return;
+        const double dms = std::max(0.0, (now_s() - st.start_s) * 1000.0);
+        std::printf("BDONE %d %d %s %.1f\n", slot, st.generated, reason, dms);
+        std::fflush(stdout);
+        st = NcxBatchSlot{};
+    };
+    auto poll_batch_controls = [&](uint64_t bgen_no, bool& stop_seen, std::vector<std::string>& bstops) {
+        if (q.stop_for.load() >= bgen_no) stop_seen = true;
+        std::lock_guard<std::mutex> lk(q.mu);
+        for (auto it = q.cmds.begin(); it != q.cmds.end();) {
+            const std::string& cmd = *it;
+            if (cmd.rfind("GEN ", 0) == 0 || cmd.rfind("BGEN ", 0) == 0 || cmd == "QUIT" || cmd == "EXIT") break;
+            if (is_byield_line(cmd)) {
+                it = q.cmds.erase(it);
+            } else if (cmd.rfind("BSTOP ", 0) == 0) {
+                bstops.push_back(cmd);
+                it = q.cmds.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
 
     std::vector<NcxCkpt> cks;
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
@@ -574,10 +654,79 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         cks.push_back(std::move(c));
     };
 
+    auto step_active_batch = [&]() -> bool {
+        int sids[16], spos[16], toks[16];
+        int B = 0;
+        bool any_greedy = false;
+        for (int s = 0; s < n_slots; ++s) {
+            auto& st = bslots[(size_t)s];
+            if (!st.active) continue;
+            if (st.pos + 1 >= eff_ctx || st.generated >= st.max_new) {
+                const double dms = std::max(0.0, (now_s() - st.start_s) * 1000.0);
+                std::printf("BDONE %d %d length %.1f\n", s, st.generated, dms);
+                st = NcxBatchSlot{};
+                continue;
+            }
+            sids[B] = s;
+            spos[B] = st.pos;
+            toks[B] = st.last_tok;
+            if (st.temp <= 0.f) any_greedy = true;
+            ++B;
+        }
+        if (B == 0) {
+            std::fflush(stdout);
+            return false;
+        }
+        e.forward_batch(sids, spos, toks, B);
+        int am[16] = {};
+        if (any_greedy) e.argmax_rows(B, am);
+        for (int b = 0; b < B; ++b) {
+            const int s = sids[b];
+            auto& st = bslots[(size_t)s];
+            st.pos += 1;
+            const int tok = (st.temp <= 0.f)
+                ? am[b]
+                : ncx_sample_gpu_ptr(e, e.d_logits + (size_t)b * VOCAB, row, st.temp, st.top_p, st.min_p, st.top_k, st.rng);
+            st.last_tok = tok;
+            st.generated += 1;
+            strata::core::slot_hold_emitted(st.hold, tok);
+            std::printf("BT %d %d\n", s, tok);
+            const bool is_eos = !st.ignore_eos && (tok == 2);
+            const bool is_hold = !is_eos && strata::core::slot_hold_reached(st.hold, st.generated, st.max_new);
+            const bool is_len = !is_eos && !is_hold && (st.generated >= st.max_new || st.pos + 1 >= eff_ctx);
+            if (is_eos || is_hold || is_len) {
+                const char* reason = is_eos ? "stop" : (is_hold ? "hold" : "length");
+                const double dms = std::max(0.0, (now_s() - st.start_s) * 1000.0);
+                std::printf("BDONE %d %d %s %.1f\n", s, st.generated, reason, dms);
+                st = NcxBatchSlot{};
+            }
+        }
+        std::fflush(stdout);
+        return true;
+    };
+
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
-        {
+        bool eof_seen = false;
+        if (active_batch_count() > 0) {
+            bool have_line = false;
+            {
+                std::lock_guard<std::mutex> lk(q.mu);
+                if (!q.cmds.empty()) {
+                    line = q.cmds.front();
+                    q.cmds.pop_front();
+                    have_line = true;
+                } else {
+                    eof_seen = q.eof;
+                }
+            }
+            if (!have_line) {
+                const bool stepped = step_active_batch();
+                if (!stepped && active_batch_count() == 0 && eof_seen) break;
+                continue;
+            }
+        } else {
             std::unique_lock<std::mutex> lk(q.mu);
             q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
             if (q.cmds.empty()) break;
@@ -585,8 +734,200 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             q.cmds.pop_front();
         }
         if (line == "QUIT" || line == "EXIT") break;
+        if (is_byield_line(line)) continue;
+        if (line.rfind("BSTOP ", 0) == 0) {
+            int slot = -1;
+            if (!parse_bstop_slot(line, slot)) {
+                std::printf("ERR BSTOP requires valid <slot>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            cancel_batch_slot(slot, "cancel");
+            continue;
+        }
+        if (line.rfind("BGEN ", 0) == 0) {
+            const uint64_t gen_no = ++gen_seq;
+            std::istringstream iss(line.substr(5));
+            std::string slot_s, mn;
+            int slot = -1;
+            if (!(iss >> slot_s >> mn) || !parse_nonneg_int(slot_s, slot)) {
+                std::printf("ERR BGEN: invalid slot or max_new\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (slot < 0 || slot >= n_slots) {
+                std::printf("ERR BGEN: slot %d out of range [0, %d)\n", slot, n_slots);
+                std::fflush(stdout);
+                continue;
+            }
+            if (bslots[(size_t)slot].active) {
+                std::printf("ERR BGEN: slot %d busy\n", slot);
+                std::fflush(stdout);
+                continue;
+            }
+            int max_new = std::max(0, std::atoi(mn.c_str()));
+            float temp = 0.f, top_p = 1.f, min_p = 0.005f;
+            int top_k = 0;
+            int hold_n = -1, hold_id = -1;
+            uint64_t seed = 0;
+            bool has_seed = false;
+            bool prefill_only = false;
+            bool ignore_eos = false;
+            bool has_img = false;
+            std::string tok, csv;
+            while (iss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) { csv = tok; continue; }
+                const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+                if (k == "temperature" || k == "temp") temp = (float)std::atof(v.c_str());
+                else if (k == "top_p") top_p = (float)std::atof(v.c_str());
+                else if (k == "min_p") min_p = (float)std::atof(v.c_str());
+                else if (k == "top_k") top_k = std::atoi(v.c_str());
+                else if (k == "seed" && !v.empty()) {
+                    char* endp = nullptr;
+                    const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                    if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
+                }
+                else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+                else if (k == "ignore_eos") ignore_eos = std::atoi(v.c_str()) != 0;
+                else if (k == "image") has_img = true;
+                else if (k == "hold") parse_hold(v, hold_n, hold_id);
+            }
+            if (has_img) {
+                std::printf("ERR images_not_supported\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (prefill_only) max_new = 0;
+            std::vector<int> ids;
+            {
+                const char* p = csv.c_str();
+                char* endp = nullptr;
+                while (*p) {
+                    long v = std::strtol(p, &endp, 10);
+                    if (endp == p) { ids.clear(); break; }
+                    ids.push_back((int)v);
+                    p = endp;
+                    if (*p == ',') ++p;
+                }
+            }
+            if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+            bool bad = false;
+            for (int t : ids) if (t < 0 || t >= VOCAB) { bad = true; break; }
+            if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
+            if ((int)ids.size() >= eff_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+            if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
+
+            // Invalidate solo GEN prefix cache whenever batch slots touch GPU state.
+            live.clear();
+            live_imgs.clear();
+            cks.clear();
+            live_prompt_len = 0;
+            e.img_active = false;
+            e.mtp.reset_ring(0);
+
+            std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
+            const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+            const double t0 = now_s();
+            double last_pp = t0;
+            e.reset_slot(slot);
+            if (e.batch_slots <= 1) e.pos = 0;
+            const int n = (int)ids.size();
+            const bool solo_admit = (active_batch_count() == 0);
+            const int ppc = solo_admit ? e.pp_begin(n, tmax) : std::min(256, tmax);
+            int cur_pos = 0;
+            bool bgen_cancelled = false;
+            auto drain_bgen_controls = [&]() {
+                bool stop_seen = false;
+                std::vector<std::string> bstops;
+                poll_batch_controls(gen_no, stop_seen, bstops);
+                if (stop_seen) bgen_cancelled = true;
+                for (const auto& bl : bstops) {
+                    int bslot = -1;
+                    if (!parse_bstop_slot(bl, bslot)) {
+                        std::printf("ERR BSTOP requires valid <slot>\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (bslot == slot) bgen_cancelled = true;
+                    else cancel_batch_slot(bslot, "cancel");
+                }
+            };
+            while (cur_pos < n) {
+                const int cap = e.pp_on ? std::min(ppc, e.Tcap) : std::min(ppc, e.Tmax);
+                const int T = std::min(std::max(1, cap), n - cur_pos);
+                {
+                    SlotViewGuard vg(e, slot, cur_pos);
+                    e.forward(ids.data() + cur_pos, T);
+                    if (cur_pos + T == n) e.logits(T - 1, 1);
+                }
+                cur_pos += T;
+                drain_bgen_controls();
+                if (bgen_cancelled) break;
+                if (cur_pos < n && active_batch_count() > 0) step_active_batch();
+                const double nw = now_s();
+                if (nw - last_pp > 0.25 || cur_pos == n) {
+                    std::printf("PP %d %d %.2f %.2f\n", cur_pos, n, (nw - t0) * 1000.0, cur_pos / std::max(1e-9, nw - t0));
+                    std::fflush(stdout);
+                    last_pp = nw;
+                }
+            }
+            if (e.pp_on) e.pp_end();
+            drain_bgen_controls();
+            const double pp_ms = (now_s() - t0) * 1000.0;
+            const unsigned long long eh = (unsigned long long)(e.tier.hits - h0);
+            const unsigned long long el = (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0);
+            if (bgen_cancelled) {
+                std::printf("DONE 0 %d %.2f 0.00 cancel 0 0 0 %llu %llu 0 0\n", n, pp_ms, eh, el);
+                std::printf("BADM %d 0\n", slot);
+                std::fflush(stdout);
+                continue;
+            }
+            if (max_new == 0) {
+                std::printf("DONE 0 %d %.2f 0.00 length 0 0 0 %llu %llu 0 0\n", n, pp_ms, eh, el);
+                std::printf("BADM %d 0\n", slot);
+                std::fflush(stdout);
+                continue;
+            }
+            const int first_tok = (temp <= 0.f) ? e.argmax_row0() : ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
+            auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
+            strata::core::slot_hold_emitted(hold, first_tok);
+            const bool is_eos = !ignore_eos && (first_tok == 2);
+            const bool is_hold = !is_eos && strata::core::slot_hold_reached(hold, 1, max_new);
+            const bool finished_now = is_eos || is_hold || (max_new <= 1) || (n + 1 >= eff_ctx);
+            const char* finish_str = is_eos ? "stop" : (is_hold ? "hold" : (finished_now ? "length" : "continue"));
+            std::printf("T %d\n", first_tok);
+            std::printf("DONE 1 %d %.2f 0.00 %s 0 0 0 %llu %llu 0 0\n", n, pp_ms, finish_str, eh, el);
+            if (finished_now) {
+                std::printf("BADM %d 0\n", slot);
+                bslots[(size_t)slot] = NcxBatchSlot{};
+            } else {
+                auto& st = bslots[(size_t)slot];
+                st.active = true;
+                st.ignore_eos = ignore_eos;
+                st.pos = n;
+                st.max_new = max_new;
+                st.generated = 1;
+                st.last_tok = first_tok;
+                st.temp = temp;
+                st.top_p = top_p;
+                st.min_p = min_p;
+                st.top_k = top_k;
+                st.rng = rng;
+                st.hold = hold;
+                st.start_s = now_s();
+                std::printf("BADM %d 1\n", slot);
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
+        if (active_batch_count() > 0) {
+            std::printf("ERR GEN unavailable while batch slots are active\n");
+            std::fflush(stdout);
+            continue;
+        }
         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
         std::istringstream iss(line.substr(4));
         int max_new = 128;
@@ -601,27 +942,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
-        auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
-            const size_t colon = val.find(':');
-            if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
-            auto parse_nn = [](const std::string& s, int& out) -> bool {
-                if (s.empty()) return false;
-                long long acc = 0;
-                for (char c : s) {
-                    if (c < '0' || c > '9') return false;
-                    acc = acc * 10 + (c - '0');
-                    if (acc > 2147483647LL) return false;
-                }
-                out = (int)acc;
-                return true;
-            };
-            int hn = -1, hid = -1;
-            if (!parse_nn(val.substr(0, colon), hn) || !parse_nn(val.substr(colon + 1), hid)) return false;
-            if (hn <= 0 || hid < 0) return false;
-            out_n = hn;
-            out_id = hid;
-            return true;
-        };
         while (iss >> tok) {
             const size_t eq = tok.find('=');
             if (eq == std::string::npos) { csv = tok; continue; }
@@ -659,7 +979,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             for (int t : ids) if (t < 0 || t >= VOCAB) { bad = true; break; }
             if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
         }
-        if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+        if ((int)ids.size() >= eff_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
 
@@ -962,14 +1282,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 };
                 sctx_ptr = &sctx;
             }
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < eff_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 const int step_budget = (int)(strata::core::slot_cap(max_new, hold) - gen_cnt);
                 if (step_budget <= 0) {
                     if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
                     break;
                 }
-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, eff_ctx - e.pos - 1));
                 bool stop = false;
                 const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, sctx_ptr);
                 live.push_back(y);  // y was fed
@@ -1005,7 +1325,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             strata::core::slot_hold_emitted(hold, next);
             if (next == 2) { finish = "stop"; break; }
             if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
-            if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+            if (gen_cnt >= max_new || e.pos + 1 >= eff_ctx) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
             e.logits(0, 1);

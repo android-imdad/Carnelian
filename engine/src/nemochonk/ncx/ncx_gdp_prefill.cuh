@@ -1831,10 +1831,176 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
     }
 }
 
+// Tree-structured speculative verify (read-only on live state, 0 extra global VRAM, 0-ULP bit-exact with sequential T=1).
+// Uses tail-call DFS schedule (TreeGdpPlan) with at most 1 LDS state checkpoint (~9.5 KiB total LDS -> 4 CTAs/CU).
+__global__ void __launch_bounds__(128, 4) k_gdp_verify_ro_tree(
+    ncx::GdpCommitDesc desc, __nv_bfloat16* __restrict__ out,
+    ncx::TreeGdpPlan plan, int H, float decay_lower_bound) {
+    const int h = blockIdx.x;
+    const int by = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dv0 = by * 8 + wid * 2;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[128];
+    __shared__ __align__(16) __nv_bfloat16 s_k[384];
+    __shared__ __align__(16) __nv_bfloat16 s_v[192];
+    __shared__ __align__(16) float4 bak_s0[128];
+    __shared__ __align__(16) float4 bak_s1[128];
+    __shared__ __align__(16) __nv_bfloat16 bak_q[3][128];
+    __shared__ __align__(16) __nv_bfloat16 bak_k[9][128];
+    __shared__ __align__(16) __nv_bfloat16 bak_v[9][64];
+
+    const int qc = h * 128 + tid;
+    const float4 qw = ld_bf16x4(desc.conv_w + (size_t)qc * 4);
+    const __nv_bfloat16* qst = desc.q_conv + (size_t)qc * 3;
+    float qs0 = bf2f_u(qst[0]), qs1 = bf2f_u(qst[1]), qs2 = bf2f_u(qst[2]);
+
+    float4 kw[3];
+    float ks0[3], ks1[3], ks2[3];
+    #pragma unroll
+    for (int u = 0; u < 3; ++u) {
+        const int kc = (h * 3 + u) * 128 + tid;
+        kw[u] = ld_bf16x4(desc.conv_w + (size_t)(K_OFF + kc) * 4);
+        const __nv_bfloat16* kst = desc.k_conv + (size_t)kc * 3;
+        ks0[u] = bf2f_u(kst[0]); ks1[u] = bf2f_u(kst[1]); ks2[u] = bf2f_u(kst[2]);
+    }
+
+    float4 vw[3];
+    float vs0[3], vs1[3], vs2[3];
+    if (tid < 64) {
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int vc = (h * 3 + u) * 64 + tid;
+            vw[u] = ld_bf16x4(desc.conv_w + (size_t)(V_OFF + vc) * 4);
+            const __nv_bfloat16* vst = desc.v_conv + (size_t)vc * 3;
+            vs0[u] = bf2f_u(vst[0]); vs1[u] = bf2f_u(vst[1]); vs2[u] = bf2f_u(vst[2]);
+        }
+    }
+
+    const float4* head_state4 = reinterpret_cast<const float4*>(desc.ssm + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)dv0 * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv0 + 1) * 32 + lane];
+
+    const float neg_exp_a = -fm_expf(desc.A_log[h]);
+    const float bias_h = desc.dt_bias[h];
+    const float q_scale = fm_rsqrtf(128.0f);
+
+    for (int step = 0; step < (int)plan.n; ++step) {
+        const int node = (int)plan.node[step];
+        const uint8_t fl = plan.flags[step];
+        if (fl & ncx::TREE_GDP_RESTORE) {
+            s0 = bak_s0[tid];
+            s1 = bak_s1[tid];
+            qs0 = bf2f_u(bak_q[0][tid]); qs1 = bf2f_u(bak_q[1][tid]); qs2 = bf2f_u(bak_q[2][tid]);
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                ks0[u] = bf2f_u(bak_k[u * 3 + 0][tid]);
+                ks1[u] = bf2f_u(bak_k[u * 3 + 1][tid]);
+                ks2[u] = bf2f_u(bak_k[u * 3 + 2][tid]);
+            }
+            if (tid < 64) {
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    vs0[u] = bf2f_u(bak_v[u * 3 + 0][tid]);
+                    vs1[u] = bf2f_u(bak_v[u * 3 + 1][tid]);
+                    vs2[u] = bf2f_u(bak_v[u * 3 + 2][tid]);
+                }
+            }
+        }
+        if (fl & ncx::TREE_GDP_SAVE) {
+            bak_s0[tid] = s0;
+            bak_s1[tid] = s1;
+            bak_q[0][tid] = f2bf_u(qs0); bak_q[1][tid] = f2bf_u(qs1); bak_q[2][tid] = f2bf_u(qs2);
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                bak_k[u * 3 + 0][tid] = f2bf_u(ks0[u]);
+                bak_k[u * 3 + 1][tid] = f2bf_u(ks1[u]);
+                bak_k[u * 3 + 2][tid] = f2bf_u(ks2[u]);
+            }
+            if (tid < 64) {
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    bak_v[u * 3 + 0][tid] = f2bf_u(vs0[u]);
+                    bak_v[u * 3 + 1][tid] = f2bf_u(vs1[u]);
+                    bak_v[u * 3 + 2][tid] = f2bf_u(vs2[u]);
+                }
+            }
+        }
+
+        const bool is_leaf = (fl & ncx::TREE_GDP_LEAF) != 0;
+        const __nv_bfloat16* row = desc.ver_fused + (size_t)node * FUSED_STRIDE;
+
+        const float qx = bf2f_u(row[Q_OFF + qc]);
+        const float qy = fmaf(qs0, qw.x, fmaf(qs1, qw.y, fmaf(qs2, qw.z, qx * qw.w)));
+        s_q[tid] = f2bf_u(fm_silu(qy));
+        if (!is_leaf) { qs0 = qs1; qs1 = qs2; qs2 = qx; }
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int kc = (h * 3 + u) * 128 + tid;
+            const float kx = bf2f_u(row[K_OFF + kc]);
+            const float ky = fmaf(ks0[u], kw[u].x, fmaf(ks1[u], kw[u].y, fmaf(ks2[u], kw[u].z, kx * kw[u].w)));
+            s_k[u * 128 + tid] = f2bf_u(fm_silu(ky));
+            if (!is_leaf) { ks0[u] = ks1[u]; ks1[u] = ks2[u]; ks2[u] = kx; }
+        }
+        if (tid < 64) {
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int vc = (h * 3 + u) * 64 + tid;
+                const float vx = bf2f_u(row[V_OFF + vc]);
+                const float vy = fmaf(vs0[u], vw[u].x, fmaf(vs1[u], vw[u].y, fmaf(vs2[u], vw[u].z, vx * vw[u].w)));
+                s_v[u * 64 + tid] = f2bf_u(fm_silu(vy));
+                if (!is_leaf) { vs0[u] = vs1[u]; vs1[u] = vs2[u]; vs2[u] = vx; }
+            }
+        }
+        __syncthreads();
+
+        float4 cs0 = s0, cs1 = s1;
+        const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+        const float decay_f = fm_expf(fmaxf(neg_exp_a * fm_softplus(d_in), decay_lower_bound));
+        cs0.x *= decay_f; cs0.y *= decay_f; cs0.z *= decay_f; cs0.w *= decay_f;
+        cs1.x *= decay_f; cs1.y *= decay_f; cs1.z *= decay_f; cs1.w *= decay_f;
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
+            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
+
+            const float kv0 = wsum32(cs0.x * kx + cs0.y * ky + cs0.z * kz + cs0.w * kw_);
+            const float kv1 = wsum32(cs1.x * kx + cs1.y * ky + cs1.z * kz + cs1.w * kw_);
+            const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
+            const float v0 = bf2f_u(s_v[u * 64 + dv0]);
+            const float v1 = bf2f_u(s_v[u * 64 + dv0 + 1]);
+            const float d0 = (v0 - kv0) * beta_f;
+            const float d1 = (v1 - kv1) * beta_f;
+
+            cs0.x = fmaf(d0, kx, cs0.x); cs0.y = fmaf(d0, ky, cs0.y); cs0.z = fmaf(d0, kz, cs0.z); cs0.w = fmaf(d0, kw_, cs0.w);
+            cs1.x = fmaf(d1, kx, cs1.x); cs1.y = fmaf(d1, ky, cs1.y); cs1.z = fmaf(d1, kz, cs1.z); cs1.w = fmaf(d1, kw_, cs1.w);
+        }
+
+        const float4 qv = ld_bf16x4(s_q + lane * 4);
+        const float qinv = fm_rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+        const float qx_ = qv.x * qinv, qy_ = qv.y * qinv, qz_ = qv.z * qinv, qw_ = qv.w * qinv;
+        const float o0 = wsum32(cs0.x * qx_ + cs0.y * qy_ + cs0.z * qz_ + cs0.w * qw_);
+        const float o1 = wsum32(cs1.x * qx_ + cs1.y * qy_ + cs1.z * qz_ + cs1.w * qw_);
+        if (lane == 0) {
+            __nv_bfloat16* op = out + ((size_t)node * H + h) * 64 + dv0;
+            op[0] = f2bf_u(o0);
+            op[1] = f2bf_u(o1);
+        }
+        if (!is_leaf) { s0 = cs0; s1 = cs1; }
+        __syncthreads();
+    }
+}
+
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
+// Supports arbitrary accepted tree path via path_packed (byte t = node index in 0..7; default 0x0706050403020100ull).
 __global__ void __launch_bounds__(256, 2) k_gdp_commit(
-    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
+    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound, uint64_t path_packed) {
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;
     const ncx::GdpCommitDesc desc = descs[li];
@@ -1883,7 +2049,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     const float bias_h = desc.dt_bias[h];
 
     for (int t = 0; t < n_commit; ++t) {
-        const __nv_bfloat16* row = desc.ver_fused + (size_t)t * FUSED_STRIDE;
+        const int node_idx = (int)((path_packed >> (t * 8)) & 0xFFu);
+        const __nv_bfloat16* row = desc.ver_fused + (size_t)node_idx * FUSED_STRIDE;
 
         if (tid < 128) {
             const int qc = h * 128 + tid;
@@ -1991,10 +2158,151 @@ static void launch_gdp_verify_ro_impl(const ncx::GdpCommitDesc& desc, const __nv
     k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
 }
 
+static void launch_gdp_verify_ro_tree_impl(const ncx::GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w,
+                                           __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                                           const ncx::TreeGdpPlan& plan, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    k_gdp_verify_ro_tree<<<dim3(H, 8), 128, 0, st>>>(desc, d_o, plan, H, decay_lower_bound);
+    k_gdp_onorm_gated_strided_exact<<<(int)plan.n * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
+}
+
 static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit,
-                                   int H, float decay_lower_bound, cudaStream_t st) {
+                                   int H, float decay_lower_bound, cudaStream_t st, uint64_t path_packed) {
     if (n_layers <= 0 || n_commit <= 0) return;
-    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound, path_packed);
+}
+
+// Multi-slot continuous batching GDP decode: 1 CTA (256 threads = 8 warps) per (head, active slot b).
+// Each slot b reads/updates its own independent q_conv/k_conv/v_conv/ssm slice in-place -> 0-ULP bit-exact vs B=1!
+__global__ void __launch_bounds__(256, 2) k_gdp_batch_slots(
+    const __nv_bfloat16* __restrict__ d_fused,
+    __nv_bfloat16* __restrict__ q_conv_base,
+    __nv_bfloat16* __restrict__ k_conv_base,
+    __nv_bfloat16* __restrict__ v_conv_base,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_base,
+    __nv_bfloat16* __restrict__ out,
+    ncx::GdpBatchSlots bs, int H, float decay_lower_bound) {
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    if (b >= bs.B) return;
+    const int slot = bs.slot_id[b];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dv0 = wid * 8;
+
+    const size_t q_stride = (size_t)H * 128 * 3;
+    const size_t k_stride = (size_t)H * 3 * 128 * 3;
+    const size_t v_stride = (size_t)H * 3 * 64 * 3;
+    const size_t ssm_stride = (size_t)H * 64 * 128;
+
+    __nv_bfloat16* q_conv = q_conv_base + (size_t)slot * q_stride;
+    __nv_bfloat16* k_conv = k_conv_base + (size_t)slot * k_stride;
+    __nv_bfloat16* v_conv = v_conv_base + (size_t)slot * v_stride;
+    float* ssm = ssm_base + (size_t)slot * ssm_stride;
+
+    const __nv_bfloat16* row = d_fused + (size_t)b * FUSED_STRIDE;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[128];
+    __shared__ __align__(16) __nv_bfloat16 s_k[384];
+    __shared__ __align__(16) __nv_bfloat16 s_v[192];
+
+    if (tid < 128) {
+        const int qc = h * 128 + tid;
+        const float4 qw = ld_bf16x4(conv_w + (size_t)qc * 4);
+        __nv_bfloat16* qst = q_conv + (size_t)qc * 3;
+        const float qs0 = bf2f_u(qst[0]), qs1 = bf2f_u(qst[1]), qs2 = bf2f_u(qst[2]);
+        const __nv_bfloat16 qx_bf = row[Q_OFF + qc];
+        const float qx = bf2f_u(qx_bf);
+        const float qy = fmaf(qs0, qw.x, fmaf(qs1, qw.y, fmaf(qs2, qw.z, qx * qw.w)));
+        s_q[tid] = f2bf_u(fm_silu(qy));
+        qst[0] = qst[1]; qst[1] = qst[2]; qst[2] = qx_bf;
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int kc = (h * 3 + u) * 128 + tid;
+            const float4 kw = ld_bf16x4(conv_w + (size_t)(K_OFF + kc) * 4);
+            __nv_bfloat16* kst = k_conv + (size_t)kc * 3;
+            const float ks0 = bf2f_u(kst[0]), ks1 = bf2f_u(kst[1]), ks2 = bf2f_u(kst[2]);
+            const __nv_bfloat16 kx_bf = row[K_OFF + kc];
+            const float kx = bf2f_u(kx_bf);
+            const float ky = fmaf(ks0, kw.x, fmaf(ks1, kw.y, fmaf(ks2, kw.z, kx * kw.w)));
+            s_k[u * 128 + tid] = f2bf_u(fm_silu(ky));
+            kst[0] = kst[1]; kst[1] = kst[2]; kst[2] = kx_bf;
+        }
+    }
+    if (tid < 64) {
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int vc = (h * 3 + u) * 64 + tid;
+            const float4 vw = ld_bf16x4(conv_w + (size_t)(V_OFF + vc) * 4);
+            __nv_bfloat16* vst = v_conv + (size_t)vc * 3;
+            const float vs0 = bf2f_u(vst[0]), vs1 = bf2f_u(vst[1]), vs2 = bf2f_u(vst[2]);
+            const __nv_bfloat16 vx_bf = row[V_OFF + vc];
+            const float vx = bf2f_u(vx_bf);
+            const float vy = fmaf(vs0, vw.x, fmaf(vs1, vw.y, fmaf(vs2, vw.z, vx * vw.w)));
+            s_v[u * 64 + tid] = f2bf_u(fm_silu(vy));
+            vst[0] = vst[1]; vst[1] = vst[2]; vst[2] = vx_bf;
+        }
+    }
+    __syncthreads();
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm + (size_t)h * 64 * 128);
+    float4 s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) s[r] = head_state4[(size_t)(dv0 + r) * 32 + lane];
+
+    const float neg_exp_a = -fm_expf(A_log[h]);
+    const float d_in = bf2f_u(row[D_OFF + h]) + dt_bias[h];
+    const float decay_f = fm_expf(fmaxf(neg_exp_a * fm_softplus(d_in), decay_lower_bound));
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f;
+    }
+
+    #pragma unroll
+    for (int u = 0; u < 3; ++u) {
+        const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
+        const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+        const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
+        const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float kv_r = wsum32(s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw_);
+            const float v_r = bf2f_u(s_v[u * 64 + dv0 + r]);
+            const float d_r = (v_r - kv_r) * beta_f;
+            s[r].x = fmaf(d_r, kx, s[r].x);
+            s[r].y = fmaf(d_r, ky, s[r].y);
+            s[r].z = fmaf(d_r, kz, s[r].z);
+            s[r].w = fmaf(d_r, kw_, s[r].w);
+        }
+    }
+
+    const float q_scale = fm_rsqrtf(128.0f);
+    const float4 qv = ld_bf16x4(s_q + lane * 4);
+    const float qinv = fm_rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+    const float qx_ = qv.x * qinv, qy_ = qv.y * qinv, qz_ = qv.z * qinv, qw_ = qv.w * qinv;
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        head_state4[(size_t)(dv0 + r) * 32 + lane] = s[r];
+        const float o_r = wsum32(s[r].x * qx_ + s[r].y * qy_ + s[r].z * qz_ + s[r].w * qw_);
+        if (lane == 0) out[((size_t)b * H + h) * 64 + dv0 + r] = f2bf_u(o_r);
+    }
+}
+
+static void launch_gdp_batch_slots_impl(const __nv_bfloat16* d_fused,
+                                        __nv_bfloat16* q_conv_base, __nv_bfloat16* k_conv_base, __nv_bfloat16* v_conv_base,
+                                        const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                                        float* ssm_base, const __nv_bfloat16* o_norm_w,
+                                        __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                                        const ncx::GdpBatchSlots& bs, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    if (bs.B <= 0) return;
+    k_gdp_batch_slots<<<dim3(H, bs.B), 256, 0, st>>>(
+        d_fused, q_conv_base, k_conv_base, v_conv_base, conv_w, A_log, dt_bias, ssm_base, d_o, bs, H, decay_lower_bound);
+    k_gdp_onorm_gated_strided_exact<<<bs.B * H, 64, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, H, eps);
 }
 
 }  // namespace gdppp

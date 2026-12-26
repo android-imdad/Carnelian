@@ -329,15 +329,24 @@ bool Engine::load_dmtp(const std::string& path) {
     if (steady_mix_exp_aliased) m.mtp_dual_stream = false;
     // Zero-history compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (saves ~208 MiB VRAM)
     std::vector<ncx::GdpCommitDesc> cdesc;
+    std::vector<strata::nemochonk::NcDsaKvDesc> ddesc;
     for (auto& L2 : L) {
-        if (L2.mixer != 1) continue;
-        Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
-        cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+        if (L2.mixer == 1) {
+            Gdp& g = L2.gdp;
+            if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+            cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
+        } else if (L2.mixer == 2) {
+            ddesc.push_back({L2.dsa.kc, L2.dsa.vc, L2.dsa.ikc});
+        }
     }
     m.n_gdp_commit = (int)cdesc.size();
     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    if (!ddesc.empty()) {
+        m.n_dsa_kv_descs = (int)ddesc.size();
+        m.d_dsa_kv_descs = dalloc<strata::nemochonk::NcDsaKvDesc>(ddesc.size());
+        CK(cudaMemcpy(m.d_dsa_kv_descs, ddesc.data(), ddesc.size() * sizeof(strata::nemochonk::NcDsaKvDesc), cudaMemcpyHostToDevice));
+    }
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;
@@ -653,11 +662,13 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 }
 
 void Engine::argmax_rows(int n, int* out) {
-    for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
-    int32_t r[8] = {};
-    CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    if (n <= 0) return;
+    const int k = std::min(n, 31);
+    for (int i = 0; i < k; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
+    int32_t r[32] = {};
+    CK(cudaMemcpyAsync(r, d_amax_id, (size_t)k * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    for (int i = 0; i < n; ++i) out[i] = (int)r[i];
+    for (int i = 0; i < k; ++i) out[i] = (int)r[i];
 }
 
 // greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)

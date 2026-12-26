@@ -1645,8 +1645,24 @@ void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm
     gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
 }
 
-void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
-    gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
+void launch_gdp_verify_ro_tree(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                               const TreeGdpPlan& plan, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    gdppp::launch_gdp_verify_ro_tree_impl(desc, o_norm_w, d_o, d_onorm, plan, H, decay_lower_bound, eps, st);
+}
+
+void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st,
+                       uint64_t path_packed) {
+    gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st, path_packed);
+}
+
+void launch_gdp_batch_slots(const __nv_bfloat16* d_fused,
+                            __nv_bfloat16* q_conv_base, __nv_bfloat16* k_conv_base, __nv_bfloat16* v_conv_base,
+                            const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                            float* ssm_base, const __nv_bfloat16* o_norm_w,
+                            __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                            const GdpBatchSlots& bs, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    gdppp::launch_gdp_batch_slots_impl(d_fused, q_conv_base, k_conv_base, v_conv_base, conv_w, A_log, dt_bias,
+                                       ssm_base, o_norm_w, d_o, d_onorm, bs, H, decay_lower_bound, eps, st);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2101,6 +2117,11 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
 
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
+}
+
+void launch_tree_compact_scores_and_topk(float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                                         const strata::nemochonk::NcTreeAttn& tree, cudaStream_t st) {
+    dsapp::launch_tree_compact_scores_and_topk_impl(scores, stride, topk_out, pos_start, T, topk, tree, st);
 }
 
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,

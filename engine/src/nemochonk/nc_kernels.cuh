@@ -271,6 +271,20 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
 
+// Compact tree-attention descriptor for multi-branch speculative verification (T <= 8, passed by value).
+struct NcTreeAttn {
+    uint8_t active;      // 0 = standard linear causal chain, 1 = tree ancestor path
+    uint8_t n;           // number of nodes in verify window (1..8)
+    uint8_t depth[8];    // depth[t] in 0..7 (0 for root node 0)
+    uint8_t path[8][8];  // path[t][0..depth[t]] = ancestor node indices from root (0) to t
+};
+
+struct NcDsaKvDesc {
+    void* kc;
+    void* vc;
+    __nv_bfloat16* ikc;
+};
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -280,7 +294,39 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false,
+                      const NcTreeAttn* tree = nullptr);
+
+void nc_dsa_compact_kv_path(const NcDsaKvDesc* d_descs, int n_layers,
+                            int pos0, int n_commit, uint64_t path_packed,
+                            int head_dim, int idx_dim, NcKvType kv_type,
+                            cudaStream_t stream);
+
+// Multi-slot continuous batching descriptor (B <= 16 independent active slots, bit-exact with B=1).
+struct NcBatchSlots {
+    int32_t B;
+    int32_t slot_ctx;
+    int32_t slot_id[16];
+    int32_t slot_pos[16];
+    uint8_t has_sparse[16];
+};
+
+void nc_kv_cache_append_batch_slots(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                    void* k_cache, void* v_cache,
+                                    const NcBatchSlots& bs, int head_dim,
+                                    cudaStream_t stream, NcKvType kv_type = NcKvType::BF16);
+
+void nc_idx_k_cache_append_batch_slots(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
+                                       const NcBatchSlots& bs, int idx_dim,
+                                       cudaStream_t stream);
+
+void nc_mqa_attention_batch_slots(const __nv_bfloat16* q,
+                                  const void* k_cache, const void* v_cache,
+                                  const int32_t* sparse_idx, int topk,
+                                  __nv_bfloat16* out,
+                                  float* split_out_scratch, float* split_ml_scratch,
+                                  const NcBatchSlots& bs, int n_heads, int head_dim,
+                                  cudaStream_t stream, NcKvType kv_type = NcKvType::BF16);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

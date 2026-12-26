@@ -66,12 +66,14 @@ __device__ __forceinline__ void find_bin_desc(const uint32_t* s_hist, uint32_t* 
 
 // Deterministic 11+11+10-bit radix Top-K: exact ascending index order, lowest-index tie-breaking, works up to 512K+.
 // 1 block of 256 threads per query row; 17 KiB SMEM -> 4+ CTAs/SM.
+template <bool Tree = false>
 __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
-    const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk) {
+    const float* __restrict__ scores, int stride, int32_t* __restrict__ topk_out, int pos_start, int topk,
+    strata::nemochonk::NcTreeAttn tree) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-    const int kv_len = pos_start + t + 1;
+    const int kv_len = Tree ? (pos_start + (int)tree.depth[t] + 1) : (pos_start + t + 1);
     int32_t* dst = topk_out + (size_t)t * topk;
 
     if (kv_len <= topk) {
@@ -842,8 +844,26 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
     return false;
 }
 
+__global__ void k_tree_compact_idx_scores(float* __restrict__ scores, int stride, int pos_start,
+                                          strata::nemochonk::NcTreeAttn tree) {
+    const int t = threadIdx.x;
+    if (t >= (int)tree.n) return;
+    float tmp[8];
+    const int d = (int)tree.depth[t];
+    float* row = scores + (size_t)t * stride + pos_start;
+    for (int k = 0; k <= d; ++k) tmp[k] = row[tree.path[t][k]];
+    for (int k = 0; k <= d; ++k) row[k] = tmp[k];
+}
+
 static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
-    k_topk_det_fast<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
+    strata::nemochonk::NcTreeAttn empty_tree{};
+    k_topk_det_fast<false><<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, empty_tree);
+}
+
+static void launch_tree_compact_scores_and_topk_impl(float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                                                     const strata::nemochonk::NcTreeAttn& tree, cudaStream_t st) {
+    k_tree_compact_idx_scores<<<1, 8, 0, st>>>(scores, stride, pos_start, tree);
+    k_topk_det_fast<true><<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk, tree);
 }
 
 static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,

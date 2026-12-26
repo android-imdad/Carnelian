@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "../nc_kernels.cuh"
 
 namespace ncx {
 
@@ -142,6 +143,8 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+void launch_tree_compact_scores_and_topk(float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                                         const strata::nemochonk::NcTreeAttn& tree, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
@@ -162,9 +165,33 @@ struct GdpCommitDesc {
     const float* dt_bias;
     float* ssm;
 };
+// Tree-structured speculative GDP verify schedule (T <= 8, tail-call DFS uses <= 1 LDS checkpoint for ANY tree of size <= 8).
+struct TreeGdpPlan {
+    uint8_t n;         // number of steps (1..8)
+    uint8_t pad;
+    uint8_t node[8];   // node index in [0..T-1] evaluated at step s
+    uint8_t flags[8];  // bit 0: LEAF (no live state mutation), bit 1: SAVE (save live state before step), bit 2: RESTORE (restore saved state before step)
+};
+static constexpr uint8_t TREE_GDP_LEAF    = 1u;
+static constexpr uint8_t TREE_GDP_SAVE    = 2u;
+static constexpr uint8_t TREE_GDP_RESTORE = 4u;
+
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
                           int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
-void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st);
+void launch_gdp_verify_ro_tree(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                               const TreeGdpPlan& plan, int H, float decay_lower_bound, float eps, cudaStream_t st);
+void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st,
+                       uint64_t path_packed = 0x0706050403020100ull);
+struct GdpBatchSlots {
+    int32_t B;
+    int32_t slot_id[16];
+};
+void launch_gdp_batch_slots(const __nv_bfloat16* d_fused,
+                            __nv_bfloat16* q_conv_base, __nv_bfloat16* k_conv_base, __nv_bfloat16* v_conv_base,
+                            const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                            float* ssm_base, const __nv_bfloat16* o_norm_w,
+                            __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                            const GdpBatchSlots& bs, int H, float decay_lower_bound, float eps, cudaStream_t st);
 // Fused wide-residual write + 0/1/2 wide-read+RMSNorm in one PDL-overlapped launch (R=3, H%4==0, bit-exact with nc_wide_write + nc_wide_read_rmsnorm)
 void launch_wide_step(float* streams,
                       const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
