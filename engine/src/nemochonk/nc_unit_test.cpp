@@ -3154,6 +3154,93 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+static bool test_bf16_fused_bit_exact() {
+    using namespace strata::nemochonk;
+    bool ok = true;
+    const int K = 3072, NG = 64, ND = 96, N0 = 32, N1 = 32, N2 = 16, N3 = 16, LAT = 768, NU = 128;
+    const float eps = 1e-6f;
+    std::vector<uint16_t> hA(8 * K), hWg(NG * K), hWd(ND * K), hW0(N0 * K), hW1(N1 * K), hW2(N2 * K), hW3(N3 * K);
+    std::vector<uint16_t> hZ(8 * LAT), hNw(LAT), hWu(NU * LAT);
+    uint32_t rng = 0x13579BDFu;
+    auto rf = [&]() { rng = rng * 1664525u + 1013904223u; return ((int32_t)rng) * 1e-9f; };
+    auto f2b = [](float x) -> uint16_t {
+        uint32_t i; std::memcpy(&i, &x, 4);
+        return (uint16_t)((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16);
+    };
+    for (auto& v : hA)  v = f2b(rf());
+    for (auto& v : hWg) v = f2b(rf());
+    for (auto& v : hWd) v = f2b(rf());
+    for (auto& v : hW0) v = f2b(rf());
+    for (auto& v : hW1) v = f2b(rf());
+    for (auto& v : hW2) v = f2b(rf());
+    for (auto& v : hW3) v = f2b(rf());
+    for (auto& v : hZ)  v = f2b(rf() * 3.0f);
+    for (auto& v : hNw) v = f2b(1.0f + 0.3f * rf());
+    for (auto& v : hWu) v = f2b(rf());
+
+    __nv_bfloat16 *dA = nullptr, *dWg = nullptr, *dWd = nullptr, *dW0 = nullptr, *dW1 = nullptr, *dW2 = nullptr, *dW3 = nullptr;
+    __nv_bfloat16 *dZ = nullptr, *dNw = nullptr, *dZn = nullptr, *dWu = nullptr;
+    float *dCg_ref = nullptr, *dCg_got = nullptr;
+    __nv_bfloat16 *dCd_ref = nullptr, *dCd_got = nullptr;
+    __nv_bfloat16 *dC0r = nullptr, *dC1r = nullptr, *dC2r = nullptr, *dC3r = nullptr;
+    __nv_bfloat16 *dC0g = nullptr, *dC1g = nullptr, *dC2g = nullptr, *dC3g = nullptr;
+    __nv_bfloat16 *dUr = nullptr, *dUg = nullptr;
+    auto m_cp = [](auto** p, const auto& v) {
+        (void)cudaMalloc(p, v.size() * sizeof(v[0]));
+        (void)cudaMemcpy(*p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice);
+    };
+    m_cp(&dA, hA); m_cp(&dWg, hWg); m_cp(&dWd, hWd); m_cp(&dW0, hW0); m_cp(&dW1, hW1); m_cp(&dW2, hW2); m_cp(&dW3, hW3);
+    m_cp(&dZ, hZ); m_cp(&dNw, hNw); m_cp(&dWu, hWu);
+    (void)cudaMalloc(&dZn, 8 * LAT * 2);
+    (void)cudaMalloc(&dCg_ref, 8 * NG * 4); (void)cudaMalloc(&dCg_got, 8 * NG * 4);
+    (void)cudaMalloc(&dCd_ref, 8 * ND * 2); (void)cudaMalloc(&dCd_got, 8 * ND * 2);
+    (void)cudaMalloc(&dC0r, 8 * N0 * 2); (void)cudaMalloc(&dC1r, 8 * N1 * 2); (void)cudaMalloc(&dC2r, 8 * N2 * 2); (void)cudaMalloc(&dC3r, 8 * N3 * 2);
+    (void)cudaMalloc(&dC0g, 8 * N0 * 2); (void)cudaMalloc(&dC1g, 8 * N1 * 2); (void)cudaMalloc(&dC2g, 8 * N2 * 2); (void)cudaMalloc(&dC3g, 8 * N3 * 2);
+    (void)cudaMalloc(&dUr, 8 * NU * 2); (void)cudaMalloc(&dUg, 8 * NU * 2);
+
+    int diff_gd = 0, diff_multi = 0, diff_rnu = 0;
+    const int ms[] = {1, 2, 4, 8};
+    for (int M : ms) {
+        nc_bf16_linear_f32(nullptr, dA, dWg, dCg_ref, M, NG, K, nullptr);
+        nc_bf16_linear(nullptr, dA, dWd, dCd_ref, M, ND, K, nullptr);
+        nc_bf16_gate_down(dA, dWg, dWd, dCg_got, dCd_got, M, NG, ND, K, nullptr);
+
+        nc_bf16_linear(nullptr, dA, dW0, dC0r, M, N0, K, nullptr);
+        nc_bf16_linear(nullptr, dA, dW1, dC1r, M, N1, K, nullptr);
+        nc_bf16_linear(nullptr, dA, dW2, dC2r, M, N2, K, nullptr);
+        nc_bf16_linear(nullptr, dA, dW3, dC3r, M, N3, K, nullptr);
+        nc_bf16_linear_multi(dA, dW0, dC0g, N0, dW1, dC1g, N1, dW2, dC2g, N2, dW3, dC3g, N3, M, K, nullptr);
+
+        nc_rmsnorm_bf16(dZ, dNw, dZn, M, LAT, eps, nullptr);
+        nc_bf16_linear(nullptr, dZn, dWu, dUr, M, NU, LAT, nullptr);
+        nc_rmsnorm_up_fused_m(dZ, dNw, dWu, dUg, M, NU, eps, nullptr);
+        (void)cudaDeviceSynchronize();
+
+        auto cmp_bytes = [](const void* dp0, const void* dp1, size_t nb) -> int {
+            std::vector<uint8_t> a(nb), b(nb);
+            (void)cudaMemcpy(a.data(), dp0, nb, cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(b.data(), dp1, nb, cudaMemcpyDeviceToHost);
+            int d = 0;
+            for (size_t i = 0; i < nb; ++i) if (a[i] != b[i]) ++d;
+            return d;
+        };
+        diff_gd += cmp_bytes(dCg_ref, dCg_got, (size_t)M * NG * 4) + cmp_bytes(dCd_ref, dCd_got, (size_t)M * ND * 2);
+        diff_multi += cmp_bytes(dC0r, dC0g, (size_t)M * N0 * 2) + cmp_bytes(dC1r, dC1g, (size_t)M * N1 * 2)
+                    + cmp_bytes(dC2r, dC2g, (size_t)M * N2 * 2) + cmp_bytes(dC3r, dC3g, (size_t)M * N3 * 2);
+        diff_rnu += cmp_bytes(dUr, dUg, (size_t)M * NU * 2);
+    }
+    (void)cudaFree(dA); (void)cudaFree(dWg); (void)cudaFree(dWd); (void)cudaFree(dW0); (void)cudaFree(dW1); (void)cudaFree(dW2); (void)cudaFree(dW3);
+    (void)cudaFree(dZ); (void)cudaFree(dNw); (void)cudaFree(dZn); (void)cudaFree(dWu);
+    (void)cudaFree(dCg_ref); (void)cudaFree(dCg_got); (void)cudaFree(dCd_ref); (void)cudaFree(dCd_got);
+    (void)cudaFree(dC0r); (void)cudaFree(dC1r); (void)cudaFree(dC2r); (void)cudaFree(dC3r);
+    (void)cudaFree(dC0g); (void)cudaFree(dC1g); (void)cudaFree(dC2g); (void)cudaFree(dC3g);
+    (void)cudaFree(dUr); (void)cudaFree(dUg);
+    ok = (diff_gd == 0 && diff_multi == 0 && diff_rnu == 0);
+    std::printf("[%s] Fused BF16 gate_down / linear_multi / rmsnorm_up (M=1,2,4,8): byte_diff=(%d,%d,%d)\n",
+                ok ? "PASS/CHECK" : "FAIL", diff_gd, diff_multi, diff_rnu);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3204,6 +3291,7 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+    ok &= test_bf16_fused_bit_exact();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

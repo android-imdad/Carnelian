@@ -354,8 +354,10 @@ struct Spec2 {
     void measured(int t, double ms) {
         t = std::max(1, std::min(8, t));
         if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
+        // Guard the EMA against single-sample OS / compositor preemption spikes (e.g. a 60ms blip poisoning cw[3] and locking out depth>=2).
+        const double ms_c = (cn[t] >= 2) ? std::min(ms, cw[t] * 1.5) : ms;
         const double alpha = (cn[t] == 0) ? 1.0 : ((tick - last[t] >= 96) ? 0.5 : 0.2);
-        cw[t] = (1.0 - alpha) * cw[t] + alpha * ms;
+        cw[t] = (1.0 - alpha) * cw[t] + alpha * ms_c;
         ++cn[t];
         last[t] = tick;
     }

@@ -104,6 +104,18 @@ void nc_route_down_fused(const float* streams, const float* read_param, const __
     ncpdl::launch(k_route_down_fused, dim3((NG + ND + 7) / 8), dim3(256), 0, stream, streams, read_param, norm_w, Wg, Wd, router, latent, NG, ND, eps);
 }
 
+__device__ __forceinline__ float rnu_exact_div_add(float num, float den, float eps) {
+#if defined(STRATA_USE_HIP)
+    // Match k_rmsnorm_tmpl's runtime-H IEEE fdiv + fadd bit-for-bit under -freciprocal-math / -ffp-contract=fast.
+    asm volatile("" : "+v"(den));
+    float q = num / den;
+    asm volatile("" : "+v"(q));
+    return q + eps;
+#else
+    return num / den + eps;
+#endif
+}
+
 __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
                                                           const __nv_bfloat16* __restrict__ Wu, __nv_bfloat16* __restrict__ out, int N, float eps) {
     constexpr int H = 768, K8 = H / 8;
@@ -118,12 +130,18 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
         w_row = reinterpret_cast<const uint4*>(Wu + (int64_t)row * H);
         wv_first = nc_ld_cs_u4(w_row + lane);
     }
+    float nw_reg[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) nw_reg[k] = nc_bf16_to_f32_dev(nw[tid + k * 256]);
     ncpdl::trigger();
     ncpdl::wait();
     // ---- identical to k_rmsnorm_tmpl<__nv_bfloat16> (T = 1, 256 threads) ----
+    float xreg[3];
     float sumsq = 0.0f;
-    for (int h = tid; h < H; h += 256) {
-        const float x = nc_bf16_to_f32_dev(in[h]);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const float x = nc_bf16_to_f32_dev(in[tid + k * 256]);
+        xreg[k] = x;
         sumsq = fmaf(x, x, sumsq);
     }
     sumsq = warp_reduce_sum(sumsq);
@@ -131,12 +149,12 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
     __syncthreads();
     float tot = (tid < 8) ? s_warp[tid] : 0.0f;
     if (warp == 0) tot = warp_reduce_sum(tot);
-    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    if (tid == 0) s_warp[0] = rsqrtf(rnu_exact_div_add(tot, (float)H, eps));
     __syncthreads();
     const float inv_rms = s_warp[0];
-    for (int h = tid; h < H; h += 256) {
-        const float x = nc_bf16_to_f32_dev(in[h]);
-        s_n[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(nw[h]));
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        s_n[tid + k * 256] = nc_f32_to_bf16_dev(xreg[k] * inv_rms * nw_reg[k]);
     }
     __syncthreads();
     if (!valid) return;
@@ -156,6 +174,90 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
     if (lane == 0) out[row] = nc_f32_to_bf16_dev(s);
 }
 
+template <int M_CONST>
+__global__ void __launch_bounds__(256) k_rmsnorm_up_fused_m(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
+                                                            const __nv_bfloat16* __restrict__ Wu, __nv_bfloat16* __restrict__ out, int N, float eps) {
+    constexpr int H = 768, K8 = H / 8;
+    __shared__ __align__(16) __nv_bfloat16 s_n[M_CONST][H];
+    __shared__ float s_warp[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row = blockIdx.x * 8 + warp;
+    const bool valid = row < N;
+
+    float nw_reg[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) nw_reg[k] = nc_bf16_to_f32_dev(nw[tid + k * 256]);
+
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) {
+        const __nv_bfloat16* in_row = in + (int64_t)m * H;
+        float xreg[3];
+        float sumsq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const float x = nc_bf16_to_f32_dev(in_row[tid + k * 256]);
+            xreg[k] = x;
+            sumsq = fmaf(x, x, sumsq);
+        }
+        sumsq = warp_reduce_sum(sumsq);
+        if (lane == 0) s_warp[warp] = sumsq;
+        __syncthreads();
+        float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+        if (warp == 0) tot = warp_reduce_sum(tot);
+        if (tid == 0) s_warp[0] = rsqrtf(rnu_exact_div_add(tot, (float)H, eps));
+        __syncthreads();
+        const float inv_rms = s_warp[0];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            s_n[m][tid + k * 256] = nc_f32_to_bf16_dev(xreg[k] * inv_rms * nw_reg[k]);
+        }
+        if (m + 1 < M_CONST) __syncthreads();
+    }
+    __syncthreads();
+    if (!valid) return;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(Wu + (int64_t)row * H);
+    float acc[M_CONST], accb[M_CONST];
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) { acc[m] = 0.0f; accb[m] = 0.0f; }
+    for (int j = lane; j < K8; j += 32) {
+        uint4 wv = nc_ld_cs_u4(w_row + j);
+        float2 w0 = nc_bf162_to_f32x2_dev(wv.x);
+        float2 w1 = nc_bf162_to_f32x2_dev(wv.y);
+        float2 w2 = nc_bf162_to_f32x2_dev(wv.z);
+        float2 w3 = nc_bf162_to_f32x2_dev(wv.w);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            uint4 av = reinterpret_cast<const uint4*>(s_n[m])[j];
+            float2 a0 = nc_bf162_to_f32x2_dev(av.x);
+            float2 a1 = nc_bf162_to_f32x2_dev(av.y);
+            float2 a2 = nc_bf162_to_f32x2_dev(av.z);
+            float2 a3 = nc_bf162_to_f32x2_dev(av.w);
+            acc[m]  = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc[m]))));
+            accb[m] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, accb[m]))));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) {
+        const float s = warp_reduce_sum(acc[m] + accb[m]);
+        if (lane == 0) out[(int64_t)m * N + row] = nc_f32_to_bf16_dev(s);
+    }
+}
+
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream) {
     ncpdl::launch(k_rmsnorm_up_fused, dim3((N + 7) / 8), dim3(256), 0, stream, in, nw, Wu, out, N, eps);
+}
+
+void nc_rmsnorm_up_fused_m(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream) {
+    const int blocks = (N + 7) / 8;
+    switch (M) {
+        case 1: ncpdl::launch(k_rmsnorm_up_fused, dim3(blocks), dim3(256), 0, stream, in, nw, Wu, out, N, eps); break;
+        case 2: k_rmsnorm_up_fused_m<2><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        case 3: k_rmsnorm_up_fused_m<3><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        case 4: k_rmsnorm_up_fused_m<4><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        case 5: k_rmsnorm_up_fused_m<5><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        case 6: k_rmsnorm_up_fused_m<6><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        case 7: k_rmsnorm_up_fused_m<7><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+        default: k_rmsnorm_up_fused_m<8><<<blocks, 256, 0, stream>>>(in, nw, Wu, out, N, eps); break;
+    }
 }
