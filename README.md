@@ -7,12 +7,17 @@
 </p>
 
 <p align="center">
+  <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DMTP-5 decode, cold prefill, and bit-exact parity card" width="100%" />
+</p>
+
+<p align="center">
   <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — DFlash-2 decode, cold prefill, and VRAM summary card" width="100%" />
 </p>
 
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#nemochonk-nano-95b-a7b-ultra">NemoChonk 95B</a> ·
+  <a href="#nemochonk-nano-95b-a7b-ultra">NemoChonk Ultra</a> ·
+  <a href="#nemochonk-nano-95b-a7b-gsq-rco-iq3_s">NemoChonk GSQ-RCO</a> ·
   <a href="#muse-glimmer-15-30b">Muse-Glimmer 30B</a> ·
   <a href="#where-the-time-goes">Bottlenecks</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -137,6 +142,50 @@
 - **Variance & outliers:** `spec2` (`prompts_chat8.json`) and `bench` (`prompts_bench.json`) are local Tekken v15 prompt suites; occasional host/NVMe stalls occur on this 62 GiB machine (included in `n=3` `v235_best_pg4` median `99.8`, which has a `53.2 / 70.9` outlier, and the `61.0 / 82.4` cold-load `auto` run). Wait ~2 s between back-to-back runs so `amdgpu` finishes freeing VRAM before the next sysfs auto-cap probe.
 - **Desktop launcher note:** Strata's model catalog enables `NemoChonk-Nano-95B-A7B-Ultra` + `DMTP-5` on Linux HIP `gfx1100`, but the launcher resolves the signed `component:strata-nemochonk` binary and passes `--vram-gib` = `card_gib - 0.35` — invoke your local `build-nc-hip/strata-nemochonk` directly until these changes are packaged.
 - **Full architecture & CUDA/multi-GPU reference:** [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
+
+</details>
+
+---
+
+## NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S
+
+*RX 7900 XTX (`gfx1100`, 24 GiB) · Ryzen 7 9800X3D · 62 GiB DDR5 · `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`37.22 GiB`, `3.25 bpw`, `33.16 GiB` IQ3/IQ2 routed experts, `0` SSD reads inside `--ram-gib 26.0`) + `NemoChonk-Nano-95B-A7B-DMTP5.strata` (`1.09 GiB` VRAM loaded) · `build-nc-hip/strata-nemochonk` (`--ctx 32768 --ram-gib 26.0`, `NCX_PAGEABLE_RAM_GIB=0`, `MemoryMax=40G MemorySwapMax=0`).*
+
+| Profile | VRAM Cap | `spec2` Plain / DMTP-5 (`8/8` id) | Cold Prefill (`4K` / `16K`) | Decode `200` (`hit` / `ssd`) | Peak Card VRAM / GTT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Stock baseline** *(paired `n=3` med)* | `22.5 GiB` | `86.2` / `140.4 tok/s` *(`138.4–141.1`)* | `1,779.9` / `1,857.3 tok/s` | `88.14 tok/s` *(`93.6%` / `0`)* | `23.26G` / `0.09G` |
+| **Stock baseline** *(pre-fix auto)* | `auto` | `87.0` / `140.0 tok/s` | `1,401.4` / `1,129.4 tok/s` *(GTT spill)* | `84.50 tok/s` *(`95.0%` / `0`)* | `23.59G` / `0.34G` |
+| **Built-in bit-exact defaults** *(`n=3` med)* | `22.5 GiB` | **`108.2` / `164.0 tok/s`** *(`+25.5%` / `+16.8%`)* | **`1,906.3`** *(`+7.1%`)* / **`2,021.6`** *(`+8.8%`)* | **`112.42 tok/s`** *(`+27.5%`, `93.6%` / `0`)* | `23.25G` / `0.09G` |
+| **Built-in bit-exact defaults** *(auto reserve fix)* | `auto` | **`108.5` / `164.6 tok/s`** *(`+17.6%`, `7,494` slots)* | **`1,898.1`** *(`+35.4%`)* / **`2,010.1`** *(`+78.0%`)* | **`112.28 tok/s`** *(`+32.9%`, `94.1%` / `0`)* | `23.25G` / `0.19G` |
+| *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=3`) | `22.5 GiB` | **`109.6` / `165.7 tok/s`** *(`+27.1%` / `+18.0%`)* | **`2,440.9`** *(`+37.1%`)* / **`2,841.2`** *(`+53.0%`)* | **`113.37 tok/s`** *(`+28.6%`, `94.6%` / `0`)* | `23.31G` / `0.09G` |
+| *Opt-in non-bit-exact* (`WY + MQA + PP8K`, `n=1`) | `auto` | — | **`2,445.0`** / **`2,906.8 tok/s`** | **`112.57 tok/s`** *(`94.0%` / `0`)* | `23.28G` / `0.18G` |
+
+- **Built-in bit-exact `gfx1100` kernels (`1,600 / 1,600` greedy tokens identical to stock across `prompts_chat8`, `8/8` `spec2` identical, `0` register spills across all modified kernels):**
+  - `ncx_hip_iq.cuh`: Wave32 half-wave `load_iq_ifrag` split (`hh=0/1` + `__shfl_xor_sync(..., 16)`), 3-bucket `NT_M ∈ {1,2,4}` + `RPT` (`0` W2 WMMA stack spills), superblock header hoisting, aligned `uint2`/`uint16` loads + `Q4_K` `sa` hoist, 1-barrier full-K LDS staging (`k_gemv_iq_fullk_hip` & `k_gdp_in_iq6_fullk_hip`), and `iq3s_grid` / `iq3xxs_grid` LDS LUT caching across expert `W1`/`W2` decode & prefill.
+  - `ncx_kernels.{hpp,cu}` & `ncx_main.cu`: fused 6-way HIP GDP `w_in` (`NCX_HIP_IQ6`, collapsing 192–224 launches to 32), `prebaked` `use_wstep` for GGUF (`ws_div_add` preserving single-`fdiv` + `fadd` parity across `NREADS==2`), `Spec2::measured()` EMA spike clamp, and a Linux discrete HIP `1.05 GiB` `auto`-VRAM reserve floor (`NCX_HIP_RESERVE_MIB` override) eliminating `amdgpu` TTM GTT spill.
+  - `nc_kernels.{cuh,cu}` & `nc_trunk_fused.inc`: bit-exact fused `nc_bf16_gate_down` (`22` VGPRs), `nc_bf16_linear_multi` (`24` VGPRs), and `M=1..8` `nc_rmsnorm_up_fused_m` (`29–59` VGPRs for `M=1..4`, regression-tested in `nc_unit_test` with `byte_diff=(0,0,0)`).
+- **32K Long-Context Needle Gate (`29,648` tokens inside `--ctx 32768`, passkey `AMBER-FALCON-73914` at ~15K depth):** **PASS** on all three — `stock` `16.36s` (`1,812 tok/s`), bit-exact default at `auto` VRAM `15.27s` (`1,941 tok/s`, **100% bit-exact with stock**, `23.22G` VRAM / `0.18G` GTT), and opt-in stack at `auto` VRAM `10.50s` (`2,824 tok/s`, `+55.8%`, `23.28G` VRAM / `0.18G` GTT), all recalling `AMBER-FALCON-73914` cleanly with `0` swap increase.
+
+<details>
+<summary><b>NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S run commands &amp; opt-in prefill flags</b></summary>
+
+- **Bit-exact default (live `auto` VRAM cap, zero GTT spill, zero SSD reads):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+    --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
+- **Opt-in max-prefill stack (non-bit-exact BF16 WMMA — `2,445 / 2,907 tok/s` `4K / 16K` at `auto` VRAM, `8/8` `spec2` self-identical, 32K needle PASS):**
+  ```bash
+  NCX_PAGEABLE_RAM_GIB=0 NCX_HIP_GDP_WY=1 NCX_HIP_WY_FUSE=1 NCX_HIP_MQA_WMMA=1 NCX_PP_CHUNK=8192 \
+    systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=0 -- \
+    ./build-nc-hip/strata-nemochonk --serve \
+    --model /path/to/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+    --dmtp5 /path/to/NemoChonk-Nano-95B-A7B-DMTP5.strata \
+    --ctx 32768 --ram-gib 26.0
+  ```
 
 </details>
 
