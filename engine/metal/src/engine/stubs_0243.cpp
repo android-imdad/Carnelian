@@ -47,6 +47,7 @@ void exl3_pf_group(int, int, int64_t, int64_t, const Exl3PfGroup&, const uint16_
 bool swiglu_sexp() noexcept { return false; }
 
 bool native_mmvq_il_plain() { return false; }
+bool native_mmvq_ilp_supported(int, int, int) { return false; }
 bool native_q8_1_il_check_init(int) { return false; }
 void native_q8_1_il_check(const void*, const void*, int, int, void*) {}
 void native_q8_1_il_check_report() {}

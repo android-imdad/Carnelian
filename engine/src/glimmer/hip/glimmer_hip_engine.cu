@@ -1681,10 +1681,11 @@ struct GlimmerEngine::Impl {
                 const uint64_t tile_reserve = std::max<uint64_t>(
                     2ull * DeviceWorkspace::kTileDeqPanelBytes,
                     plan.tile_deq_pool_bytes);
-                uint64_t reserve_b = std::min<uint64_t>(
-                    plan.vram_safety_reserve_bytes + tile_reserve,
-                    (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
+                const uint64_t after_tile = (free_b > tile_reserve) ? (free_b - tile_reserve) : 0ull;
+                const uint64_t reserve_b = std::min<uint64_t>(
+                    plan.vram_safety_reserve_bytes,
+                    (after_tile > 256ull * kMiB) ? (after_tile - 256ull * kMiB) : 0ull);
+                uint64_t avail_for_pages = (after_tile > reserve_b) ? (after_tile - reserve_b) : 0ull;
                 {
                     uint64_t wddm_budget = 0, wddm_usage = 0;
                     if (!w.is_uma && hip_compat::query_wddm_local_vram(total_b, wddm_budget, wddm_usage)) {
@@ -1804,9 +1805,12 @@ struct GlimmerEngine::Impl {
                 std::min<size_t>(target_tile_pool, 128ull << 20),
                 min_tile_pool,
             };
+            size_t last_tried = 0;
             w.tile_deq_buf = nullptr;
             for (size_t cand : tile_candidates) {
                 if (cand < min_tile_pool) cand = min_tile_pool;
+                if (cand == last_tried) continue;
+                last_tried = cand;
                 uint8_t* ptr = w.try_alloc<uint8_t>(cand);
                 if (ptr) {
                     w.tile_deq_pool_bytes = cand;

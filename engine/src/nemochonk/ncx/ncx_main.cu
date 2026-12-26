@@ -5481,7 +5481,8 @@ int main(int argc, char** argv) {
         size_t fb = 0, tb = 0;
         CK(cudaSetDevice(0));
         cudaMemGetInfo(&fb, &tb);
-        const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
+        const size_t tb_eff = (tb > ext_unreported_arg) ? (tb - (size_t)ext_unreported_arg) : 0;
+        const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb_eff / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
@@ -5508,7 +5509,8 @@ int main(int argc, char** argv) {
     if (!dmtp_path.empty()) {
         size_t fb_m = 0, tb_m = 0;
         ncx_mem_info(&fb_m, &tb_m);
-        const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m / 1073741824.0);
+        const size_t tb_m_eff = (tb_m > ext_unreported_arg) ? (tb_m - (size_t)ext_unreported_arg) : 0;
+        const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m_eff / 1073741824.0);
         const int hot_req = default_mtp_hot_experts(m_bud);
         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
