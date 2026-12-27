@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 214" width="1120" height="214" role="img" aria-label="Qwen3.8-Flash-Next 125B on AMD RX 7900 XTX — EXL3 2.68 and IQ3_S DFlash2 Q4 peak decode, 16K cold prefill, and VRAM expert tier summary card">
+<defs>
+  <style>
+    .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-variant-ligatures: none; }
+  </style>
+  <clipPath id="fnRoundClip"><rect width="1120" height="214" rx="16"/></clipPath>
+  <linearGradient id="fnBgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="100%" stop-color="#111622"/>
+  </linearGradient>
+  <linearGradient id="fnLine" x1="0%" y1="0%" x2="100%" y2="0%">
+    <stop offset="0%" stop-color="#a78bfa"/>
+    <stop offset="35%" stop-color="#38bdf8"/>
+    <stop offset="70%" stop-color="#10b981"/>
+    <stop offset="100%" stop-color="#f97316"/>
+  </linearGradient>
+  <linearGradient id="fnIconGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <stop offset="0%" stop-color="#c4b5fd"/>
+    <stop offset="50%" stop-color="#38bdf8"/>
+    <stop offset="100%" stop-color="#fb923c"/>
+  </linearGradient>
+  <radialGradient id="fnGlowL" cx="12%" cy="18%" r="48%">
+    <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.15"/>
+    <stop offset="100%" stop-color="#7c3aed" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="fnGlowR" cx="88%" cy="22%" r="45%">
+    <stop offset="0%" stop-color="#f97316" stop-opacity="0.11"/>
+    <stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+
+<g clip-path="url(#fnRoundClip)">
+  <rect width="1120" height="214" fill="url(#fnBgGrad)"/>
+  <rect width="1120" height="214" fill="url(#fnGlowL)"/>
+  <rect width="1120" height="214" fill="url(#fnGlowR)"/>
+  <rect x="0" y="0" width="1120" height="3.5" fill="url(#fnLine)"/>
+</g>
+<rect x="0.6" y="0.6" width="1118.8" height="212.8" rx="15.5" fill="none" stroke="#2a3241" stroke-width="1.2"/>
+
+<!-- Icon -->
+<g transform="translate(28, 16)">
+  <rect width="40" height="40" rx="10" fill="#171426" stroke="#a78bfa" stroke-opacity="0.45" stroke-width="1.1"/>
+  <polygon points="22,6 10,22 19,22 17,34 30,18 21,18" fill="url(#fnIconGrad)"/>
+  <polygon points="22,6 10,22 19,22" fill="#ffffff" fill-opacity="0.22"/>
+</g>
+
+<!-- Header -->
+<text x="82" y="36" class="f" font-size="20.5" font-weight="800" fill="#f0f6fc" letter-spacing="-0.3">Qwen3.8-Flash-Next 125B</text>
+<text x="82" y="54" class="f" font-size="11.4" fill="#8b949e">Qwen3.8 MoE (125B, 24,576 experts) · <tspan class="m" font-size="10.6" fill="#c4b5fd">strata</tspan> · DFlash2 Q4 &amp; MTP · EXL3 2.68 / IQ3_S · ROCm gfx1100</text>
+
+<!-- Header Pills -->
+<rect x="724" y="23" width="116" height="24" rx="12" fill="#291d08" stroke="#d97706" stroke-width="1"/>
+<text x="782" y="38.5" text-anchor="middle" class="m" font-size="9.5" font-weight="600" fill="#fcd34d">EXL3 AVX-512 55×</text>
+<rect x="850" y="23" width="118" height="24" rx="12" fill="#0d2820" stroke="#059669" stroke-width="1"/>
+<text x="909" y="38.5" text-anchor="middle" class="m" font-size="9.5" font-weight="600" fill="#6ee7b7">48/48 CPU PARITY</text>
+<rect x="978" y="23" width="114" height="24" rx="12" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
+<text x="1035" y="38.5" text-anchor="middle" class="m" font-size="9.5" font-weight="600" fill="#c4b5fd">64K NEEDLE PASS</text>
+
+<line x1="28" y1="68" x2="1092" y2="68" stroke="#2a3241" stroke-width="1"/>
+
+<!-- Tile 0: EXL3 2.68 Peak Decode -->
+<clipPath id="fnk0"><rect x="28" y="82" width="254" height="98" rx="12"/></clipPath>
+<g clip-path="url(#fnk0)">
+  <rect x="28" y="82" width="254" height="98" fill="#141922"/>
+  <rect x="28" y="82" width="254" height="3" fill="#a78bfa"/>
+</g>
+<rect x="28" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="42" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">EXL3 2.68 · Peak</text>
+<rect x="196" y="93.5" width="74" height="17" rx="8.5" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
+<text x="233" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#c4b5fd">med 149.1</text>
+<text x="42" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">166.9<tspan dx="5" font-size="12.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
+<rect x="40" y="152" width="230" height="20" rx="6" fill="#1d1431" stroke="#7c3aed" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="155" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#c4b5fd">DFlash2 Q4 · +21.8% vs base · 95.2%</text>
+
+<!-- Tile 1: IQ3_S <think> Peak Decode -->
+<clipPath id="fnk1"><rect x="298" y="82" width="254" height="98" rx="12"/></clipPath>
+<g clip-path="url(#fnk1)">
+  <rect x="298" y="82" width="254" height="98" fill="#141922"/>
+  <rect x="298" y="82" width="254" height="3" fill="#38bdf8"/>
+</g>
+<rect x="298" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="312" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">IQ3_S &lt;think&gt; · Peak</text>
+<rect x="466" y="93.5" width="74" height="17" rx="8.5" fill="#0b2232" stroke="#0284c7" stroke-width="1"/>
+<text x="503" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#7dd3fc">med 133.3</text>
+<text x="312" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">166.3<tspan dx="5" font-size="12.5" font-weight="600" fill="#38bdf8">tok/s</tspan></text>
+<rect x="310" y="152" width="230" height="20" rx="6" fill="#0b2232" stroke="#0284c7" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="425" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#38bdf8">direct 143.5 · MTP 134.4 · 93.1% hit</text>
+
+<!-- Tile 2: Cold Prefill 16K -->
+<clipPath id="fnk2"><rect x="568" y="82" width="254" height="98" rx="12"/></clipPath>
+<g clip-path="url(#fnk2)">
+  <rect x="568" y="82" width="254" height="98" fill="#141922"/>
+  <rect x="568" y="82" width="254" height="3" fill="#34d399"/>
+</g>
+<rect x="568" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="582" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">16K Cold Prefill</text>
+<rect x="736" y="93.5" width="74" height="17" rx="8.5" fill="#0a251e" stroke="#059669" stroke-width="1"/>
+<text x="773" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#6ee7b7">opt: 3.57K</text>
+<text x="582" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">3,397<tspan dx="5" font-size="12.5" font-weight="600" fill="#34d399">tok/s</tspan></text>
+<rect x="580" y="152" width="230" height="20" rx="6" fill="#0a251e" stroke="#059669" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="695" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#34d399">4K: 2,316 EXL3 · 64K needle: 3,587</text>
+
+<!-- Tile 3: VRAM Expert Tier & KV Streaming -->
+<clipPath id="fnk3"><rect x="838" y="82" width="254" height="98" rx="12"/></clipPath>
+<g clip-path="url(#fnk3)">
+  <rect x="838" y="82" width="254" height="98" fill="#141922"/>
+  <rect x="838" y="82" width="254" height="3" fill="#fb923c"/>
+</g>
+<rect x="838" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
+<text x="852" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">VRAM Tier · 24,576</text>
+<rect x="1006" y="93.5" width="74" height="17" rx="8.5" fill="#2a190d" stroke="#ea580c" stroke-width="1"/>
+<text x="1043" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#fdba74">95.2% HIT</text>
+<text x="852" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">11,641<tspan dx="5" font-size="12.5" font-weight="600" fill="#fb923c">slots</tspan></text>
+<rect x="850" y="152" width="230" height="20" rx="6" fill="#2a190d" stroke="#ea580c" stroke-opacity="0.45" stroke-width="0.8"/>
+<text x="965" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#fb923c">IQ3_S: 9,194 · 32K/262K KV · 64K 117</text>
+
+<!-- Footer -->
+<text x="28" y="199" class="m" font-size="9.3" fill="#8b949e">RX 7900 XTX 24 GB · Ryzen 7 9800X3D · 62 GiB DDR5 · --kv int8 --kv-resident 32768 · N=6 greedy · v2026.12.14</text>
+<text x="1092" y="199" text-anchor="end" class="m" font-size="9.3" fill="#8b949e">39.5 GB EXL3 / 50.3 GB IQ3_S + DF2 Q4</text>
+</svg>

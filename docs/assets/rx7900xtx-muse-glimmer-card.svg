@@ -67,12 +67,12 @@
   <rect x="28" y="82" width="254" height="3" fill="#a78bfa"/>
 </g>
 <rect x="28" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
-<text x="42" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">UD-Q4_K_XL · k=15</text>
+<text x="42" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">UD-Q4_K_XL · Peak</text>
 <rect x="196" y="93.5" width="74" height="17" rx="8.5" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
-<text x="233" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#c4b5fd">+11.7% v13</text>
-<text x="42" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">95.7<tspan dx="5" font-size="12.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
+<text x="233" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#c4b5fd">med 95.7</text>
+<text x="42" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">176.7<tspan dx="5" font-size="12.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
 <rect x="40" y="152" width="230" height="20" rx="6" fill="#1d1431" stroke="#7c3aed" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="155" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#c4b5fd">max 176.7 · tau 3.56 · 8/8 0-ULP</text>
+<text x="155" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#c4b5fd">k=15 · +11.7% · tau 3.56 · 8/8 0-ULP</text>
 
 <!-- Tile 1: GSQ-RCO-IQ3_S Decode -->
 <clipPath id="mgk1"><rect x="298" y="82" width="254" height="98" rx="12"/></clipPath>
@@ -81,12 +81,12 @@
   <rect x="298" y="82" width="254" height="3" fill="#f472b6"/>
 </g>
 <rect x="298" y="82" width="254" height="98" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
-<text x="312" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">GSQ-RCO-IQ3_S · k=15</text>
+<text x="312" y="106" class="f" font-size="10.8" font-weight="600" fill="#8b949e">GSQ-RCO-IQ3_S · Peak</text>
 <rect x="466" y="93.5" width="74" height="17" rx="8.5" fill="#2d1424" stroke="#db2777" stroke-width="1"/>
-<text x="503" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#f9a8d4">+3.9% v13</text>
-<text x="312" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">83.1<tspan dx="5" font-size="12.5" font-weight="600" fill="#f472b6">tok/s</tspan></text>
+<text x="503" y="105.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#f9a8d4">med 83.1</text>
+<text x="312" y="141" class="m" font-size="30" font-weight="800" fill="#f0f6fc">170.1<tspan dx="5" font-size="12.5" font-weight="600" fill="#f472b6">tok/s</tspan></text>
 <rect x="310" y="152" width="230" height="20" rx="6" fill="#2d1424" stroke="#db2777" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="425" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#f9a8d4">max 170.1 · tau 3.42 · 8/8 0-ULP</text>
+<text x="425" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#f9a8d4">k=15 · +3.9% · tau 3.42 · 8/8 0-ULP</text>
 
 <!-- Tile 2: Prefill 4K / NVFP4 -->
 <clipPath id="mgk2"><rect x="568" y="82" width="254" height="98" rx="12"/></clipPath>

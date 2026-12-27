@@ -59,10 +59,10 @@
 <clipPath id="kc0"><rect x="34" y="138" width="250" height="114" rx="12"/></clipPath>
 <g clip-path="url(#kc0)"><rect x="34" y="138" width="250" height="114" fill="#141922"/><rect x="34" y="138" width="250" height="3" fill="#38bdf8"/></g>
 <rect x="34" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
-<text x="50" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Qwen4-35B · &lt;think&gt;</text>
-<rect x="206" y="155.5" width="64" height="17" rx="8.5" fill="#0b2232" stroke="#0284c7" stroke-width="1"/>
-<text x="238" y="167.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#7dd3fc">pk 351.4</text>
-<text x="50" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">311.7<tspan dx="5" font-size="13.5" font-weight="600" fill="#38bdf8">tok/s</tspan></text>
+<text x="50" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Qwen4-35B · Peak</text>
+<rect x="202" y="155.5" width="68" height="17" rx="8.5" fill="#0b2232" stroke="#0284c7" stroke-width="1"/>
+<text x="236" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#7dd3fc">med 311.7</text>
+<text x="50" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">351.4<tspan dx="5" font-size="13.5" font-weight="600" fill="#38bdf8">tok/s</tspan></text>
 <rect x="48" y="220" width="222" height="21" rx="6" fill="#0b2232" stroke="#0284c7" stroke-opacity="0.45" stroke-width="0.8"/>
 <text x="159" y="234.2" text-anchor="middle" class="m" font-size="9.2" fill="#38bdf8">DF2 301.9 · 16K pf 6.74K · 250K</text>
 
@@ -71,31 +71,31 @@
 <g clip-path="url(#kc1)"><rect x="301.3" y="138" width="250" height="114" fill="#141922"/><rect x="301.3" y="138" width="250" height="3" fill="#34d399"/></g>
 <rect x="301.3" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
 <text x="317.3" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Muse-Glimmer · 30B</text>
-<rect x="465.3" y="155.5" width="72" height="17" rx="8.5" fill="#0a251e" stroke="#059669" stroke-width="1"/>
-<text x="501.3" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#6ee7b7">Q4: 95.7 t/s</text>
-<text x="317.3" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">697.6<tspan dx="5" font-size="13.5" font-weight="600" fill="#34d399">tok/s</tspan></text>
+<rect x="469.3" y="155.5" width="68" height="17" rx="8.5" fill="#0a251e" stroke="#059669" stroke-width="1"/>
+<text x="503.3" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#6ee7b7">med 95.7</text>
+<text x="317.3" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">176.7<tspan dx="5" font-size="13.5" font-weight="600" fill="#34d399">tok/s</tspan></text>
 <rect x="315.3" y="220" width="222" height="21" rx="6" fill="#0a251e" stroke="#059669" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="426.3" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#34d399">C=64 T=0.7 · DF2 Q4 95.7 / IQ3 83.1</text>
+<text x="426.3" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#34d399">DF2 Q4 · IQ3 83.1 · C=64 697.6</text>
 
 <!-- Tile 2: NemoChonk 95B -->
 <clipPath id="kc2"><rect x="568.7" y="138" width="250" height="114" rx="12"/></clipPath>
 <g clip-path="url(#kc2)"><rect x="568.7" y="138" width="250" height="114" fill="#141922"/><rect x="568.7" y="138" width="250" height="3" fill="#fb7185"/></g>
 <rect x="568.7" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
-<text x="584.7" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">NemoChonk 95B · B=16</text>
-<rect x="732.7" y="155.5" width="72" height="17" rx="8.5" fill="#2c101b" stroke="#e11d48" stroke-width="1"/>
-<text x="768.7" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#fda4af">16/16 EXACT</text>
-<text x="584.7" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">436.4<tspan dx="5" font-size="13.5" font-weight="600" fill="#fb7185">tok/s</tspan></text>
+<text x="584.7" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">NemoChonk 95B · XXS</text>
+<rect x="736.7" y="155.5" width="68" height="17" rx="8.5" fill="#2c101b" stroke="#e11d48" stroke-width="1"/>
+<text x="770.7" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#fda4af">T=0 184.4</text>
+<text x="584.7" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">209.3<tspan dx="5" font-size="13.5" font-weight="600" fill="#fb7185">tok/s</tspan></text>
 <rect x="582.7" y="220" width="222" height="21" rx="6" fill="#2c101b" stroke="#e11d48" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="693.7" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#fda4af">Tree DMTP 184.4 · T=0.7 165.9 · 0 SSD</text>
+<text x="693.7" y="234.2" text-anchor="middle" class="m" font-size="8.9" fill="#fda4af">Tree DMTP · T=0.7 165.9 · B=16 436.4</text>
 
 <!-- Tile 3: Flash-Next 125B + Hy4/EXL3 -->
 <clipPath id="kc3"><rect x="836" y="138" width="250" height="114" rx="12"/></clipPath>
 <g clip-path="url(#kc3)"><rect x="836" y="138" width="250" height="114" fill="#141922"/><rect x="836" y="138" width="250" height="3" fill="#a78bfa"/></g>
 <rect x="836" y="138" width="250" height="114" rx="12" fill="none" stroke="#2a3241" stroke-width="1"/>
 <text x="852" y="168" class="f" font-size="11.5" font-weight="600" fill="#8b949e">Flash-Next 125B · EXL3</text>
-<rect x="1008" y="155.5" width="64" height="17" rx="8.5" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
-<text x="1040" y="167.1" text-anchor="middle" class="m" font-size="8.6" font-weight="600" fill="#c4b5fd">pk 166.9</text>
-<text x="852" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">149.1<tspan dx="5" font-size="13.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
+<rect x="1004" y="155.5" width="68" height="17" rx="8.5" fill="#1d1431" stroke="#7c3aed" stroke-width="1"/>
+<text x="1038" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#c4b5fd">med 149.1</text>
+<text x="852" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">166.9<tspan dx="5" font-size="13.5" font-weight="600" fill="#a78bfa">tok/s</tspan></text>
 <rect x="850" y="220" width="222" height="21" rx="6" fill="#1d1431" stroke="#7c3aed" stroke-opacity="0.45" stroke-width="0.8"/>
 <text x="961" y="234.2" text-anchor="middle" class="m" font-size="9.2" fill="#c4b5fd">EXL3 AVX-512 55× · Hy4 Q8 19.7×</text>
 </svg>

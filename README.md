@@ -3,15 +3,19 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — Tree DMTP-5 decode, B=16 continuous batching, and 16K prefill card" width="100%" />
+  <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — Tree DMTP-5 decode, 16K prefill, and B=16 continuous batching card" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — Tree DMTP-5 decode, B=16 continuous batching, and 16K prefill card" width="100%" />
+  <img src="docs/assets/rx7900xtx-nemochonk-gsqrco-card.svg" alt="NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — Tree DMTP-5 decode, 16K prefill, and B=16 continuous batching card" width="100%" />
 </p>
 
 <p align="center">
   <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — 0-ULP K2 WMMA DFlash-2 decode, NVFP4/FP16 prefill, and C=64 batching card" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-flash-next-card.svg" alt="Qwen3.8-Flash-Next 125B on AMD RX 7900 XTX — EXL3 2.68 and IQ3_S DFlash2 Q4 peak decode, 16K cold prefill, and VRAM expert tier card" width="100%" />
 </p>
 
 <p align="center">
