@@ -64,7 +64,7 @@
 <text x="236" y="167.1" text-anchor="middle" class="m" font-size="8.4" font-weight="600" fill="#7dd3fc">med 311.7</text>
 <text x="50" y="207" class="m" font-size="32" font-weight="800" fill="#f0f6fc">351.4<tspan dx="5" font-size="13.5" font-weight="600" fill="#38bdf8">tok/s</tspan></text>
 <rect x="48" y="220" width="222" height="21" rx="6" fill="#0b2232" stroke="#0284c7" stroke-opacity="0.45" stroke-width="0.8"/>
-<text x="159" y="234.2" text-anchor="middle" class="m" font-size="9.2" fill="#38bdf8">DF2 301.9 · 16K pf 6.74K · 250K</text>
+<text x="159" y="234.2" text-anchor="middle" class="m" font-size="9.0" fill="#38bdf8">DF2 301.9 · B=16 755 · 16K 6.74K</text>
 
 <!-- Tile 1: Muse-Glimmer 30B -->
 <clipPath id="kc1"><rect x="301.3" y="138" width="250" height="114" rx="12"/></clipPath>

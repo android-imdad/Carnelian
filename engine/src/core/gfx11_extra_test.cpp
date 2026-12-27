@@ -163,6 +163,9 @@ int main() {
     CHECK(std::getenv("STRATA_PF_F16") != nullptr && std::string(std::getenv("STRATA_PF_F16")) == "2");
     CHECK(std::getenv("STRATA_EXPERT_V2") != nullptr && std::string(std::getenv("STRATA_EXPERT_V2")) == "1");
     CHECK(std::getenv("STRATA_CKPT_POOL") != nullptr && std::string(std::getenv("STRATA_CKPT_POOL")) == "1");
+    CHECK(std::getenv("STRATA_ATTN_PRE75_SLOTS") != nullptr && std::string(std::getenv("STRATA_ATTN_PRE75_SLOTS")) == "1");
+    CHECK(std::getenv("STRATA_GFX11_BATCH_WIDE") != nullptr && std::string(std::getenv("STRATA_GFX11_BATCH_WIDE")) == "1");
+    CHECK(gfx11_discrete_parallel_env("gfx1100", 1, false).empty());   // solo B=1 must stay untouched
 
     // Integrated == true on gfx1100 (hypothetical/mixed) must NOT apply discrete RDNA3 table
     clear_all_gfx11_vars();

@@ -48,6 +48,7 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
+#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -93,6 +94,7 @@ bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_wmma_pair_mmvq(const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 namespace {
@@ -2718,8 +2720,8 @@ template<typename F, int NCOLS>
 void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const bool r97_grp = strata::core::r9700_q4_mmvq_grp() || strata::core::kqp_amd_dec();
-    const bool r97_lds = strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec();
+    const bool r97_grp = strata::core::r9700_q4_mmvq_grp() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
+    const bool r97_lds = strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
     if constexpr (std::is_same_v<F, IQ4XSTraits>) {
         if (r97_grp) {
             if (n_in == 2048) {
@@ -2833,9 +2835,9 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     const auto s = static_cast<cudaStream_t>(stream);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if constexpr (kR97WideDenseFmt<F>) {
-        const bool r97_wide = strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec();
-        const bool r97_grp  = strata::core::r9700_q4_mmvq_grp()  || strata::core::kqp_amd_dec();
-        const bool r97_lds  = strata::core::r9700_q4_mmvq_lds()  || strata::core::kqp_amd_dec();
+        const bool r97_wide = strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
+        const bool r97_grp  = strata::core::r9700_q4_mmvq_grp()  || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
+        const bool r97_lds  = strata::core::r9700_q4_mmvq_lds()  || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
         if (ncols > 16 && g_multi_exact && r97_wide) {
             const std::size_t x_col_bytes = std::size_t(n_in / 32) * sizeof(Q81Block);
             const auto* xb = static_cast<const uint8_t*>(x_q8_1);
@@ -5969,7 +5971,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const int max_pair =
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         strata::core::kqp_amd_wmma_dense() ? 128 :
-        ((strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec()) ? 16 : 8);
+        ((strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on()) ? 16 : 8);
 #else
         8;
 #endif
@@ -5991,6 +5993,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
             return true;
         }
     }
+    if (ncols >= 4 && ncols <= 16 && strata::core::gfx11_batch_dense_wmma_on()) {
+        if (rdna_q80_wmma_pair_mmvq(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) {
+            launch_check();
+            return true;
+        }
+    }
     if (ncols > 16) return false;
 #endif
     const auto* a = static_cast<const Q80Block*>(w1);
@@ -5998,7 +6006,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    const bool r97_lds = strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec();
+    const bool r97_lds = strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on();
     if ((ncols == 1 || ncols == 16) && r97_lds) {
         const unsigned grid = unsigned(2 * ((n_out + 3) / 4));
         if (ncols == 1)
@@ -6076,6 +6084,11 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
             rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
         if (ncols >= 1 && ncols <= 3 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_DPP", false) &&
             rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    }
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 4 && ncols <= 16 && strata::core::gfx11_batch_dense_wmma_on() && !native_q8_0_is_inplace(weights)) {
+        if (rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors

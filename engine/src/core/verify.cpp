@@ -22,6 +22,7 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/kqp_amd.hpp"
+#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/p2p_safe.hpp"
@@ -106,7 +107,7 @@ const char* batch_wide_groups_env() {
 // HIP, Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row runs only).
 bool nv8211_batch_wide() {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    return strata::core::r9700_q4_active() || strata::core::kqp_amd_batch();
+    return strata::core::r9700_q4_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on();
 #elif defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     return false;
 #else
@@ -3364,7 +3365,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && g_batch_gdn_groups &&
 #if defined(STRATA_USE_HIP)
-                    (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch()) &&
+                    (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on()) &&
 #endif
                     te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
@@ -3532,8 +3533,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #else
 #if !defined(STRATA_GPU_METAL)
-                    if ((g_qfuse() || strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_batch()) && tb == 0 &&
-                        (!keep_rows || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())) {
+                    if ((g_qfuse() || strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on()) && tb == 0 &&
+                        (!keep_rows || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on())) {
                         strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                                  y_, (int) HK, (int) HV, keep_rows, cs, false, (void*) xq_);
                         gdn_q_done = true;
@@ -3800,10 +3801,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
                     if (batch_rec_ && !g_no_batch_kv
 #if defined(STRATA_USE_HIP)
-                        && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch())
+                        && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on())
 #endif
                         && (strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, QsaIndexerAppendGroups::kMax, strata::program::batch_window_planner::planner_enabled()) ||
-                            strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())) {
+                            strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on())) {
                         // Validate distinct slots & non-aliasing buffers across all runs in [tb, te), then launch in chunks of kMax (16).
                         int run_first[strata::kernels::kWindowMaxT];
                         int run_ntok[strata::kernels::kWindowMaxT];
@@ -4274,10 +4275,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && !g_no_batch_kv
 #if defined(STRATA_USE_HIP)
-                    && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch())
+                    && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on())
 #endif
                     && (strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, kKvAppendMaxGroups, strata::program::batch_window_planner::planner_enabled()) ||
-                        strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())) {
+                        strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch() || strata::core::gfx11_batch_wide_on())) {
                     int run_first[strata::kernels::kWindowMaxT];
                     int run_ntok[strata::kernels::kWindowMaxT];
                     int n_runs = 0;
@@ -5152,7 +5153,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
                 strata::kernels::shared_expert_w64_tc_enabled();
 #elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                (strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) && q8_ffn && n >= 1 &&
+                (strata::core::r9700_q4_active() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on()) && q8_ffn && n >= 1 &&
                 strata::kernels::cpu::expert_layout().native &&
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
@@ -8750,7 +8751,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];
                 }
                 // the one-launch conv commit (gdn_conv_commit_groups) is the KQP parallel / AMD batch switches'; off: STRATA_BATCH_WIDE_GROUPS=1 or one gdn_conv_commit per slot
-                const bool kqp_conv_grp = grp_commit && strata::core::kqp_parallel_or_amd_batch();
+                const bool kqp_conv_grp = grp_commit && (strata::core::kqp_parallel_or_amd_batch() || strata::core::gfx11_batch_wide_on());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                 const bool grp_conv_commit = wide_commit_grp && grp_commit && !kqp_conv_grp;
 #else
@@ -8808,7 +8809,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 bool qsa_commit_grouped = false;
-                if (g_batch_gdn_groups && nv8211_batch_wide() && strata::core::kqp_parallel_or_amd_batch() &&
+                if (g_batch_gdn_groups && nv8211_batch_wide() && (strata::core::kqp_parallel_or_amd_batch() || strata::core::gfx11_batch_wide_on()) &&
                     !strata::kernels::e12_decode::e12_decode_enabled()) {   // the grouped indexer commit is the KQP switches' (disabled under E12 so shadows stay in sync); off: the per-slot appends of 0.2.33
                     bool any_paged = false;
                     for (int t = 0; t < S && !any_paged;) {

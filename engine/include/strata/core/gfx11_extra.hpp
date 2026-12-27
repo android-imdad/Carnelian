@@ -173,9 +173,42 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_parallel_
         {"STRATA_SLOT_COPY_BATCHSYNC", "1"},
         {"STRATA_BATCH_GDN_GROUPS", "1"},
         {"STRATA_BATCH_ATTN_ROWS", "1"},
+        {"STRATA_ATTN_PRE75_SLOTS", "1"},
         {"STRATA_BATCH_SELF_COMMIT", "1"},
         {"STRATA_QSA_SLOTS", "1"},
+        {"STRATA_GFX11_BATCH_WIDE", "1"},
     };
+}
+
+/// Bit-exact wide batch path (T = 9..16 grouped GDN/QSA/KV + single-pass Wave32 MMVQ/HC) for discrete RDNA3.
+/// Enabled automatically by gfx11_discrete_parallel_env() when --batch >= 2; STRATA_GFX11_BATCH_WIDE=0 turns it off.
+inline bool gfx11_batch_wide_on() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GFX11_BATCH_WIDE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+/// KL-validated Wave32 INT8 WMMA wide-batch decode path (Q4_K/Q5_K/Q6_K/IQ4_XS/Q8_0 dense) for discrete RDNA3.
+/// Active when --batch >= 2 and STRATA_HIP_FAST_DEC=1 (automatically disabled by STRATA_GFX11_WMMA_DEFAULTS=0).
+inline bool gfx11_batch_wmma_on() noexcept {
+    static const bool on = [] {
+        if (!gfx11_batch_wide_on()) return false;
+        if (const char* v = std::getenv("STRATA_GFX11_BATCH_WMMA"); v != nullptr && v[0] != '\0') return v[0] != '0';
+        const char* f = std::getenv("STRATA_HIP_FAST_DEC");
+        return f != nullptr && f[0] != '\0' && f[0] != '0';
+    }();
+    return on;
+}
+
+inline bool gfx11_batch_dense_wmma_on() noexcept {
+    static const bool on = [] {
+        if (!gfx11_batch_wmma_on()) return false;
+        const char* v = std::getenv("STRATA_GFX11_DENSE_WMMA");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
 }
 
 inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_parallel_env(const char* gcn_arch, int batch_slots) {

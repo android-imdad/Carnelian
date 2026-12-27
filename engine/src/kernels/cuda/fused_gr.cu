@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #if __has_include("strata/core/kqp_cuda.hpp")
@@ -11803,7 +11804,8 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule, const FusedGrArgs
             if (all_ok) return all_q8;
         }
     }
-    if (!want_il && n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && (strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec())) {
+    if (!want_il && n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr &&
+        (strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec() || (strata::core::gfx11_batch_wide_on() && n_tok >= 9 && n_tok <= 16))) {
         if (n_tok <= 32) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_coop_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
@@ -12404,7 +12406,7 @@ int fused_gr_variant() {
 
 void fused_gr_check() {
     if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) ||
-                                         strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec() ||
+                                         strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec() || strata::core::gfx11_batch_wide_on() ||
                                          strata::core::kqp_parallel_exact()
 #if STRATA_FUSED_GR_HAS_KQP_CUDA
                                          || strata::core::kqp_cuda_active()
