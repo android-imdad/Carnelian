@@ -117,6 +117,6 @@
 <text x="965" y="165.4" text-anchor="middle" class="m" font-size="8.8" fill="#c4b5fd">C=32: 791.5 · T=0.7: 944 · par 1,013</text>
 
 <!-- Footer -->
-<text x="28" y="199" class="m" font-size="9.3" fill="#8b949e">RX 7900 XTX 24 GB · Ryzen 7 9800X3D · 62 GiB DDR5 · --ctx 32768 · 18.10G VRAM · C=64 p95 68ms · v2026.12.14</text>
+<text x="28" y="199" class="m" font-size="9.3" fill="#8b949e">RX 7900 XTX 24 GB · Ryzen 7 9800X3D · 62 GiB DDR5 · --ctx 32768 · 18.10G VRAM · C=64 p95 68ms · v2026.12.15</text>
 <text x="1092" y="199" text-anchor="end" class="m" font-size="9.3" fill="#8b949e">10.00 GiB Ora-3.1bpw (+2.68G rep) + 1.75G DF2</text>
 </svg>
