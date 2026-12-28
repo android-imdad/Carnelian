@@ -2,6 +2,22 @@
   <img src="docs/assets/carnelian-hero-v2026.12.14.svg" alt="Carnelian v2026.12.14 — AMD RX 7900 XTX (gfx1100) fork of Strata v0.2.43" width="100%" />
 </p>
 
+<details>
+<summary><b>Qwen4-35B-A3B</b></summary>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-qwen4-35b-gsqrco-iq3s-card.svg" alt="Qwen4-35B-A3B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DFlash2 Q8 peak decode, MTP think decode, 16K NH_IQD cold prefill, and B=16 concurrent batching card" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-qwen4-35b-ud-iq4xs-card.svg" alt="Qwen4-35B-A3B UD-IQ4_XS on AMD RX 7900 XTX — DFlash2 Q8 peak and think decode, 16K cold prefill, and Loop T=2 transformer card" width="100%" />
+</p>
+
+</details>
+
+<details>
+<summary><b>NemoChonk-Nano-95B-A7B</b></summary>
+
 <p align="center">
   <img src="docs/assets/rx7900xtx-nemochonk-abiray-iq3xxs-card.svg" alt="NemoChonk-Nano-95B-A7B Uncensored GSQ-RCO-IQ3_XXS on AMD RX 7900 XTX — Tree DMTP-5 decode, 16K prefill, and B=16 continuous batching card" width="100%" />
 </p>
@@ -11,12 +27,36 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-muse-glimmer-card.svg" alt="Muse-Glimmer 1.5 30B on AMD RX 7900 XTX — 0-ULP K2 WMMA DFlash-2 decode, NVFP4/FP16 prefill, and C=64 batching card" width="100%" />
+  <img src="docs/assets/rx7900xtx-nemochonk-ultra-card.svg" alt="NemoChonk-Nano-95B-A7B-Ultra on AMD RX 7900 XTX — DMTP-5 decode, 4K and 16K cold prefill, and bit-exact quality card" width="100%" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Muse-Glimmer 1.5 30B</b></summary>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-muse-glimmer-ud-q4kxl-card.svg" alt="Muse-Glimmer 1.5 30B UD-Q4_K_XL on AMD RX 7900 XTX — 0-ULP K2 WMMA DFlash-2 decode, 4K and 16K cold prefill, and VRAM card" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/rx7900xtx-flash-next-card.svg" alt="Qwen3.8-Flash-Next 125B on AMD RX 7900 XTX — EXL3 2.68 and IQ3_S DFlash2 Q4 peak decode, 16K cold prefill, and VRAM expert tier card" width="100%" />
+  <img src="docs/assets/rx7900xtx-muse-glimmer-gsqrco-iq3s-card.svg" alt="Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — 0-ULP K2 WMMA DFlash-2 decode, NVFP4/FP16 prefill, and C=64 GPU batching card" width="100%" />
 </p>
+
+</details>
+
+<details>
+<summary><b>Qwen3.8-Flash-Next 125B</b></summary>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-flash-next-exl3-card.svg" alt="Qwen3.8-Flash-Next 125B EXL3 2.68 on AMD RX 7900 XTX — DFlash2 Q4 peak and direct decode, 16K and 4K cold prefill, and VRAM expert tier card" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/rx7900xtx-flash-next-gsqrco-iq3s-card.svg" alt="Qwen3.8-Flash-Next 125B GSQ-RCO-IQ3_S on AMD RX 7900 XTX — DFlash2 Q4 and MTP decode, 16K cold prefill, and VRAM expert tier card" width="100%" />
+</p>
+
+</details>
 
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
